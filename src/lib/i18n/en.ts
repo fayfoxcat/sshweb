@@ -336,6 +336,8 @@ const en = {
   "servers.startupDirPlaceholder": "Blank = home, e.g. /data/app",
   "servers.startupDirDesc":
     "Startup directory. Leave blank for the SSH user's home; absolute/relative paths are supported.",
+  "servers.systemArch": "Architecture",
+  "servers.systemUnknown": "unknown",
 
   // Command snippets sidebar
   "session.titleSnippets": "Command snippets",

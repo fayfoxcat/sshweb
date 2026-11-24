@@ -514,7 +514,30 @@ impl ConfigStore {
             if !settings.keys.is_empty() {
                 state.settings.keys = settings.keys;
             }
-            state.settings.servers = settings.servers;
+            // The browser owns the server list, but not the **probed** part of
+            // it: `system` (arch + distro) is written by the connection probes
+            // (`record_system_info`). A tab that loaded the list *before* a
+            // probe landed would otherwise send rows without it and wipe the
+            // icon on every save — the same class of bug as 已知坑 81, so the
+            // merge is by row id, and only when the payload omits the field.
+            let previous: std::collections::HashMap<String, crate::sysinfo::SystemInfo> = state
+                .settings
+                .servers
+                .iter()
+                .filter_map(|row| row.config.system.clone().map(|sys| (row.id.clone(), sys)))
+                .collect();
+            state.settings.servers = settings
+                .servers
+                .into_iter()
+                .map(|mut row| {
+                    if row.config.system.is_none() {
+                        if let Some(sys) = previous.get(&row.id) {
+                            row.config.system = Some(sys.clone());
+                        }
+                    }
+                    row
+                })
+                .collect();
             // 「本机」设置:同上,只在前端**显式**给出时覆盖。这里不能照抄
             // `keys` 的"非空才合并"——四项全部清空是合法操作,拿默认值当"没提到"
             // 会把清空操作吃掉,所以请求体里用 `Option` 明确区分两者(`None` =
@@ -752,6 +775,35 @@ impl ConfigStore {
                 let _ = self.persist(state);
             }
         }
+    }
+
+    /// Record (or replace) a server's probed architecture + distribution,
+    /// matched by `user@host:port` (the same identity host-key TOFU uses).
+    ///
+    /// Called from the terminal runner after its connect probe and from the
+    /// connection test, so the server list keeps its distro icon between page
+    /// loads even when the browser never stores it (坑 109). Returns whether a
+    /// row was actually updated: a probe of an unsaved server (测试连接 on a
+    /// form that was never saved) matches nothing and is simply dropped.
+    pub fn record_system_info(&self, target: &str, info: crate::sysinfo::SystemInfo) -> bool {
+        let mut guard = self.unlocked.write();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        let Some(row) = state
+            .settings
+            .servers
+            .iter_mut()
+            .find(|row| row.config.target_key() == target)
+        else {
+            return false;
+        };
+        if row.config.system.as_ref() == Some(&info) {
+            return false;
+        }
+        row.config.system = Some(info);
+        let _ = self.persist(state);
+        true
     }
 
     /// Drop the stored host key fingerprint for `target`, so the next
@@ -1404,6 +1456,128 @@ mod tests {
         assert_eq!(
             reopened.host_key_for("root@a:22").as_deref(),
             Some("SHA256:aaa")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server's probed `system` (arch + distro, 坑 109) is written by the
+    /// connection probes, not by the browser: a `PUT /api/config` that omits it
+    /// (an old tab, or the edit form — `ServerInput` has no such field) must
+    /// keep the stored value, otherwise the list's distro icon flips back to
+    /// the fallback on every save. Matched by row **id**, not by index, so a
+    /// reordered list keeps each row's icon.
+    #[test]
+    fn save_settings_keeps_a_servers_probed_system_info() {
+        let dir = std::env::temp_dir().join(format!(
+            "sshweb-sysinfo-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("config.enc");
+        let store = ConfigStore::new(path.clone()).unwrap();
+        let token = store.setup("123456", "123456").unwrap();
+        let cookie = format!("{COOKIE_NAME}={token}");
+        let target = "root@10.0.0.9:22";
+        let info = crate::sysinfo::SystemInfo {
+            arch: "ARM64".into(),
+            machine: "aarch64".into(),
+            distro: "kylin".into(),
+            distro_name: "Kylin Linux Advanced Server".into(),
+        };
+
+        let row = |system: Option<crate::sysinfo::SystemInfo>| StoredServerConfig {
+            id: "row-1".into(),
+            config: ServerConfig {
+                name: "kylin".into(),
+                host: "10.0.0.9".into(),
+                port: 22,
+                username: "root".into(),
+                password: String::new(),
+                encoding: "utf-8".into(),
+                hosts: Vec::new(),
+                proxy: None,
+                macs: Vec::new(),
+                startup: String::new(),
+                startup_dir: String::new(),
+                auth_method: None,
+                key_id: None,
+                private_key: None,
+                socks5_tunnel: None,
+                system,
+            },
+        };
+
+        store
+            .save_settings(
+                Some(&cookie),
+                SaveSettingsRequest {
+                    servers: vec![row(None)],
+                    keys: Vec::new(),
+                    local: None,
+                    snippets: None,
+                },
+            )
+            .unwrap();
+        // The probe records it server-side (what `runner`/`test_connection`
+        // call).
+        assert!(store.record_system_info(target, info.clone()));
+
+        // 1. A save from the browser (no `system` field) keeps it.
+        store
+            .save_settings(
+                Some(&cookie),
+                SaveSettingsRequest {
+                    servers: vec![row(None)],
+                    keys: Vec::new(),
+                    local: None,
+                    snippets: None,
+                },
+            )
+            .unwrap();
+        let stored = store.settings(Some(&cookie)).unwrap();
+        assert_eq!(stored.servers[0].config.system.as_ref(), Some(&info));
+
+        // 2. An explicit (different) value still wins — this is not a veto, it only
+        //    fills the gap.
+        let mut other = info.clone();
+        other.distro = "uos".into();
+        store
+            .save_settings(
+                Some(&cookie),
+                SaveSettingsRequest {
+                    servers: vec![row(Some(other.clone()))],
+                    keys: Vec::new(),
+                    local: None,
+                    snippets: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.settings(Some(&cookie)).unwrap().servers[0]
+                .config
+                .system
+                .as_ref(),
+            Some(&other)
+        );
+
+        // 3. A row id that the store never saw (a brand-new server) simply has no probe
+        //    yet — no error.
+        assert!(!store.record_system_info("root@elsewhere:22", other.clone()));
+
+        // 4. Survives a restart: it lives in the encrypted config.
+        let reopened = ConfigStore::new(path).unwrap();
+        let token = reopened.login("123456").unwrap();
+        let cookie = format!("{COOKIE_NAME}={token}");
+        assert_eq!(
+            reopened.settings(Some(&cookie)).unwrap().servers[0]
+                .config
+                .system
+                .as_ref(),
+            Some(&other)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -13,7 +13,13 @@
   import { createLock } from "./lock";
   import { fetchAuthStatus } from "./auth";
   import type { WsClient, WsServer, WsServerConfig } from "./protocol";
-  import { servers, serverTargetKey, toWsServerConfig } from "./connections";
+  import {
+    servers,
+    serverIdForTarget,
+    serverTargetKey,
+    setServerSystem,
+    toWsServerConfig,
+  } from "./connections";
   import { settings } from "./settings";
   import { Srocket } from "./srocket";
   import { lang, t } from "./i18n";
@@ -123,6 +129,17 @@
     },
     onPong: () => linkQuality.onPong(),
     onLatency: (shellId, ms) => linkQuality.onLatencyRemote(shellId, ms),
+    onServerInfo: (shellId, info) => {
+      // The server probes arch + distro on the connection the terminal just
+      // opened. Bind it back to the saved row by `user@host:port` (the same key
+      // the file-manager view uses) and let that persist it, so the list's
+      // distro icon updates the moment a terminal connects (坑 109). A shell
+      // created from an unsaved form has no row — nothing to update.
+      const server = get(rt.state).shellServers[shellId];
+      if (!server) return; // local shell: its row uses `/api/system`
+      const id = serverIdForTarget(serverTargetKey(server));
+      if (id) void setServerSystem(id, info).catch(() => {});
+    },
     routeEditorData: (sid, path, data) => {
       const key = editorKey(sid, path);
       if (pendingReads.has(key) && openEditors.includes(key)) {

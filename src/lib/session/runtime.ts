@@ -8,6 +8,7 @@ import type {
   WsClient,
   WsServer,
   WsServerConfig,
+  WsSystemInfo,
   WsWinsize,
 } from "../protocol";
 
@@ -101,6 +102,10 @@ type RuntimeEnv = {
   /** The server reported a shell's SSH round trip (`latency` reply), in ms.
    *  `null` = the probe timed out or the shell has no SSH hop. */
   onLatency: (shellId: number, ms: number | null) => void;
+  /** A `serverInfo` message arrived: the architecture + distribution the server
+   *  probed for a remote shell (坑 109). The component merges it into the saved
+   *  server row, so the list's distro icon and arch chip update on connect. */
+  onServerInfo: (shellId: number, info: WsSystemInfo) => void;
   /** Editor-read interception: true when the `sftpData` was consumed. `sid` is
    *  the shell the editor belongs to (a path may exist on several servers). */
   routeEditorData: (sid: number, path: string, data: Uint8Array) => boolean;
@@ -330,6 +335,14 @@ export function createSessionRuntime(env: RuntimeEnv) {
       if (message.latency) {
         const [sid, ms] = message.latency;
         env.onLatency(sid, ms ?? null);
+        return;
+      }
+      if (message.serverInfo) {
+        // Architecture + distribution of the target, probed on the connection
+        // this shell just opened. Routed to the server store so the list's
+        // distro icon and arch chip update without reopening the terminal.
+        const [sid, info] = message.serverInfo;
+        env.onServerInfo(sid, info);
         return;
       }
       if (message.sftpList || message.error) {

@@ -23,6 +23,12 @@ const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Upper bound on a connection test (transport + authentication only).
 const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
+/// Upper bound on the architecture / distribution probe that decorates the
+/// server list. Runs **after** authentication on the same connection, so it is
+/// bounded separately: a target whose `cat /etc/os-release` hangs must not turn
+/// a working connection test into a timeout (坑 109).
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreateKeyPayload {
@@ -76,6 +82,13 @@ pub(crate) struct TestConnectionPayload {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstallResult {
     message: String,
+    /// Architecture + distribution probed on the connection this request just
+    /// opened (`None` when the probe could not run). The server list stores it
+    /// with the server config so the distro icon and arch chip are right
+    /// immediately after 添加 / 编辑 / 测试连接, without waiting for the first
+    /// terminal connect (坑 109).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<crate::sysinfo::SystemInfo>,
 }
 
 /// `GET /api/keys` — list saved keys (public parts only).
@@ -173,10 +186,45 @@ pub(crate) async fn test_connection(
     )
     .await
     {
-        Ok(Ok(_)) => Json(InstallResult {
-            message: format!("连接成功：{}", target_label(&server)),
-        })
-        .into_response(),
+        Ok(Ok(handle)) => {
+            // The connection is already authenticated and still open: probe
+            // the target's architecture + distribution on it, so the list gets
+            // its icon and arch chip without a second handshake (坑 109). A
+            // failed probe must not fail the test — the credentials work,
+            // which is what this endpoint promises.
+            let system =
+                match tokio::time::timeout(PROBE_TIMEOUT, crate::sysinfo::probe_remote(&handle))
+                    .await
+                {
+                    Ok(info) => info,
+                    Err(_) => {
+                        tracing::debug!(target = %target_label(&server), "system probe timed out");
+                        None
+                    }
+                };
+            let message = match &system {
+                Some(info) if !info.distro_name.is_empty() => format!(
+                    "连接成功：{}（{}，{}）",
+                    target_label(&server),
+                    info.distro_name,
+                    if info.arch.is_empty() {
+                        info.machine.clone()
+                    } else {
+                        info.arch.clone()
+                    },
+                ),
+                _ => format!("连接成功：{}", target_label(&server)),
+            };
+            // A saved server gets the probe recorded server-side too, so the
+            // list's icon survives a browser that never came back (坑 109).
+            // An unsaved form's target matches no row and is dropped.
+            if let Some(info) = &system {
+                state
+                    .config()
+                    .record_system_info(&server.target_key(), info.clone());
+            }
+            Json(InstallResult { message, system }).into_response()
+        }
         // A host-key mismatch is the one connection failure the user can fix
         // themselves, so it travels with both fingerprints instead of the bare
         // "Unknown server key" russh produces (已知坑 80).
@@ -291,6 +339,11 @@ pub(crate) async fn install_key(
     {
         Ok(Ok(())) => Json(InstallResult {
             message: format!("公钥已安装到 {target}"),
+            // Installing a key also opens an authenticated connection, but
+            // that one is consumed inside `install_authorized_key`; the probe
+            // belongs to the connection-test path, so this stays `None` and
+            // the frontend keeps whatever it already knows.
+            system: None,
         })
         .into_response(),
         Ok(Err(err)) => {

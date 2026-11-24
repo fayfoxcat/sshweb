@@ -147,6 +147,7 @@ fn backend() -> Router<Arc<ServerState>> {
             get(download::get_sftp_archive),
         )
         .route("/stats", get(get_stats))
+        .route("/system", get(get_system))
 }
 
 fn error_response(status: StatusCode, error: impl Into<String>) -> Response {
@@ -283,6 +284,20 @@ async fn get_stats(
         time: stats.now(),
     })
     .into_response()
+}
+
+/// `GET /api/system` — architecture + distribution of **this** machine (the one
+/// running sshweb-server), for the 「本机」 row of the server list.
+///
+/// The list shows a distro logo and an arch label for every row; the remote
+/// ones get theirs from the probe on their own connection, and this endpoint is
+/// how the local row gets the same decoration (坑 109). Cheap: two file reads,
+/// no process spawns.
+async fn get_system(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    Json(crate::sysinfo::probe_local()).into_response()
 }
 
 #[cfg(test)]

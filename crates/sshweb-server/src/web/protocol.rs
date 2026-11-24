@@ -210,6 +210,11 @@ pub enum WsServer {
     /// attach — the client is at most one tick behind and shows only its own
     /// hop until the first value arrives.
     Latency(Sid, Option<f64>),
+    /// Architecture + distribution of a remote shell's target, probed on the
+    /// connection that was just opened for that shell (no extra handshake).
+    /// The frontend persists it into the saved server config so the list keeps
+    /// the distro icon and the arch chip across reloads.
+    ServerInfo(Sid, crate::sysinfo::SystemInfo),
 }
 
 /// A real-time message sent from the client over WebSocket.
@@ -448,6 +453,13 @@ pub struct ServerConfig {
     /// SOCKS5 隧道偏好(入站代理到远程内网,见 [`Socks5Tunnel`])。缺省 = 不开启。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks5_tunnel: Option<Socks5Tunnel>,
+    /// 目标机的架构与发行版(服务端在连接时探测,见 [`crate::sysinfo`])。
+    ///
+    /// 持久化在加密配置里:服务器列表用它显示 28px 发行版图标与架构标签,所以
+    /// 刷新页面后图标不会退回默认。`None` = 还没探测过(新加的服务器),界面对
+    /// 这种情况显示默认图标且不显示架构标签。**不是凭据**,回放不脱敏。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<crate::sysinfo::SystemInfo>,
 }
 
 impl ServerConfig {

@@ -5,7 +5,6 @@
     CopyIcon,
     EditIcon,
     FolderIcon,
-    HardDriveIcon,
     PlusIcon,
     ServerIcon,
     TerminalIcon,
@@ -13,18 +12,21 @@
     ZapIcon,
   } from "$lib/icons";
 
-  import type { WsServerConfig } from "$lib/protocol";
+  import type { WsServerConfig, WsSystemInfo } from "$lib/protocol";
+  import { archLabel, archTitle, distroTitle } from "$lib/distro";
   import { DEFAULT_SSH_PORT, DEFAULT_SOCKS_PORT } from "$lib/constants";
   import {
     addServer,
     deleteServer,
     duplicateServer,
     effectivePassword,
+    fetchLocalSystem,
     joinProxy,
     joinSocks5Tunnel,
     moveServer,
     servers,
     serverTargetKey,
+    setServerSystem,
     splitProxy,
     splitSocks5Tunnel,
     testServerConnection,
@@ -58,6 +60,7 @@
   import JumpAuthInput from "./JumpAuthInput.svelte";
   import StartupSnippet from "./StartupSnippet.svelte";
   import LocalSettingsDialog from "./LocalSettingsDialog.svelte";
+  import DistroIcon from "./DistroIcon.svelte";
   import Sidebar from "./Sidebar.svelte";
 
   const dispatch = createEventDispatcher<{
@@ -130,8 +133,17 @@
   let keyNameOpen = $state(false);
   let installPwdOpen = $state(false);
   let testing = $state(false);
+  /** Architecture + distribution probed by the last 测试连接 of this form
+   *  (坑 109). Kept on the side because `ServerInput` deliberately has no
+   *  `system` field: the add flow carries it from here into `addServer`, and
+   *  editing writes it straight through with `setServerSystem`. */
+  let formSystem = $state<WsSystemInfo | null>(null);
   /** 「本机」设置对话框(已知坑 81)。本机没有服务器配置,只有这一份四项设置。 */
   let localSettingsOpen = $state(false);
+  /** Architecture + distribution of the sshweb host itself, for the 「本机」
+   *  row (坑 109). Loaded once when the panel mounts; `null` until then and on
+   *  failure, where the row simply shows the fallback icon. */
+  let localSystem = $state<WsSystemInfo | null>(null);
 
   /** Basic connection fields. */
   const BASIC_FIELDS: FieldSpec[] = [
@@ -213,6 +225,7 @@
   function startAdd() {
     editing = null;
     form = blankForm();
+    formSystem = null;
     formOpen = true;
   }
 
@@ -229,6 +242,7 @@
 
   function startEdit(server: ServerConfig) {
     editing = server;
+    formSystem = server.system ?? null;
     form = {
       ...blankForm(),
       name: server.name,
@@ -252,6 +266,7 @@
   function cancelForm() {
     formOpen = false;
     editing = null;
+    formSystem = null;
   }
 
   /** Toggle a MAC algorithm in the selection, preserving order. */
@@ -379,8 +394,14 @@
     }
     testing = true;
     try {
-      const message = await testServerConnection(cfg);
-      makeToast({ kind: "success", message });
+      const result = await testServerConnection(cfg);
+      makeToast({ kind: "success", message: result.message });
+      // The probe ran on this very connection, so the list's icon and arch
+      // chip can be right *before* the server is ever saved (坑 109). Keep the
+      // value for the add flow (the row does not exist yet); when editing, the
+      // row already exists, so write it straight through.
+      formSystem = result.system ?? null;
+      if (formSystem && editing) void setServerSystem(editing.id, formSystem);
     } catch (err) {
       // A changed host key has its own dialog carrying both fingerprints — a
       // toast would only repeat the text with no way forward (已知坑 80).
@@ -406,7 +427,12 @@
         message: t($lang, "servers.updated", { name: form.name }),
       });
     } else {
-      await addServer(input);
+      const added = await addServer(input);
+      // A 测试连接 done before saving probed the target already; carry that
+      // value onto the new row so the list shows the right icon at once
+      // (坑 109). Without it the row starts with the fallback icon until the
+      // first terminal connect.
+      if (formSystem) void setServerSystem(added.id, formSystem);
       makeToast({
         kind: "success",
         message: t($lang, "servers.added", { name: form.name }),
@@ -530,9 +556,14 @@
     }
   }
 
-  // 面板每次打开时刷新隧道运行状态。
+  // 面板每次打开时刷新隧道运行状态；「本机」那一行的架构/发行版也在这里读一次
+  // (服务端读 `/etc/os-release`，坑 109)。失败就保持 `null` —— 行上会显示
+  // Tux 兜底图标，不影响任何操作。
   onMount(() => {
     void loadProxies().catch(() => {});
+    void fetchLocalSystem()
+      .then((info) => (localSystem = info))
+      .catch(() => {});
   });
 
   // ---- Drag-to-reorder ---------------------------------------------------
@@ -578,13 +609,23 @@
         title={t($lang, "servers.localDesc")}
         ondblclick={() => dispatch("connectLocal")}
       >
-        <HardDriveIcon size="16" class="shrink-0 text-zinc-400" />
+        <span class="shrink-0" title={distroTitle(localSystem)}>
+          <DistroIcon system={localSystem} />
+        </span>
         <div class="min-w-0 flex-1">
           <p class="truncate text-sm text-zinc-200">
             {t($lang, "servers.local")}
           </p>
-          <p class="truncate text-xs text-zinc-500">
-            {t($lang, "servers.localDesc")}
+          <p
+            class="flex min-w-0 items-center gap-1 truncate text-xs text-zinc-500"
+          >
+            {#if archLabel(localSystem)}
+              <span
+                class="shrink-0 rounded bg-zinc-800 px-1 text-[10px] leading-4 text-zinc-400"
+                title={archTitle(localSystem)}>{archLabel(localSystem)}</span
+              >
+            {/if}
+            <span class="truncate">{t($lang, "servers.localDesc")}</span>
           </p>
         </div>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -663,7 +704,7 @@
           >
             <span
               draggable="true"
-              class="cursor-grab text-zinc-500 transition-colors hover:text-indigo-300 active:cursor-grabbing"
+              class="cursor-grab transition-opacity hover:opacity-80 active:cursor-grabbing"
               title={t($lang, "servers.sortHint")}
               use:draggable={{
                 key: server.id,
@@ -671,14 +712,23 @@
                 onEnd: serversDragEnd,
               }}
             >
-              <ServerIcon size="16" class="shrink-0" />
+              <DistroIcon system={server.system} />
             </span>
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-1.5">
                 <p class="truncate text-sm text-zinc-200">{server.name}</p>
               </div>
-              <p class="truncate text-xs text-zinc-500">
-                {serverTargetKey(server)}
+              <p class="flex min-w-0 items-center gap-1 text-xs text-zinc-500">
+                {#if archLabel(server.system)}
+                  <span
+                    class="shrink-0 rounded bg-zinc-800 px-1 text-[10px] leading-4 text-zinc-400"
+                    title={archTitle(server.system)}
+                    >{archLabel(server.system)}</span
+                  >
+                {/if}
+                <span class="truncate" title={serverTargetKey(server)}
+                  >{serverTargetKey(server)}</span
+                >
               </p>
             </div>
             <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1082,6 +1132,29 @@
         <p class="section-desc">{t($lang, "servers.socks5PortHint")}</p>
       {/if}
     </div>
+
+    <!-- 测试连接探测到的架构/发行版(坑 109):让用户看到「测试」到底读到了什么,
+         而不是只相信列表图标变了。未测试/探测失败时整块不出现。 -->
+    {#if formSystem}
+      <div
+        class="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5"
+        data-testid="servers-system"
+      >
+        <DistroIcon system={formSystem} />
+        <div class="min-w-0 flex-1">
+          <p
+            class="truncate text-xs text-zinc-300"
+            title={distroTitle(formSystem)}
+          >
+            {distroTitle(formSystem) || t($lang, "servers.systemUnknown")}
+          </p>
+          <p class="truncate text-[11px] text-zinc-500">
+            {t($lang, "servers.systemArch")}: {archTitle(formSystem) ||
+              t($lang, "servers.systemUnknown")}
+          </p>
+        </div>
+      </div>
+    {/if}
 
     <div class="flex justify-end gap-2">
       <button type="button" class="btn-secondary" onclick={cancelForm}

@@ -225,9 +225,20 @@ pub async fn ssh_task(
     // on this connection, timing the pong. `handle` is `Sync`, so the task can
     // hold it while the shell loop below keeps using channels off the same
     // connection (the two never interleave packets by hand — russh serializes).
+    let handle = Arc::new(handle);
     tokio::spawn(probe_remote_latency(
         id,
-        Arc::new(handle),
+        Arc::clone(&handle),
+        Arc::clone(&session),
+    ));
+
+    // Architecture + distribution for the server list's arch chip and distro
+    // icon (坑 109). Runs as its own exec channel on the connection we just
+    // opened, so decorating the list costs no extra SSH handshake and the
+    // shell's I/O loop is never blocked by it.
+    tokio::spawn(probe_server_info(
+        id,
+        Arc::clone(&handle),
         Arc::clone(&session),
     ));
 
@@ -556,6 +567,33 @@ async fn probe_remote_latency(
         }
         tokio::time::sleep(LATENCY_PROBE_INTERVAL).await;
     }
+}
+
+/// Probe the SSH target's architecture and distribution for the server list
+/// (28 px distro icon + arch chip, 坑 109) and publish it as
+/// [`WsServer::ServerInfo`].
+///
+/// Best-effort by design: the shell already works by the time this runs, so a
+/// failed probe only means the list shows the fallback icon. Never blocks the
+/// shell loop — it owns its own channel and its own task.
+async fn probe_server_info(
+    id: Sid,
+    handle: Arc<russh::client::Handle<crate::ssh::SshHandler>>,
+    session: Arc<Session>,
+) {
+    let Some(info) = crate::sysinfo::probe_remote(&handle).await else {
+        debug!(%id, "system probe: could not open a channel");
+        return;
+    };
+    debug!(%id, arch = %info.arch, distro = %info.distro, "system probe");
+    // Persist it against the saved server row as well: the config is the single
+    // source of truth for the list's icon, and a browser that closes before it
+    // stores the reply must not lose it (坑 109). An unsaved/ad-hoc server has
+    // no row, which `record_system_info` reports as `false` — not an error.
+    if let Some(target) = session.shell_target_key(id) {
+        session.config().record_system_info(&target, info.clone());
+    }
+    session.send(WsServer::ServerInfo(id, info));
 }
 
 /// Read the remote stats channel, publishing one HostStats per second into the

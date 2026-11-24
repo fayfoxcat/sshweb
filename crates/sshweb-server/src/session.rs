@@ -866,6 +866,15 @@ impl Session {
         self.with_shell(id, |_| ()).is_some()
     }
 
+    /// The saved-server identity (`user@host:port`) a shell connects to, or
+    /// `None` for a local shell. Mirrors [`ServerConfig::target_key`] and the
+    /// frontend's `serverTargetKey`, so a probe result can be stored against
+    /// the same row the list renders (坑 109).
+    pub(crate) fn shell_target_key(&self, id: Sid) -> Option<String> {
+        self.with_shell(id, |shell| shell.server.as_ref().map(|s| s.target_key()))
+            .flatten()
+    }
+
     /// Publish the latest remote host stats sampled for a shell.
     pub fn set_remote_stats(&self, id: Sid, stats: crate::stats::HostStats) {
         self.with_shell_mut(id, |shell| shell.stats = stats);

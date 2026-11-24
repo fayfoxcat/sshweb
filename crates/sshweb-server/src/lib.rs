@@ -26,6 +26,7 @@ mod sftp;
 mod ssh;
 mod state;
 mod stats;
+mod sysinfo;
 mod terminal;
 mod tls;
 mod utils;
@@ -40,6 +41,7 @@ pub use config::{
     CommandSnippet, ConfigStore, KeyInfo, SaveSettingsRequest, ServerRow, ServerSettings, Status,
     StoredKey, StoredServerConfig,
 };
+pub use sysinfo::SystemInfo;
 pub use web::protocol::{JumpHost, LocalSettings, ProxyConfig, ServerConfig, Socks5Tunnel};
 
 /// Options when constructing the application server.

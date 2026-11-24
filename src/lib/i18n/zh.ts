@@ -333,6 +333,8 @@ const zh = {
   "servers.startupDirPlaceholder": "留空 = 用户主目录,如 /data/app",
   "servers.startupDirDesc":
     "启动目录，留空为该 SSH 用户的主目录;支持绝对/相对路径",
+  "servers.systemArch": "架构",
+  "servers.systemUnknown": "未识别",
 
   // 命令片段侧栏
   "session.titleSnippets": "命令片段",

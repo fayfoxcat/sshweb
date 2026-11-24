@@ -11,6 +11,7 @@ import type {
   WsProxyConfig,
   WsServerConfig,
   WsSocks5Tunnel,
+  WsSystemInfo,
 } from "./protocol";
 
 /** A saved SSH configuration held in memory after server-side authentication.
@@ -24,13 +25,21 @@ export type ServerConfig = WsServerConfig & {
   macs: string[];
   authMethod: string;
   startupDir: string;
+  /** 目标机的架构与发行版(服务端探测,坑 109)。服务器列表用它显示 28px 发行版
+   *  图标与架构标签;**服务端加密配置是唯一事实来源**,浏览器只是把它带回来。 */
+  system: WsSystemInfo | null;
 };
 
 /** Form / wire input for creating or updating a server: the saved config
  *  minus the id, with the form-only fields required. Derived from
  *  `ServerConfig` so adding a persisted field cannot silently drift between
- *  the two shapes. */
-export type ServerInput = Omit<ServerConfig, "id"> & {
+ *  the two shapes.
+ *
+ *  `system` is **omitted** on purpose: it is not editable in the form, it is
+ *  written by the connection probes (`setServerSystem`) and merged by the
+ *  server on every save (see `config.rs::save_settings`), so an edit can never
+ *  clobber the list's icon. */
+export type ServerInput = Omit<ServerConfig, "id" | "system"> & {
   startup: string;
   keyId: string | null;
 };
@@ -104,6 +113,7 @@ function serverConfig(values: {
   authMethod?: string;
   keyId?: string | null;
   socks5Tunnel?: WsSocks5Tunnel | null;
+  system?: WsSystemInfo | null;
 }): ServerConfig {
   return {
     id: values.id,
@@ -121,6 +131,7 @@ function serverConfig(values: {
     authMethod: values.authMethod || "password",
     keyId: values.keyId ?? undefined,
     socks5Tunnel: values.socks5Tunnel ?? undefined,
+    system: values.system ?? null,
   };
 }
 
@@ -328,6 +339,9 @@ export async function updateServer(
     authMethod: input.authMethod || existing.authMethod || "password",
     keyId: input.keyId ?? null,
     socks5Tunnel: input.socks5Tunnel,
+    // Not part of the form: an edit must keep whatever the last probe found,
+    // otherwise every save would flash the list's icon back to the fallback.
+    system: existing.system ?? null,
   });
   await persist({
     ...current,
@@ -335,6 +349,54 @@ export async function updateServer(
       server.id === id ? updated : server,
     ),
   });
+}
+
+/** Replace a saved server's probed architecture/distribution and persist it.
+ *
+ *  Called after a connection probe (the connection test, or a terminal's
+ *  `serverInfo` message). The whole store goes back for the same reason as
+ *  [`updateLocalSettings`] — `PUT /api/config` is a partial merge.
+ *
+ *  A no-op when the row is gone (the server was deleted while a probe was in
+ *  flight) or the value is unchanged, so a chatty probe does not rewrite the
+ *  encrypted config on every terminal open. */
+export async function setServerSystem(
+  id: string,
+  system: WsSystemInfo,
+): Promise<void> {
+  const current = get(serverStore);
+  const existing = current.servers.find((server) => server.id === id);
+  if (!existing) return;
+  if (sameSystem(existing.system, system)) return;
+  await persist({
+    ...current,
+    servers: current.servers.map((server) =>
+      server.id === id ? { ...server, system } : server,
+    ),
+  });
+}
+
+/** Find the saved server id for a `user@host:port` target (the key the WS
+ *  probe replies and `/api/test-connection` are addressed by). */
+export function serverIdForTarget(target: string): string | null {
+  const found = get(serverStore).servers.find(
+    (server) => serverTargetKey(server) === target,
+  );
+  return found?.id ?? null;
+}
+
+/** Whether two probe results describe the same target (all four fields). */
+function sameSystem(
+  a: WsSystemInfo | null | undefined,
+  b: WsSystemInfo,
+): boolean {
+  if (!a) return false;
+  return (
+    a.arch === b.arch &&
+    a.machine === b.machine &&
+    a.distro === b.distro &&
+    a.distroName === b.distroName
+  );
 }
 
 /** Delete a server. */
@@ -439,16 +501,31 @@ export async function moveServer(fromId: string, toId: string): Promise<void> {
 
 /** Test an (possibly unsaved) server configuration by having the server open an
  *  SSH transport connection and authenticate. Resolves to the server's message
- *  on success; throws with a readable reason on failure — a host-key change
- *  throws an `ApiError` whose body carries both fingerprints (已知坑 80). */
+ *  plus the architecture/distribution it probed **on that connection** (`null`
+ *  when the probe could not run) — that is what makes the list's icon update on
+ *  测试连接, i.e. before the server is ever saved (坑 109). Throws with a
+ *  readable reason on failure; a host-key change throws an `ApiError` whose
+ *  body carries both fingerprints (已知坑 80). */
 export async function testServerConnection(
   server: ServerInput,
-): Promise<string> {
-  const result = await request<{ message: string }>("/api/test-connection", {
+): Promise<TestConnectionResult> {
+  return request<TestConnectionResult>("/api/test-connection", {
     method: "POST",
     body: JSON.stringify({ server }),
   });
-  return result.message;
+}
+
+/** What `POST /api/test-connection` answers with. */
+export type TestConnectionResult = {
+  message: string;
+  /** Probed architecture + distribution of the target, when it could be read. */
+  system?: WsSystemInfo | null;
+};
+
+/** Architecture + distribution of the machine running sshweb-server, for the
+ *  「本机」 row of the server list. Read from `/etc/os-release` server-side. */
+export async function fetchLocalSystem(): Promise<WsSystemInfo> {
+  return request<WsSystemInfo>("/api/system");
 }
 
 /** Drop a target's recorded SSH host key fingerprint, so the next connection is

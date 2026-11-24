@@ -67,7 +67,23 @@ export type WsServer = {
   /** Server → SSH target round trip for a shell, in milliseconds. `null` when
    *  that shell has no SSH hop (local terminal) or the probe is unanswered. */
   latency?: [Sid, number | null];
+  /** Architecture + distribution of a remote shell's target, probed on the
+   *  connection that was opened for that shell. Persisted into the saved
+   *  server config so the list keeps its distro icon across reloads. */
+  serverInfo?: [Sid, WsSystemInfo];
   error?: string;
+};
+
+/** Architecture + distribution of an SSH target (see `sysinfo.rs`). */
+export type WsSystemInfo = {
+  /** Short display label: `x86_64`, `x86`, `ARM64`, `ARM`, `RISC-V64`, … */
+  arch: string;
+  /** Raw `uname -m` (`armv7l`, `i686`, …) — tooltip only. */
+  machine: string;
+  /** Icon id: the file stem of `static/distro/<id>.svg` (`tux` when unknown). */
+  distro: string;
+  /** Human-readable distribution name (`PRETTY_NAME`) — tooltip only. */
+  distroName: string;
 };
 
 /** A single SSH jump host in a chain (ProxyJump), see the Rust version. */
@@ -123,6 +139,9 @@ export type WsServerConfig = {
   keyId?: string;
   /** SOCKS5 隧道偏好（本机开放端口，访问远程内网服务）。 */
   socks5Tunnel?: WsSocks5Tunnel;
+  /** 目标机的架构与发行版（服务端探测后回传给前端持久化，服务端加密配置里
+   *  也有一份，供 CLI 与回放使用）。缺省 = 还没探测过。 */
+  system?: WsSystemInfo | null;
 };
 
 /** Client message type, see the Rust version. */

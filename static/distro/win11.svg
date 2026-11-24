@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+<defs>
+<linearGradient id="wg1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#50C6F2"></stop><stop offset="1" stop-color="#1E9BDE"></stop></linearGradient>
+<linearGradient id="wg2" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#2CAEEA"></stop><stop offset="1" stop-color="#0A6FC5"></stop></linearGradient>
+<linearGradient id="wg3" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#2CAEEA"></stop><stop offset="1" stop-color="#0A6FC5"></stop></linearGradient>
+<linearGradient id="wg4" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#1689D6"></stop><stop offset="1" stop-color="#0759A8"></stop></linearGradient>
+</defs>
+<rect x="12" y="12" width="45" height="45" rx="8" fill="url(#wg1)"></rect>
+<rect x="63" y="12" width="45" height="45" rx="8" fill="url(#wg2)"></rect>
+<rect x="12" y="63" width="45" height="45" rx="8" fill="url(#wg3)"></rect>
+<rect x="63" y="63" width="45" height="45" rx="8" fill="url(#wg4)"></rect>
+</svg>
