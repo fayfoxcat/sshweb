@@ -182,6 +182,18 @@ pub enum WsServer {
     /// Reply to a `PwdRequest`: the shell's current working directory (or an
     /// empty string when it could not be determined).
     Pwd(Sid, String),
+    /// Reply to a [`WsClient::SftpSuggest`]: the directory and prefix that were
+    /// asked for, echoed back, plus the **subdirectory names** inside that
+    /// directory which start with the prefix, sorted.
+    ///
+    /// The echo is not decoration: keystrokes outpace replies, and the client
+    /// can only drop a stale answer if it can tell *which* request it answers
+    /// (the names alone would let a slow reply for `lo` repaint the list for
+    /// `log`). An empty name list covers every "nothing to offer" case on
+    /// purpose — missing/unreadable directory (the path is still being typed),
+    /// a file instead of a directory, or no match — because the path box must
+    /// never pop an error toast while the user types.
+    SftpSuggest(Sid, String, String, Vec<String>),
     /// Progress of an in-flight `SftpCopy` (remote copy): the shell, the
     /// source path, and cumulative bytes copied so far. Sent throttled so the
     /// frontend can show progress for large copies without flooding the
@@ -292,6 +304,15 @@ pub enum WsClient {
     /// dragged file to the terminal's `pwd`). The runner answers from its
     /// prompt-parsed cwd and replies with [`WsServer::Pwd`].
     PwdRequest(Sid),
+    /// Ask the server which **subdirectories** of `path` start with the
+    /// frontend's typed prefix — the file manager's path-bar autocomplete
+    /// (`SftpSuggest`). `path` is the directory being listed (it may not exist
+    /// while the user is still typing: the reply is then simply empty), and
+    /// `prefix` the part of the next segment already typed. Server-side rather
+    /// than a reuse of `SftpList` because the listing is capped at
+    /// `MAX_LIST_ENTRIES` entries with full metadata, and re-sending a huge
+    /// directory on every keystroke would be neither cheap nor silent.
+    SftpSuggest(Sid, String, String),
     /// Read the shell's **shell history** (`~/.bash_history` / zsh / sh), for
     /// the 「命令片段」 sidebar's history mode. The server reads the file on
     /// the shell's host (local process or remote SFTP) and answers with

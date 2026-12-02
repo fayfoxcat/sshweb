@@ -308,6 +308,13 @@ export function createSessionRuntime(env: RuntimeEnv) {
         env.onFileMessage(message);
         return;
       }
+      if (message.sftpSuggest) {
+        // Path-bar autocomplete reply: same sidebar, same router. It is a
+        // *suggestion* reply (never an error), so it must not be mistaken for
+        // a listing by the upload/bookkeeping paths above.
+        env.onFileMessage(message);
+        return;
+      }
       if (message.pwd) {
         const [sid, path] = message.pwd;
         // The file manager's "locate terminal directory" button listens for

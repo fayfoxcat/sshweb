@@ -260,6 +260,16 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
                 Ok(())
             });
         }
+        WsClient::SftpSuggest(id, path, prefix) => {
+            // Path-bar autocomplete: same rule as every other SFTP branch — it
+            // touches the filesystem (remote: the network), so it must be
+            // spawned. It never reports an error: a missing/half-typed
+            // directory simply yields no suggestions.
+            spawn_op(session, "路径补全失败", move |s| async move {
+                s.sftp_suggest(id, path, prefix).await;
+                Ok(())
+            });
+        }
         WsClient::Ping(stamp) => {
             // Echo the browser's own clock reading: the RTT is measured on the
             // side that can time it. No awaits, no allocation beyond the

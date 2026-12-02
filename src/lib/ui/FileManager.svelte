@@ -14,7 +14,7 @@
   import { lang, t } from "$lib/i18n";
   import type { Srocket } from "$lib/srocket";
   import { formatMode, formatSize } from "$lib/format";
-  import { joinPath, parentOf, basename } from "$lib/path";
+  import { joinPath, parentOf, basename, splitCompletion } from "$lib/path";
   import { fileType } from "$lib/fileicons";
   import {
     collectDropFiles,
@@ -96,6 +96,15 @@
   let editingPath = $state(false);
   let pathDraft = $state("/");
   let pathInput = $state<HTMLInputElement>();
+
+  /** Path-bar autocomplete (坑 111): the directory the dropdown lists, the
+   *  subdirectory names the server returned for it, and the highlighted row.
+   *  The dropdown only exists while the path is being edited, and every reply
+   *  is matched against the box's current text before it is shown (see
+   *  [`applySuggestions`]) — keystrokes outpace SFTP round trips. */
+  let suggestions = $state<string[]>([]);
+  let suggestIndex = $state(-1);
+  let suggestTimer: ReturnType<typeof setTimeout> | null = null;
 
   let renamingName = $state<string | null>(null);
   let renameValue = $state("");
@@ -418,9 +427,138 @@
     }
   }
 
+  /** Current text of the path box.
+   *
+   *  Read from the **element** when it exists, not from `pathDraft`: with
+   *  `bind:value` plus an `oninput` handler Svelte 5 does not guarantee which
+   *  runs first, so the state variable can still hold the previous keystroke
+   *  when the handler fires. The bound variable is the fallback for the frame
+   *  in which the element is not mounted yet. */
+  function draftText(): string {
+    return (pathInput?.value ?? pathDraft).trim();
+  }
+
+  /** Ask the server what completes the draft's last segment (坑 111).
+   *
+   *  Debounced: one request per burst of keystrokes, because every reply is a
+   *  directory read on the shell's host (SFTP round trip for a remote shell).
+   *  Requests are only sent for a `viewShellId`: an unbound panel has no shell
+   *  to list with, and pressing the request into a random sid would be dropped
+   *  server-side (坑 24). */
+  function requestSuggestions() {
+    if (suggestTimer !== null) {
+      clearTimeout(suggestTimer);
+      suggestTimer = null;
+    }
+    if (!srocket || viewShellId === null || !editingPath) {
+      suggestions = [];
+      suggestIndex = -1;
+      return;
+    }
+    const draft = draftText();
+    const { dir, prefix } = splitCompletion(
+      draft.startsWith("/") ? draft : `/${draft}`,
+    );
+    suggestTimer = setTimeout(() => {
+      suggestTimer = null;
+      if (!srocket || viewShellId === null) return;
+      srocket.send({ sftpSuggest: [viewShellId, dir, prefix] });
+    }, 150);
+  }
+
+  /** `sftpSuggest` reply: adopt it only when it answers the **current** text of
+   *  the box. The reply echoes both the directory and the prefix it was for, so
+   *  a slow answer for `/var/lo` cannot repaint the list while the user has
+   *  already typed `/var/log/` (keystrokes easily outpace an SFTP round trip). */
+  function applySuggestions(dir: string, prefix: string, names: string[]) {
+    if (!editingPath) return;
+    const draft = draftText();
+    const current = splitCompletion(
+      draft.startsWith("/") ? draft : `/${draft}`,
+    );
+    if (current.dir !== dir || current.prefix !== prefix) return;
+    suggestions = names;
+    suggestIndex = -1;
+  }
+
+  /** Complete the draft with `name` and keep the dropdown open (the user may
+   *  keep descending), like a shell's tab completion. */
+  function applySuggestion(name: string) {
+    const draft = draftText();
+    const { dir } = splitCompletion(
+      draft.startsWith("/") ? draft : `/${draft}`,
+    );
+    pathDraft = dir === "/" ? `/${name}/` : `${dir}/${name}/`;
+    if (pathInput) pathInput.value = pathDraft;
+    suggestions = [];
+    suggestIndex = -1;
+    requestSuggestions();
+    requestAnimationFrame(() => pathInput?.focus());
+  }
+
+  function clearSuggestions() {
+    suggestions = [];
+    suggestIndex = -1;
+    if (suggestTimer !== null) {
+      clearTimeout(suggestTimer);
+      suggestTimer = null;
+    }
+  }
+
+  /** Arrow / Enter / Escape handling for the open dropdown. Returns true when
+   *  the key belonged to the dropdown (the caller then skips path commit). */
+  function suggestKeydown(event: KeyboardEvent): boolean {
+    if (suggestions.length === 0) return false;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      suggestIndex =
+        suggestIndex === -1
+          ? delta > 0
+            ? 0
+            : suggestions.length - 1
+          : (suggestIndex + delta + suggestions.length) % suggestions.length;
+      // Keep the highlighted row inside the popup's scroll view: the list has
+      // no scrollbar (`.no-scrollbar`), so the wheel and these arrows are the
+      // only ways down — without this the selection could walk off the bottom
+      // edge invisibly.
+      //
+      // Measured with `getBoundingClientRect()` deltas, **not** `offsetTop`:
+      // the rows' `offsetParent` is the absolutely-positioned popup itself, so
+      // `row.offsetTop` is already relative to it and subtracting
+      // `list.offsetTop` (relative to the bar) would scroll to the wrong
+      // place.
+      requestAnimationFrame(() => {
+        const list = document.getElementById("fm-path-suggest");
+        const row = list?.querySelector<HTMLElement>(
+          `[data-suggest-idx="${suggestIndex}"]`,
+        );
+        if (!list || !row) return;
+        const lr = list.getBoundingClientRect();
+        const rr = row.getBoundingClientRect();
+        // Row position in the list's own scroll coordinates.
+        const top = rr.top - lr.top + list.scrollTop;
+        const bottom = top + rr.height;
+        if (top < list.scrollTop) list.scrollTop = top;
+        else if (bottom > list.scrollTop + list.clientHeight) {
+          list.scrollTop = bottom - list.clientHeight;
+        }
+      });
+      return true;
+    }
+    if (event.key === "Tab" && suggestIndex >= 0) {
+      event.preventDefault();
+      applySuggestion(suggestions[suggestIndex]);
+      return true;
+    }
+    return false;
+  }
+
   function startEditPath() {
     pathDraft = path;
     editingPath = true;
+    suggestions = [];
+    suggestIndex = -1;
     requestAnimationFrame(() => {
       pathInput?.focus();
       pathInput?.select();
@@ -429,10 +567,20 @@
 
   function commitPath() {
     if (!editingPath) return;
+    // Read the box (not `pathDraft`): the blur that triggers this may fire
+    // before Svelte flushed the last keystroke into the bound variable.
+    const target = draftText();
     editingPath = false;
-    const target = pathDraft.trim();
-    if (!target || target === path) return;
-    navigateTo(target.startsWith("/") ? target : `/${target}`, "history");
+    clearSuggestions();
+    if (!target) return;
+    // Trailing slashes are the autocomplete's own doing (`/var/log/` after a
+    // completion); `navigateTo` compares the path verbatim, so normalize.
+    const normalized = target.replace(/\/+$/, "") || "/";
+    if (normalized === path) return;
+    navigateTo(
+      normalized.startsWith("/") ? normalized : `/${normalized}`,
+      "history",
+    );
   }
 
   // ---- Selection ---------------------------------------------------------
@@ -1059,6 +1207,14 @@
     } else if (message.sftpCopyProgress) {
       const [, copyFrom, copyBytes] = message.sftpCopyProgress;
       copyBytesByFrom.set(copyFrom, copyBytes);
+    } else if (message.sftpSuggest) {
+      const [suggestShell, suggestDir, suggestPrefix, names] =
+        message.sftpSuggest;
+      // Only the view the box is editing: another server's reply must never
+      // complete this path (the panel can be rebound while a request is out).
+      if (suggestShell === viewShellId) {
+        applySuggestions(suggestDir, suggestPrefix, names);
+      }
     } else if (message.error) {
       applyError(message.error);
     }
@@ -1216,17 +1372,87 @@
       <RefreshCwIcon size="16" />
     </button>
     {#if editingPath}
-      <input
-        bind:this={pathInput}
-        bind:value={pathDraft}
-        class="ml-1 flex-1 rounded border border-indigo-500 bg-zinc-900 px-1 py-0.5 font-mono text-xs text-zinc-100 outline-none"
-        use:enterEscape={{
-          onEnter: commitPath,
-          onEscape: () => (editingPath = false),
-          stopPropagation: true,
-        }}
-        onblur={commitPath}
-      />
+      <!-- Path autocomplete (坑 111): the dropdown hangs under the input, which
+           is why this wrapper is `relative`. Every row completes **into** the
+           box (directories only, trailing slash kept) instead of navigating, so
+           typing `/var/lo` can be finished to `/var/log/` in place. -->
+      <div class="relative ml-1 min-w-0 flex-1">
+        <input
+          bind:this={pathInput}
+          bind:value={pathDraft}
+          class="w-full rounded border border-indigo-500 bg-zinc-900 px-1 py-0.5 font-mono text-xs text-zinc-100 outline-none"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={suggestions.length > 0}
+          aria-controls="fm-path-suggest"
+          oninput={requestSuggestions}
+          onkeydown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              // Escape closes the dropdown first; a second one cancels editing.
+              if (suggestions.length > 0) clearSuggestions();
+              else editingPath = false;
+              return;
+            }
+            if (suggestKeydown(event)) return;
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.stopPropagation();
+              if (suggestIndex >= 0 && suggestions[suggestIndex]) {
+                applySuggestion(suggestions[suggestIndex]);
+              } else {
+                commitPath();
+              }
+            }
+          }}
+          onblur={() => {
+            // A row click uses mousedown+preventDefault, so the input keeps
+            // focus and this only fires for a real click elsewhere.
+            commitPath();
+          }}
+        />
+        {#if suggestions.length > 0}
+          <!-- `tabindex="-1"` (not 0): focus stays in the input — the list is
+               the combobox popup and is driven by Arrow/Enter there, so it must
+               never take the caret. The a11y rule only asks that an interactive
+               role be reachable, and the input's `aria-controls` points here.
+               `onmousedown` keeps the click inside the popup from tearing it
+               down through the input's blur-before-click.
+               `no-scrollbar` (app.css): the list still scrolls with the wheel
+               and ArrowDown, but a scrollbar would eat a third of the narrow
+               sidebar's width and look like a second panel. -->
+          <div
+            id="fm-path-suggest"
+            class="no-scrollbar absolute left-0 right-0 top-full z-30 mt-0.5 max-h-56 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
+            role="listbox"
+            tabindex="-1"
+            onmousedown={(event) => event.stopPropagation()}
+          >
+            {#each suggestions as name, idx (name)}
+              <button
+                type="button"
+                role="option"
+                data-suggest-idx={idx}
+                aria-selected={idx === suggestIndex}
+                class="flex w-full items-center gap-1.5 px-2 py-1 text-left font-mono text-xs transition-colors {idx ===
+                suggestIndex
+                  ? 'bg-indigo-600/50 text-zinc-100'
+                  : 'text-zinc-300 hover:bg-zinc-800'}"
+                onmousedown={(event) => {
+                  // Keep the input focused: a blur would commit the path and
+                  // tear the dropdown down before this click could apply.
+                  event.preventDefault();
+                  applySuggestion(name);
+                }}
+              >
+                <FolderIcon size="12" class="shrink-0 text-amber-400" />
+                <span class="truncate">{name}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
     {:else}
       <button
         class="ml-1 flex-1 truncate text-left font-mono text-xs text-zinc-300 hover:text-zinc-100"

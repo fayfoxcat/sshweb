@@ -264,6 +264,52 @@ impl Session {
         Ok(())
     }
 
+    /// Answer [`WsClient::SftpSuggest`]: the **subdirectories** of `path` that
+    /// start with `prefix`, sorted — the file manager's path-bar autocomplete.
+    ///
+    /// Deliberately **never fails**: the directory usually does not exist yet
+    /// (the user is midway through typing it), the path may be a file, or the
+    /// account may not be allowed to read it. All of those mean "nothing to
+    /// suggest", and popping an error toast over a half-typed path would make
+    /// typing unusable. The empty reply is therefore the same for every case,
+    /// and the frontend simply shows no dropdown.
+    ///
+    /// Only directories are returned (a path box completes directory names);
+    /// the filtering itself is case-insensitive, server-side, so the reply
+    /// stays small for a huge directory. The cap is applied **after** sorting,
+    /// so the list is the alphabetically first N matches rather than N
+    /// arbitrary ones.
+    pub async fn sftp_suggest(&self, id: Sid, path: String, prefix: String) {
+        const MAX_SUGGESTIONS: usize = 40;
+        let needle = prefix.to_lowercase();
+        let dir_for_local = path.clone();
+        let dir_for_send = path.clone();
+        let names = self
+            .run_target(
+                id,
+                move |pool, server| {
+                    let dir = path.clone();
+                    async move { sftp::suggest_remote(&pool, &server, &dir).await }
+                },
+                move || sftp::suggest_local(&dir_for_local),
+                "suggest task",
+            )
+            .await
+            .unwrap_or_else(|err| {
+                tracing::debug!(%id, ?err, "sftp suggest failed (treated as no match)");
+                Vec::new()
+            });
+        let mut matches: Vec<String> = names
+            .into_iter()
+            .filter(|name| name.to_lowercase().starts_with(&needle))
+            .collect();
+        matches.sort_by_key(|name| name.to_lowercase());
+        matches.truncate(MAX_SUGGESTIONS);
+        // Echo the directory and the prefix back: the client drops a reply that
+        // is not for its current request (keystrokes outpace SFTP round trips).
+        self.send(WsServer::SftpSuggest(id, dir_for_send, prefix, matches));
+    }
+
     /// Read a file for a shell.
     pub async fn sftp_read(&self, id: Sid, path: String) -> Result<()> {
         let path_for_send = path.clone();

@@ -53,6 +53,13 @@ export type WsServer = {
    *  when it could not be determined). Used to upload dropped files to the
    *  terminal's current directory. */
   pwd?: [Sid, string];
+  /** Reply to a `sftpSuggest`: [shell, the directory asked for, the prefix asked
+   *  for, matching **subdirectory** names, sorted]. The two echoes let the
+   *  client drop a stale answer (keystrokes outpace replies); an empty list
+   *  covers every "nothing to offer" case (missing/unreadable directory while
+   *  the user is still typing, a file instead of a directory, no match) — the
+   *  path box never errors. */
+  sftpSuggest?: [Sid, string, string, string[]];
   /** Progress of an in-flight remote `sftpCopy`: [shell, source path,
    *  cumulative bytes copied so far], sent throttled for the progress line. */
   sftpCopyProgress?: [Sid, string, number];
@@ -184,6 +191,10 @@ export type WsClient = {
   /** Ask a shell for its current working directory (for uploading a dragged
    *  file to the terminal's `pwd`). The server replies with `pwd`. */
   pwdRequest?: Sid;
+  /** Ask the server which **subdirectories** of `path` start with `prefix` —
+   *  the file manager's path-bar autocomplete. The directory may not exist
+   *  yet (the user is still typing); the reply is then simply an empty list. */
+  sftpSuggest?: [Sid, string, string];
   /** Ask the server for the shell's shell history (the 「命令片段」 sidebar's
    *  history mode). The server reads the history file on the shell's host and
    *  replies with `commandHistory`. */

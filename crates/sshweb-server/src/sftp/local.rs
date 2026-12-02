@@ -8,6 +8,41 @@ use bytes::Bytes;
 use super::MAX_LIST_ENTRIES;
 use crate::web::protocol::SftpEntry;
 
+/// List the **directory names** inside a local directory, for the file
+/// manager's path-bar autocomplete.
+///
+/// Unlike [`list_local`] this is a cheap names-only pass (no per-entry stat,
+/// which is what makes it affordable to call on every keystroke) and it does
+/// **not** fail usefully: the caller turns any error into "no suggestions",
+/// because the directory is usually still being typed. Symlinks that point at
+/// directories are included (a path box must be able to complete them);
+/// symlink loops are not followed here — the entry is either a directory
+/// according to `metadata()` or it is not.
+pub fn suggest_local(path: &str) -> Result<Vec<String>> {
+    let rd = std::fs::read_dir(path).with_context(|| format!("cannot list directory: {path}"))?;
+    let mut names = Vec::new();
+    for item in rd {
+        if names.len() >= MAX_LIST_ENTRIES {
+            break;
+        }
+        let item = item?;
+        let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            // A symlink to a directory completes too: the path box is about
+            // reaching a directory the shell would accept, not about lstat.
+            || (std::fs::symlink_metadata(item.path())
+                .map(|md| md.file_type().is_symlink())
+                .unwrap_or(false)
+                && std::fs::metadata(item.path())
+                    .map(|md| md.is_dir())
+                    .unwrap_or(false));
+        if !is_dir {
+            continue;
+        }
+        names.push(item.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
+}
+
 /// List a local directory on the server.
 pub fn list_local(path: &str) -> Result<(Vec<SftpEntry>, bool)> {
     let mut entries = Vec::new();

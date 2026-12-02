@@ -552,17 +552,60 @@ impl Session {
     }
 
     /// Apply a new tab display order. `ids` must be a permutation of the
-    /// current shell ids; the shells vector is reordered and the new order
-    /// broadcast, so every client (and a later reconnect replay) sees the same
-    /// tab order.
+    /// **visible** shell ids; the visible shells are reordered and the new
+    /// order broadcast, so every client (and a later reconnect replay) sees the
+    /// same tab order.
+    ///
+    /// The request only ever names tabs the client can see, but `self.shells`
+    /// also holds the **headless SFTP shells** (`hidden`, no tab — 已知坑 24).
+    /// Validating against the whole vector made every drag fail with
+    /// `invalid shell list` as soon as one SFTP view had been opened (and the
+    /// file manager opens one on its own), so the comparison is against
+    /// [`Self::list_shells`] only, and the hidden entries keep their relative
+    /// order at the end of the vector (they have no visible position to
+    /// preserve, and every lookup goes through `list_shells` / `find`).
     pub fn reorder_shells(&self, ids: Vec<Sid>) -> Result<()> {
         {
             let mut shells = self.shells.write();
-            let current: Vec<Sid> = shells.iter().map(|(sid, _)| *sid).collect();
-            if ids.len() != current.len() || current.iter().any(|sid| !ids.contains(sid)) {
+            let current: Vec<Sid> = shells
+                .iter()
+                .filter(|(_, shell)| !shell.hidden)
+                .map(|(sid, _)| *sid)
+                .collect();
+            // A permutation of the visible tabs: same count, all known, no
+            // duplicates (a duplicate would otherwise sort the other old
+            // position out of the list).
+            let mut seen = std::collections::HashSet::with_capacity(ids.len());
+            if ids.len() != current.len()
+                || current.iter().any(|sid| !ids.contains(sid))
+                || !ids.iter().all(|sid| seen.insert(*sid))
+            {
                 bail!("cannot reorder shells: invalid shell list");
             }
-            shells.sort_by_key(|(sid, _)| ids.iter().position(|id| id == sid).unwrap());
+            // Visible shells first, in the order the client sent; the hidden
+            // (headless SFTP) shells keep their relative order at the end. They
+            // have no visible position to preserve, and every lookup goes
+            // through `list_shells` / `find`, never by index.
+            let hidden_ids: Vec<Sid> = shells
+                .iter()
+                .filter(|(_, shell)| shell.hidden)
+                .map(|(sid, _)| *sid)
+                .collect();
+            let mut by_id: std::collections::HashMap<Sid, Shell> =
+                shells.drain(..).map(|(sid, shell)| (sid, shell)).collect();
+            let mut reordered: Vec<(Sid, Shell)> =
+                Vec::with_capacity(current.len() + hidden_ids.len());
+            for sid in &ids {
+                if let Some(shell) = by_id.remove(sid) {
+                    reordered.push((*sid, shell));
+                }
+            }
+            for sid in hidden_ids {
+                if let Some(shell) = by_id.remove(&sid) {
+                    reordered.push((sid, shell));
+                }
+            }
+            *shells = reordered;
         }
         self.sync_shells();
         Ok(())
@@ -894,5 +937,65 @@ impl Session {
             Some(None) => ShellStats::Machine,
             None => ShellStats::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A session with a throwaway config file. `#[tokio::test]` is required:
+    /// `Session::new` spawns the write worker, which needs a runtime.
+    fn test_session() -> Arc<Session> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sshweb-reorder-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let config = ConfigStore::new(dir.join("config.enc")).unwrap();
+        Session::new("reorder-test".into(), "/bin/sh".into(), config)
+    }
+
+    /// 已知坑 110: the file manager's headless SFTP shell is part of
+    /// `self.shells` but has no tab, so validating a drag against the whole
+    /// vector rejected every reorder after any SFTP view had been opened.
+    #[tokio::test]
+    async fn reorder_accepts_the_visible_tabs_while_a_headless_shell_exists() {
+        let session = test_session();
+        let (a, _ra) = session.insert_shell(None, false, None, "a".into());
+        let (b, _rb) = session.insert_shell(None, false, None, "b".into());
+        let (hidden, _rh) = session.insert_shell(None, true, None, String::new());
+
+        session
+            .reorder_shells(vec![b, a])
+            .expect("a permutation of the visible tabs must be accepted");
+
+        let visible: Vec<Sid> = session.list_shells().iter().map(|(sid, _)| *sid).collect();
+        assert_eq!(visible, vec![b, a], "the tabs must follow the new order");
+        assert!(
+            session.has_shell(hidden),
+            "the headless SFTP shell must survive the reorder"
+        );
+    }
+
+    #[tokio::test]
+    async fn reorder_still_rejects_a_list_that_is_not_a_permutation() {
+        let session = test_session();
+        let (a, _ra) = session.insert_shell(None, false, None, "a".into());
+        let (b, _rb) = session.insert_shell(None, false, None, "b".into());
+
+        // Missing a tab, a duplicate, and an unknown sid are all rejected —
+        // otherwise a stale client could drop or clone a tab.
+        assert!(session.reorder_shells(vec![a]).is_err());
+        assert!(session.reorder_shells(vec![a, b, b]).is_err());
+        assert!(session.reorder_shells(vec![a, Sid(999)]).is_err());
+        assert_eq!(
+            session.list_shells().len(),
+            2,
+            "a rejected list changes nothing"
+        );
     }
 }

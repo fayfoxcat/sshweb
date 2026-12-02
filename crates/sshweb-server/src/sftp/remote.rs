@@ -90,6 +90,64 @@ pub async fn list_remote(
     Ok((entries, truncated))
 }
 
+/// List the **directory names** inside a remote directory, for the file
+/// manager's path-bar autocomplete.
+///
+/// The sibling of `local::suggest_local`: one opendir + readdir pass, no
+/// per-entry stat for regular directories (the caller only completes names).
+/// Directory-ness comes from the entry's own attributes; a **symlink** gets
+/// one follow-up `stat` and is kept only when it resolves to a directory —
+/// the same rule as the local side, so a link to a *file* is not offered as a
+/// directory completion. Errors are not distinguished from "no such
+/// directory": the caller reports an empty suggestion list either way (the
+/// directory is usually still being typed).
+pub async fn suggest_remote(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    path: &str,
+) -> Result<Vec<String>> {
+    let sftp = pool.client(server).await?;
+    let mut fs = sftp.fs();
+    let mut names = Vec::new();
+    let dir = fs
+        .open_dir(path)
+        .await
+        .with_context(|| format!("SFTP opendir failed: {path}"))?;
+    let rd = dir.read_dir();
+    futures_util::pin_mut!(rd);
+    while let Some(item) = rd.next().await {
+        if names.len() >= MAX_LIST_ENTRIES {
+            break;
+        }
+        let Ok(entry) = item else { continue };
+        if entry.filename() == Path::new(".") || entry.filename() == Path::new("..") {
+            continue;
+        }
+        let md = entry.metadata();
+        let mut is_dir = md.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if !is_dir && md.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+            // One stat per symlink (not per entry): a link to a file must not
+            // show up as a completable directory.
+            let target = format!("{}/{}", path.trim_end_matches('/'), name_of(&entry));
+            is_dir = match fs.metadata(&target).await {
+                Ok(tmd) => tmd.file_type().map(|t| t.is_dir()).unwrap_or(false),
+                Err(_) => false,
+            };
+        }
+        if !is_dir {
+            continue;
+        }
+        names.push(name_of(&entry));
+    }
+    Ok(names)
+}
+
+/// Filename of a remote directory entry as a lossy `String` (the same
+/// rendering the listing uses, 已知坑 101).
+fn name_of(entry: &openssh_sftp_client::fs::DirEntry) -> String {
+    entry.filename().to_string_lossy().into_owned()
+}
+
 /// Read a file from a remote SSH shell into memory.
 pub async fn read_remote(pool: &SftpPool, server: &ServerConfig, path: &str) -> Result<Bytes> {
     with_remote(pool, server, "SFTP read failed", |sftp| async move {
