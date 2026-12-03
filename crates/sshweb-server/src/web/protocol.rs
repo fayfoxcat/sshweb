@@ -199,6 +199,16 @@ pub enum WsServer {
     /// frontend can show progress for large copies without flooding the
     /// output queue.
     SftpCopyProgress(Sid, String, u64),
+    /// Outcome of a [`WsClient::SftpRemoveMany`]: the paths that were deleted,
+    /// the human-readable failure lines (capped), and the **total** number of
+    /// failures (which can exceed the reported lines).
+    ///
+    /// One summary message instead of N per-path `SftpOk`s: a multi-select
+    /// delete can name thousands of rows, and the outbound queue is a bounded
+    /// `try_send` that silently drops for a slow consumer (坑 21) — the client
+    /// would then wait for acks that will never arrive. The four elements are
+    /// `[sid, removed paths, failure lines, failed count]`.
+    SftpRemoveDone(Sid, Vec<String>, Vec<String>, u64),
     /// Reply to a [`WsClient::CommandHistoryRequest`]: the shell's history
     /// entries, **most recent first**, deduplicated and capped (see
     /// `session::history`). The third element is a notice for the case where
@@ -296,6 +306,19 @@ pub enum WsClient {
     SftpMkdir(Sid, String),
     /// Delete a file or directory in a shell.
     SftpRemove(Sid, String, bool),
+    /// Delete **several** paths in one operation (`(path, is_dir)` pairs) — the
+    /// file manager's multi-select delete.
+    ///
+    /// One message instead of N `SftpRemove`s because `web/socket.rs::spawn_op`
+    /// caps concurrent operations per session (`MAX_CONCURRENT_OPS`): every
+    /// request past the cap was refused with
+    /// 「删除失败：操作过多，请稍后再试」, so selecting more than a handful
+    /// of rows could never be deleted (已知坑 123). The server walks the
+    /// list **sequentially inside this one operation**, acknowledges the
+    /// batch with a single [`WsServer::SftpRemoveDone`], and does not abort
+    /// on the first failure — an unreadable entry must not keep the rest of
+    /// the selection alive.
+    SftpRemoveMany(Sid, Vec<(String, bool)>),
     /// Rename (move) a file or directory in a shell.
     SftpRename(Sid, String, String),
     /// Copy a file or directory (recursively) in a shell.

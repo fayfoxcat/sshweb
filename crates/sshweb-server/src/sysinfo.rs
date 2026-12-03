@@ -55,11 +55,21 @@ pub const FALLBACK_ICON: &str = "tux";
 /// RHEL 7+, Kylin, UOS, Linx, openEuler, Anolis, …). The legacy `*-release`
 /// loop is the fallback for pre-systemd robots: those files have no `KEY=VALUE`
 /// shape, so their text is scanned for keywords instead.
+///
+/// Neither of those exists on **macOS** (or on a Windows sshd), so a third
+/// source is needed there: `uname -s` names the OS family, and on Darwin
+/// `sw_vers` provides the display name. Emitting them as `SYS=` /
+/// `MACOS_NAME=` `MACOS_VERSION=` keeps a single parser (see 已知坑 122).
 const PROBE_CMD: &str = concat!(
     "echo '@@BEGIN@@'; ",
+    "echo \"SYS=$(uname -s 2>/dev/null)\"; ",
     "echo \"ARCH=$(uname -m 2>/dev/null)\"; ",
     "echo '@@OS@@'; ",
     "cat /etc/os-release 2>/dev/null; cat /usr/lib/os-release 2>/dev/null; ",
+    "if [ \"$(uname -s 2>/dev/null)\" = Darwin ]; then ",
+    "echo \"MACOS_NAME=$(/usr/bin/sw_vers -productName 2>/dev/null)\"; ",
+    "echo \"MACOS_VERSION=$(/usr/bin/sw_vers -productVersion 2>/dev/null)\"; ",
+    "fi; ",
     "echo '@@REL@@'; ",
     "for f in /etc/linx-release /etc/kylin-release /etc/neokylin-release ",
     "/etc/redhat-release /etc/system-release /etc/debian_version /etc/lsb-release; ",
@@ -260,6 +270,28 @@ fn parse_os_release(text: &str) -> HashMap<String, String> {
     map
 }
 
+/// Icon id decided by the **kernel name alone** (`uname -s`), or `None` for a
+/// system the `/etc/os-release` path can answer.
+///
+/// `Darwin` and the Cygwin/MSYS/MinGW kernels have **no `/etc/os-release` and
+/// no legacy `*-release` file at all**, so the two Linux sources are not merely
+/// empty there — they are the wrong question (已知坑 122). A macOS target must
+/// be recognised here, otherwise every Mac falls back to Tux.
+fn os_family_icon(kernel: &str) -> Option<&'static str> {
+    let kernel = kernel.trim().to_ascii_lowercase();
+    if kernel.contains("darwin") {
+        Some("macos")
+    } else if kernel.contains("mingw")
+        || kernel.contains("msys")
+        || kernel.contains("cygwin")
+        || kernel.contains("windows")
+    {
+        Some("win11")
+    } else {
+        None
+    }
+}
+
 /// Resolve a distribution to an icon id.
 ///
 /// Order matters and mirrors how `os-release` is specified: `ID` first, then
@@ -299,6 +331,7 @@ fn icon_for(id: &str, id_like: &str, name: &str, legacy: &str) -> String {
 /// Tolerant by construction: every field is optional and an empty result is a
 /// valid answer (the UI then shows the fallback icon and no arch chip).
 pub fn parse_probe(text: &str) -> SystemInfo {
+    let mut kernel = String::new();
     let mut machine = String::new();
     let mut os_release = String::new();
     let mut legacy = String::new();
@@ -323,6 +356,8 @@ pub fn parse_probe(text: &str) -> SystemInfo {
             0 => {
                 if let Some(rest) = line.trim().strip_prefix("ARCH=") {
                     machine = rest.trim().to_string();
+                } else if let Some(rest) = line.trim().strip_prefix("SYS=") {
+                    kernel = rest.trim().to_string();
                 }
             }
             1 => {
@@ -339,7 +374,7 @@ pub fn parse_probe(text: &str) -> SystemInfo {
     let fields = parse_os_release(&os_release);
     let get = |key: &str| fields.get(key).map(String::as_str).unwrap_or("");
     let pretty = get("PRETTY_NAME");
-    let name = if !pretty.is_empty() {
+    let mut name = if !pretty.is_empty() {
         pretty.to_string()
     } else if !get("NAME").is_empty() {
         get("NAME").to_string()
@@ -356,12 +391,38 @@ pub fn parse_probe(text: &str) -> SystemInfo {
             .to_string()
     };
 
+    // macOS has no `os-release`: its display name comes from `sw_vers`
+    // (`MACOS_NAME` / `MACOS_VERSION`, emitted by the probe) and its identity
+    // from `uname -s` (已知坑 122).
+    let family = os_family_icon(&kernel);
+    if family == Some("macos") && name.is_empty() {
+        let product = {
+            let product = get("MACOS_NAME");
+            if product.is_empty() {
+                "macOS"
+            } else {
+                product
+            }
+        };
+        let version = get("MACOS_VERSION");
+        name = if version.is_empty() {
+            product.to_string()
+        } else {
+            format!("{product} {version}")
+        };
+    }
+
     let id = get("ID");
     let id_like = get("ID_LIKE");
     SystemInfo {
         arch: arch_label(&machine),
         machine,
-        distro: icon_for(id, id_like, &name, &legacy),
+        // The kernel comes first: on Darwin every `/etc/os-release` lookup is
+        // vacuously empty, and an unconditional keyword scan over an empty
+        // haystack can only ever produce the Tux fallback.
+        distro: family
+            .map(str::to_string)
+            .unwrap_or_else(|| icon_for(id, id_like, &name, &legacy)),
         distro_name: name,
     }
 }
@@ -424,6 +485,14 @@ pub fn probe_local() -> SystemInfo {
         other => other,
     }
     .to_string();
+    // Kernel name, from the compile-time OS: a macOS build of the server has no
+    // `/etc/os-release` either, so the same 已知坑 122 rule must apply here.
+    let kernel = match std::env::consts::OS {
+        "macos" => "Darwin",
+        "windows" => "Windows",
+        other => other,
+    }
+    .to_string();
     let mut os_release = String::new();
     for path in ["/etc/os-release", "/usr/lib/os-release"] {
         if let Ok(text) = std::fs::read_to_string(path) {
@@ -440,17 +509,23 @@ pub fn probe_local() -> SystemInfo {
     }
     let fields = parse_os_release(&os_release);
     let get = |key: &str| fields.get(key).map(String::as_str).unwrap_or("");
-    let name = if !get("PRETTY_NAME").is_empty() {
+    let family = os_family_icon(&kernel);
+    let mut name = if !get("PRETTY_NAME").is_empty() {
         get("PRETTY_NAME").to_string()
     } else if !get("NAME").is_empty() {
         get("NAME").to_string()
     } else {
         String::new()
     };
+    if family == Some("macos") && name.is_empty() {
+        name = "macOS".to_string();
+    }
     SystemInfo {
         arch: arch_label(&machine),
         machine,
-        distro: icon_for(get("ID"), get("ID_LIKE"), &name, &legacy),
+        distro: family
+            .map(str::to_string)
+            .unwrap_or_else(|| icon_for(get("ID"), get("ID_LIKE"), &name, &legacy)),
         distro_name: name,
     }
 }
@@ -557,6 +632,47 @@ mod tests {
         assert_eq!(info.distro, FALLBACK_ICON);
     }
 
+    /// 已知坑 122: macOS has no `/etc/os-release` and no legacy `*-release`
+    /// file, so scanning those two sources can only ever answer "Tux". The
+    /// kernel name (`uname -s`) plus `sw_vers` are what identify a Mac.
+    #[test]
+    fn macos_is_recognised_from_the_kernel_name() {
+        let text =
+            "SYS=Darwin\nARCH=arm64\n@@OS@@\nMACOS_NAME=macOS\nMACOS_VERSION=14.5\n@@REL@@\n";
+        let info = parse_probe(text);
+        assert_eq!(info.machine, "arm64");
+        assert_eq!(info.arch, "ARM64");
+        assert_eq!(info.distro, "macos");
+        assert_eq!(info.distro_name, "macOS 14.5");
+    }
+
+    /// The same host with no `sw_vers` output (a stripped-down sshd still has
+    /// `uname`) must keep its icon and still get a readable name.
+    #[test]
+    fn macos_without_sw_vers_still_gets_its_icon_and_a_name() {
+        let info = parse_probe("SYS=Darwin\nARCH=x86_64\n@@OS@@\n@@REL@@\n");
+        assert_eq!(info.distro, "macos");
+        assert_eq!(info.distro_name, "macOS");
+    }
+
+    /// A Windows sshd (Cygwin / MSYS / OpenSSH for Windows) has the same two
+    /// empty sources; the kernel name decides.
+    #[test]
+    fn non_unix_kernel_names_pick_the_windows_icon() {
+        for kernel in ["CYGWIN_NT-10.0", "MSYS_NT-10.0-19045", "MINGW64_NT-10.0"] {
+            let info = parse_probe(&format!("SYS={kernel}\nARCH=x86_64\n@@OS@@\n@@REL@@\n"));
+            assert_eq!(info.distro, "win11", "kernel {kernel}");
+        }
+    }
+
+    /// The kernel name must never override a real `os-release`: Linux targets
+    /// (the overwhelming majority) answer `Linux` there.
+    #[test]
+    fn a_linux_kernel_name_leaves_the_os_release_answer_alone() {
+        let info = parse_probe("SYS=Linux\nARCH=x86_64\n@@OS@@\nID=debian\n@@REL@@\n");
+        assert_eq!(info.distro, "debian");
+    }
+
     /// The probe script must stay a single line of POSIX sh that no shell can
     /// mis-split, and must end with the legacy loop (otherwise a quoted heredoc
     /// in a future edit could swallow it).
@@ -568,6 +684,8 @@ mod tests {
             "@@OS@@",
             "@@REL@@",
             "uname -m",
+            "uname -s",
+            "sw_vers",
             "/etc/os-release",
         ] {
             assert!(PROBE_CMD.contains(marker), "missing {marker}");

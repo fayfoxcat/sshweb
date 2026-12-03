@@ -16,15 +16,12 @@ const zh = {
   // Auth gate
   "auth.loading": "正在连接服务端…",
   "auth.loginTitle": "登录 sshweb",
-  "auth.setupTitle": "首次访问设置",
   "auth.loginHint": "请输入页面访问密码后继续。",
-  "auth.setupHint": "请设置页面访问密码。密码会用于保护并加密服务端配置文件。",
   "auth.password": "访问密码",
   "auth.confirm": "确认访问密码",
   "auth.minLength": "密码至少需要 6 个字符。",
   "auth.processing": "处理中…",
   "auth.login": "登录",
-  "auth.setup": "设置并进入",
   "auth.empty": "请输入访问密码。",
   "auth.mismatch": "两次输入的访问密码不一致。",
   "auth.errConnect": "无法连接服务端",
@@ -188,6 +185,8 @@ const zh = {
   "file.toastClipCut": "已剪切到剪贴板。",
   "file.toastDeleted": "删除 {name} 成功",
   "file.toastDeletedMany": "删除 {n} 项成功",
+  "file.toastDeletedPartial": "已删除 {ok} 项，{failed} 项失败：{detail}",
+  "file.toastDeleteFailed": "删除 {n} 项失败：{detail}",
   "file.uploaded": "{name} 已上传完成到 {dir}。",
   "file.toastPasteCopied": "复制成功，共 {n} 项。",
   "file.toastPasteMoved": "剪切成功，共 {n} 项。",
@@ -254,8 +253,6 @@ const zh = {
   "servers.proxyHint":
     "通过 HTTP/SOCKS5 代理连接目标服务器,适用于本机无法直连目标的网络。",
   "servers.proxyType": "类型",
-  "servers.proxyHost": "主机",
-  "servers.proxyPort": "端口",
   "servers.proxyUser": "用户名(可选)",
   "servers.proxyPass": "密码(可选)",
   // SOCKS5 隧道(入站代理到远程内网)
@@ -278,14 +275,12 @@ const zh = {
   "servers.socks5DirectNeedConfig":
     "未启用本机 SOCKS5 代理,请先在本机设置中勾选启用。",
   "servers.socks5Start": "启动 SOCKS5 隧道",
-  "servers.socks5Stop": "关闭 SOCKS5 隧道",
   "servers.socks5StopAt": "关闭 SOCKS5 隧道(socks5://127.0.0.1:{port})",
   "servers.socks5Started":
     "已开启 {name} 的 SOCKS5 隧道:socks5://127.0.0.1:{port}",
   "servers.socks5Stopped": "已关闭 {name} 的 SOCKS5 隧道。",
   "servers.socks5NeedConfig":
     "未启用 SOCKS5 隧道,请先在服务器配置中勾选启用并设置端口。",
-  "servers.socks5ErrPort": "本地端口不可用或已被占用。",
   "servers.errHostUser": "主机和用户名不能为空。",
   "servers.errPassword": "请填写密码。",
   "servers.updated": "已更新服务器「{name}」。",
@@ -319,7 +314,6 @@ const zh = {
   "servers.keyInstallLabel": "SSH 密码(仅本次使用,不保存)",
   "servers.keyInstallBtn": "一键上传",
   "servers.errKeyRequired": "请选择或生成一个密钥。",
-  "servers.errInstallPwd": "请输入 SSH 密码以安装公钥。",
   "servers.test": "测试",
   "servers.testing": "测试中…",
 
@@ -338,6 +332,8 @@ const zh = {
 
   // 命令片段侧栏
   "session.titleSnippets": "命令片段",
+  "session.tabs": "终端标签",
+  "session.titleEditors": "已打开的文件",
   "snippet.add": "新增命令",
   "snippet.addHint": "保存一条常用命令",
   "snippet.history": "历史命令",
@@ -413,6 +409,19 @@ const zh = {
   "api.requestFailed": "请求失败 ({status})",
   "api.invalidResponse":
     "服务端返回了无效响应(服务端可能已过旧,请重启服务端后刷新页面)。",
+
+  // Page title (`+page.svelte`, the terminal page)
+  "page.title": "远程终端",
+
+  // Error page (`+error.svelte`)
+  "error.notFound": "404 未找到。",
+  "error.notFoundHint": "找不到此页面，很抱歉！",
+  "error.generic": "错误 {status}。",
+  "error.genericHint": "发生意外错误。",
+  "error.retry": "也许可以稍后再试？如果您有任何反馈，欢迎到项目",
+  "error.issueLink": "提交 issue",
+  "error.issueSuffix": "。",
+  "error.home": "返回首页",
   // 主机密钥变更 (坑 80)
   "hostkey.title": "服务器主机密钥已变更",
   "hostkey.message":
@@ -427,6 +436,6 @@ const zh = {
 };
 
 /** Every key the UI can translate; `en` must cover exactly this set. */
-export type ZhKey = keyof typeof zh;
+export type MessageKey = keyof typeof zh;
 
 export { zh };

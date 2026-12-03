@@ -4,19 +4,77 @@
 //! `/proc/net/dev` deltas between successive samples; memory usage is read
 //! from `/proc/meminfo`. On unsupported platforms these report zero.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use parking_lot::Mutex;
 use serde::Serialize;
 
-/// Tracks the previous samples to compute rates over an interval.
+/// One consistent snapshot of the machine's raw counters.
+///
+/// All four counters (plus the timestamp) are read together, so the deltas of
+/// two snapshots describe the *same* interval — see 已知坑 48.
+#[derive(Debug, Clone, Copy, Default)]
+struct Counters {
+    cpu_busy: u64,
+    cpu_total: u64,
+    rx: u64,
+    tx: u64,
+    time_ms: u64,
+}
+
+impl Counters {
+    /// Read every counter of this machine once (blocking `/proc` reads; run it
+    /// off the async runtime, see [`SystemStats::sample`]).
+    fn read() -> Self {
+        let (cpu_busy, cpu_total) = cpu_counters();
+        let (rx, tx) = network_counters();
+        Self {
+            cpu_busy,
+            cpu_total,
+            rx,
+            tx,
+            time_ms: now_ms(),
+        }
+    }
+}
+
+/// One computed sample of the local machine, ready to be published.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    /// CPU usage percentage (0.0 to 100.0).
+    pub cpu: f64,
+    /// Memory usage percentage (0.0 to 100.0).
+    pub memory: f64,
+    /// Download (host receive) rate in bytes/second.
+    pub down: f64,
+    /// Upload (host transmit) rate in bytes/second.
+    pub up: f64,
+    /// Unix time in seconds.
+    pub time: u64,
+    /// Raw byte delta behind `down` and the interval it was divided by. Only
+    /// read by tests, which need them to prove that overlapping samples
+    /// attribute every byte exactly once.
+    #[cfg(test)]
+    pub rx_delta: u64,
+    /// Raw byte delta behind `up` (see `rx_delta`).
+    #[cfg(test)]
+    pub tx_delta: u64,
+    /// Interval the deltas above were measured over, in milliseconds.
+    #[cfg(test)]
+    pub dt_ms: u64,
+}
+
+/// Tracks the previous counter snapshot to compute rates over an interval.
+///
+/// The state is a plain value behind a [`Mutex`], **not** a set of atomics: the
+/// "read the counters → compute deltas → store the new baseline" sequence has
+/// to be one atomic step. With per-field `swap`s two concurrent `/api/stats`
+/// requests (the frontend polls once a second) could take each other's
+/// baseline, so one saw Δ≈0 (rate 0) while the other divided a real delta by
+/// a ~0 ms interval (a spike). See 已知坑 48.
 #[derive(Debug)]
 pub struct SystemStats {
-    last_busy: AtomicU64,
-    last_total: AtomicU64,
-    last_rx: AtomicU64,
-    last_tx: AtomicU64,
-    last_time: AtomicU64,
+    last: Mutex<Counters>,
 }
 
 impl Default for SystemStats {
@@ -28,60 +86,56 @@ impl Default for SystemStats {
 impl SystemStats {
     /// Create a new stats tracker, initializing the baseline sample.
     pub fn new() -> Self {
-        let (busy, total) = cpu_counters();
-        let (rx, tx) = network_counters();
+        Self::seeded(Counters::read())
+    }
+
+    /// A tracker whose first sample is compared against `baseline` (also used
+    /// by the tests, which need a known starting point).
+    fn seeded(baseline: Counters) -> Self {
         Self {
-            last_busy: AtomicU64::new(busy),
-            last_total: AtomicU64::new(total),
-            last_rx: AtomicU64::new(rx),
-            last_tx: AtomicU64::new(tx),
-            last_time: AtomicU64::new(now_ms()),
+            last: Mutex::new(baseline),
         }
     }
 
-    /// Sample the current CPU usage percentage (0.0 to 100.0).
-    pub fn cpu_usage(&self) -> f64 {
-        let (busy, total) = cpu_counters();
-        let last_busy = self.last_busy.swap(busy, Ordering::Relaxed);
-        let last_total = self.last_total.swap(total, Ordering::Relaxed);
-
-        let busy_delta = busy.saturating_sub(last_busy);
-        let total_delta = total.saturating_sub(last_total);
-        if total_delta == 0 {
-            0.0
-        } else {
-            (busy_delta as f64 / total_delta as f64) * 100.0
-        }
-    }
-
-    /// Sample the current memory usage percentage (0.0 to 100.0).
-    pub fn memory_usage(&self) -> f64 {
-        memory_usage()
-    }
-
-    /// Sample the current (download, upload) rates in bytes/second.
+    /// Sample every local counter once and compute the deltas against the
+    /// previous sample.
     ///
-    /// Both rates are computed from a single counter sample and one shared
-    /// timestamp, so the two measurements never disturb each other (each
-    /// `net_rate` call used to swap the timestamp, inflating the second rate).
-    pub fn net_rates(&self) -> (f64, f64) {
-        let (rx, tx) = network_counters();
-        let last_rx = self.last_rx.swap(rx, Ordering::Relaxed);
-        let last_tx = self.last_tx.swap(tx, Ordering::Relaxed);
-        let now = now_ms();
-        let last_time = self.last_time.swap(now, Ordering::Relaxed);
-        let interval_ms = now.saturating_sub(last_time).max(1);
-        let rx_rate = bytes_per_sec(rx.saturating_sub(last_rx), interval_ms);
-        let tx_rate = bytes_per_sec(tx.saturating_sub(last_tx), interval_ms);
-        (rx_rate, tx_rate)
+    /// **Blocking**: reads `/proc/stat`, `/proc/net/dev` and `/proc/meminfo`,
+    /// so callers on the async runtime must wrap it in
+    /// `tokio::task::spawn_blocking` (the `/api/stats` handler does).
+    pub(crate) fn sample(&self) -> Sample {
+        self.sample_with(|| (Counters::read(), memory_usage()))
     }
 
-    /// Returns the current unix time in seconds.
-    pub fn now(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+    /// [`Self::sample`] with an injectable counter source, so the update
+    /// sequence can be tested deterministically. `read` runs **inside** the
+    /// lock: that is what makes the read → compute → store sequence atomic
+    /// (and what keeps the synthetic counters in the tests strictly ordered).
+    fn sample_with<R>(&self, read: R) -> Sample
+    where
+        R: FnOnce() -> (Counters, f64),
+    {
+        let mut last = self.last.lock();
+        let (cur, memory) = read();
+        let prev = std::mem::replace(&mut *last, cur);
+        let dt_ms = cur.time_ms.saturating_sub(prev.time_ms);
+        let (down, up) = rates((prev.rx, prev.tx), (cur.rx, cur.tx), dt_ms);
+        Sample {
+            cpu: cpu_percent(
+                (prev.cpu_busy, prev.cpu_total),
+                (cur.cpu_busy, cur.cpu_total),
+            ),
+            memory,
+            down,
+            up,
+            time: cur.time_ms / 1000,
+            #[cfg(test)]
+            rx_delta: cur.rx.saturating_sub(prev.rx),
+            #[cfg(test)]
+            tx_delta: cur.tx.saturating_sub(prev.tx),
+            #[cfg(test)]
+            dt_ms,
+        }
     }
 }
 
@@ -95,6 +149,31 @@ fn now_ms() -> u64 {
 /// Byte-rate of a counter delta over `dt_ms` milliseconds.
 fn bytes_per_sec(delta: u64, dt_ms: u64) -> f64 {
     delta as f64 * 1000.0 / dt_ms.max(1) as f64
+}
+
+/// `(download, upload)` rates between two network counter snapshots taken
+/// `dt_ms` apart (both from the **same** pair of snapshots, so the two rates
+/// describe the same interval).
+///
+/// `dt_ms` is clamped to at least 1 ms: two samples taken within the same
+/// millisecond must not divide by ~0 and report a multi-GB/s spike.
+fn rates(prev: (u64, u64), cur: (u64, u64), dt_ms: u64) -> (f64, f64) {
+    let dt_ms = dt_ms.max(1);
+    (
+        bytes_per_sec(cur.0.saturating_sub(prev.0), dt_ms),
+        bytes_per_sec(cur.1.saturating_sub(prev.1), dt_ms),
+    )
+}
+
+/// CPU usage percentage between two `(busy, total)` jiffy snapshots.
+fn cpu_percent(prev: (u64, u64), cur: (u64, u64)) -> f64 {
+    let busy_delta = cur.0.saturating_sub(prev.0);
+    let total_delta = cur.1.saturating_sub(prev.1);
+    if total_delta == 0 {
+        0.0
+    } else {
+        (busy_delta as f64 / total_delta as f64) * 100.0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -430,5 +509,139 @@ mod tests {
         assert!((stats.memory - 87.5).abs() < 0.01);
         assert!((stats.down - 10.0).abs() < 0.01);
         assert!((stats.cpu - 100.0).abs() < 0.01);
+    }
+
+    /// The `(down, up)` order and the 1 ms floor: a sample pair taken in the
+    /// same millisecond must not divide by zero and report a spike.
+    #[test]
+    fn rates_keep_the_down_up_order_and_clamp_the_interval() {
+        // 1 KiB received, 2 KiB sent over 100 ms.
+        let (down, up) = rates((1_000, 5_000), (2_024, 7_048), 100);
+        assert!((down - 10_240.0).abs() < 0.01);
+        assert!((up - 20_480.0).abs() < 0.01);
+
+        // dt = 0 → treated as 1 ms (not infinity / not zero).
+        let (down, up) = rates((0, 0), (10, 20), 0);
+        assert!((down - 10_000.0).abs() < 0.01);
+        assert!((up - 20_000.0).abs() < 0.01);
+
+        // A counter reset is not a negative delta.
+        let (down, up) = rates((100, 100), (10, 10), 1_000);
+        assert_eq!(down, 0.0);
+        assert_eq!(up, 0.0);
+    }
+
+    /// Overlapping samples must not steal each other's baseline: every byte of
+    /// a counter delta has to be attributed to exactly one interval, and no
+    /// sample may report a spike from dividing a real delta by a ~0 ms
+    /// interval (已知坑 48's other half — the previous implementation used
+    /// per-field `swap`s, so two concurrent `/api/stats` polls each saw Δ≈0).
+    #[test]
+    fn concurrent_samples_attribute_every_byte_once() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        // A synthetic counter that advances by a fixed step on every read, so
+        // the sum of all reported deltas must equal the total advance.
+        let tick = Arc::new(AtomicU64::new(1_000));
+        let stats = Arc::new(SystemStats::seeded(Counters {
+            cpu_busy: 50,
+            cpu_total: 100,
+            rx: 0,
+            tx: 0,
+            time_ms: 0,
+        }));
+        const SAMPLES: u64 = 64;
+        let mut handles = Vec::new();
+        for _ in 0..SAMPLES {
+            let stats = Arc::clone(&stats);
+            let tick = Arc::clone(&tick);
+            handles.push(std::thread::spawn(move || {
+                stats.sample_with(move || {
+                    let n = tick.fetch_add(1, Ordering::SeqCst);
+                    (
+                        Counters {
+                            cpu_busy: 50 + n,
+                            cpu_total: 100 + n,
+                            rx: n * 1_000,
+                            tx: n * 2_000,
+                            time_ms: n,
+                        },
+                        42.0,
+                    )
+                })
+            }));
+        }
+        let samples: Vec<Sample> = handles.into_iter().flat_map(|h| h.join()).collect();
+
+        // Each sample ran under the lock, so the intervals partition the
+        // counter space: deltas add up to the final minus the initial value.
+        let down_bytes: u64 = samples.iter().map(|s| s.rx_delta).sum();
+        let up_bytes: u64 = samples.iter().map(|s| s.tx_delta).sum();
+        let last = tick.load(Ordering::SeqCst) - 1;
+        assert_eq!(down_bytes, last * 1_000, "every received byte once");
+        assert_eq!(up_bytes, last * 2_000, "every sent byte once");
+
+        // No sample ever divided by a zero interval, and none saw a spike.
+        for sample in &samples {
+            assert!(sample.dt_ms >= 1, "the interval is clamped to 1 ms");
+            assert!(sample.down.is_finite() && sample.up.is_finite());
+            assert!(sample.down <= (SAMPLES as f64) * 1_000.0 * 1_000.0);
+        }
+        // CPU keeps the (busy, total) ratio: 50 busy of 100 total per tick.
+        assert_eq!(samples.last().unwrap().memory, 42.0);
+        assert!((samples.last().unwrap().cpu - 100.0).abs() < 0.01);
+        assert_eq!(
+            samples.last().unwrap().up,
+            samples.last().unwrap().down * 2.0
+        );
+    }
+
+    /// A plain sequential sample pair: the second sample reports the delta of
+    /// the first, and the first one has no history (rate 0, not a spike).
+    #[test]
+    fn sequential_samples_report_the_interval_delta() {
+        let stats = SystemStats::seeded(Counters {
+            cpu_busy: 100,
+            cpu_total: 200,
+            rx: 1_000,
+            tx: 2_000,
+            time_ms: 10_000,
+        });
+        let first = stats.sample_with(|| {
+            (
+                Counters {
+                    cpu_busy: 100,
+                    cpu_total: 200,
+                    rx: 1_000,
+                    tx: 2_000,
+                    time_ms: 10_000,
+                },
+                0.0,
+            )
+        });
+        assert_eq!(first.cpu, 0.0);
+        assert_eq!(first.down, 0.0);
+        assert_eq!(first.up, 0.0);
+        assert_eq!(first.time, 10);
+
+        let second = stats.sample_with(|| {
+            (
+                Counters {
+                    cpu_busy: 150,
+                    cpu_total: 400,
+                    rx: 1_000 + 4_000,
+                    tx: 2_000 + 8_000,
+                    time_ms: 11_000,
+                },
+                25.0,
+            )
+        });
+        // 50 busy of 200 total jiffies.
+        assert!((second.cpu - 25.0).abs() < 0.01);
+        assert!((second.down - 4_000.0).abs() < 0.01);
+        assert!((second.up - 8_000.0).abs() < 0.01);
+        assert_eq!(second.memory, 25.0);
+        assert_eq!(second.time, 11);
     }
 }

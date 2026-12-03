@@ -5,7 +5,7 @@ use axum::extract::{
     ws::{Message, WebSocket, WebSocketUpgrade},
     Path, State,
 };
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -22,6 +22,20 @@ use crate::ServerState;
 /// write queue.
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// How many SFTP / history / suggest operations may run at once **per
+/// session**. They are spawned off the message loop, but nothing else bounds
+/// them: a client (or a held-down key in the path box) could otherwise create
+/// unbounded tasks that all queue on the same SFTP pool. The limit is well
+/// above what the UI produces in normal use (the frontend debounces path
+/// completion and keeps one upload chunk in flight per file).
+///
+/// The UI must therefore **not** fan a user action out into one message per
+/// item: a nine-row selection sent as nine `sftpRemove`s had the extras
+/// refused here, which surfaced as 「删除失败：操作过多，请稍后再试」 on a
+/// plain multi-select delete (已知坑 123). Bulk actions are single messages
+/// that do their own bounded looping server-side (`SftpRemoveMany`).
+pub(crate) const MAX_CONCURRENT_OPS: usize = 8;
+
 pub async fn get_session_ws(
     Path(name): Path<String>,
     ws: WebSocketUpgrade,
@@ -33,22 +47,44 @@ pub async fn get_session_ws(
     if let Some(resp) = super::require_auth(&state, &headers) {
         return resp;
     }
+
+    // Create or resume the session **before** the upgrade completes.
+    //
+    // The path segment is the stable session key: a live session is reused (a
+    // browser refresh reconnects to the same terminal processes), otherwise one
+    // is created and its initial shell spawned. Doing this ahead of
+    // `on_upgrade` is what makes the anti-abuse session ceiling an honest HTTP
+    // response (`state::MAX_SESSIONS`): once the socket has been upgraded there
+    // is no way to send a 503, so a refusal inside the upgrade closure could
+    // only be a dropped connection the browser reports generically.
+    //
+    // The check and the insert are atomic in `get_or_try_create`, and an
+    // **existing** name is always resumed — a full table never locks anyone out
+    // of the terminals they already have open. A session whose upgrade then
+    // fails is simply idle with no client and is reaped by the usual idle TTL
+    // (`Session::new` starts `idle_since` at creation for exactly that case).
+    let session = match state.get_or_try_create(&name, || {
+        let session = Session::new(name.clone(), state.shell_command(), state.config());
+        if let Err(err) = session.create_shell(0, 0, None, None, String::new()) {
+            warn!(?err, "failed to spawn initial shell");
+        }
+        session
+    }) {
+        Ok(session) => session,
+        Err(limit) => {
+            warn!(session = %name, "refusing to create a new session: table is full");
+            return super::error_response(StatusCode::SERVICE_UNAVAILABLE, limit.to_string());
+        }
+    };
+
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
             let span = info_span!("ws");
             async move {
-                // The path segment is the stable session key: reuse the live
-                // session when one exists (a browser refresh reconnects to the
-                // same terminal processes), otherwise create it and spawn the
-                // initial shell.
-                let session = state.get_or_create(&name, || {
-                    let session = Session::new(name.clone(), state.shell_command(), state.config());
-                    if let Err(err) = session.create_shell(0, 0, None, None, String::new()) {
-                        warn!(?err, "failed to spawn initial shell");
-                    }
-                    session
-                });
-
+                // Attach **inside** the upgraded socket, never before it: a
+                // failed/cancelled upgrade must not leave the session with a
+                // client that never disconnects, or it would never be idle and
+                // never be reclaimed.
                 let (sub_id, mut output_rx) = session.attach();
 
                 if let Err(err) = handle_socket(socket, &session, &mut output_rx).await {
@@ -171,13 +207,29 @@ async fn handle_socket(
 /// Clone the session into a background task created by `create`, reporting any
 /// error through the session's bounded output queue. All slow SFTP operations
 /// run this way so the message loop never awaits on network/file I/O.
+///
+/// The number of concurrently running operations **per session** is bounded by
+/// [`MAX_CONCURRENT_OPS`]: an authenticated client can send SFTP messages far
+/// faster than they complete (a held-down key in the path box emits a
+/// `sftpSuggest` every 150 ms, a scripted client much faster), and every one of
+/// them would otherwise become a task holding a path and a buffer while
+/// queueing on the same pool. Past the cap the request is refused through the
+/// normal error channel instead of piling up.
 fn spawn_op<F, Fut>(session: &Arc<Session>, label: &'static str, create: F)
 where
     F: FnOnce(Arc<Session>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    let permits = Arc::clone(&session.ops);
+    let Ok(permit) = permits.try_acquire_owned() else {
+        session.error(format!("{label}：操作过多，请稍后再试"));
+        return;
+    };
     let session = Arc::clone(session);
     tokio::spawn(async move {
+        // Held until the operation finishes, so the cap counts *running*
+        // operations rather than queued tasks.
+        let _permit = permit;
         if let Err(e) = create(Arc::clone(&session)).await {
             session.error(format!("{label}：{err:#}", err = e));
         }
@@ -321,6 +373,18 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
         WsClient::SftpRemove(id, path, is_dir) => {
             spawn_op(session, "删除失败", move |s| async move {
                 s.sftp_remove(id, path, is_dir).await?;
+                Ok(())
+            });
+        }
+        WsClient::SftpRemoveMany(id, paths) => {
+            // **One** spawned operation for the whole batch: the per-session
+            // permit cap (`MAX_CONCURRENT_OPS`) is what the file manager used
+            // to hit when it sent one `sftpRemove` per selected row — past
+            // eight rows the rest were refused with 操作过多 (已知坑 123).
+            // Batching keeps the resource bound (one permit, one pool
+            // connection) without capping how many files a user may delete.
+            spawn_op(session, "删除失败", move |s| async move {
+                s.sftp_remove_many(id, paths).await;
                 Ok(())
             });
         }

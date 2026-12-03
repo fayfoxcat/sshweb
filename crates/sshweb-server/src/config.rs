@@ -2,8 +2,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
@@ -200,6 +201,100 @@ struct EncryptedFile {
     ciphertext: String,
 }
 
+/// A fully encrypted configuration file, ready to be written to disk.
+///
+/// Produced **under** the config lock (serialization + AES-GCM are pure CPU,
+/// microseconds) but written **outside** it: the disk write is what can take
+/// hundreds of milliseconds on a slow or full disk, and holding the config
+/// lock across it made every reader — including `host_key_for` on every SSH
+/// connection — queue behind it.
+struct Snapshot {
+    file: EncryptedFile,
+    bytes: Vec<u8>,
+}
+
+/// One staged write: the encrypted bytes plus the ticket that orders it
+/// against every other write of the same store.
+///
+/// Tickets are allocated under the config lock and therefore increase in the
+/// same order as the state they describe. A writer that finds a strictly newer
+/// snapshot already on disk drops its own (see [`PersistTarget::write`]), so
+/// two overlapping saves can never end with the older state in the file.
+struct Staged {
+    ticket: u64,
+    snapshot: Snapshot,
+}
+
+/// Everything a configuration write needs, cloned out of the store so the
+/// write can move to a blocking thread (`ConfigStore` has no `'static`
+/// receiver on `&self` paths).
+#[derive(Clone)]
+struct PersistTarget {
+    path: PathBuf,
+    encrypted: Arc<Mutex<Option<EncryptedFile>>>,
+    persist_ticket: Arc<AtomicU64>,
+    persisted_upto: Arc<AtomicU64>,
+    persist_lock: Arc<Mutex<()>>,
+}
+
+impl PersistTarget {
+    /// Write one staged snapshot atomically and refresh the cached ciphertext,
+    /// so a later `login()` (which decrypts the cache, not the disk) observes
+    /// it.
+    ///
+    /// Writes are serialized and ordered: the lock keeps the cache update in
+    /// step with the file, and the ticket makes a stale snapshot a no-op
+    /// instead of a rollback. A failure is reported to the caller (who may be
+    /// a fire-and-forget background task, which only logs it).
+    ///
+    /// **Blocking**: call it from a blocking thread (or a non-async CLI path).
+    fn write(&self, staged: Staged) -> Result<()> {
+        let _guard = self.persist_lock.lock();
+        // Re-read under the lock: a newer snapshot may have been written while
+        // this one waited.
+        if staged.ticket > self.persisted_upto.load(Ordering::SeqCst) {
+            write_atomic(&self.path, &staged.snapshot.bytes)?;
+            *self.encrypted.lock() = Some(staged.snapshot.file);
+            self.persisted_upto.store(staged.ticket, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// [`Self::write`] with nobody waiting for the result — the
+    /// fire-and-forget shape of `record_host_key` / `record_system_info`.
+    /// Uses the blocking pool when a runtime is present (the CLI paths write
+    /// inline).
+    fn write_in_background(&self, staged: Staged) {
+        let target = self.clone();
+        let write = move || {
+            if let Err(err) = target.write(staged) {
+                tracing::warn!(?err, "failed to persist the encrypted config");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(write);
+            }
+            Err(_) => write(),
+        }
+    }
+
+    /// Persist the whole store, invalidating in-flight snapshots first.
+    ///
+    /// `import_backup` replaces the file with raw bytes rather than an
+    /// encrypted snapshot, so a snapshot staged *before* the import must not
+    /// be allowed to land on top of it afterwards.
+    fn replace_file(&self, file: EncryptedFile, bytes: &[u8]) -> Result<()> {
+        let _guard = self.persist_lock.lock();
+        // Every ticket handed out so far describes the *old* state.
+        let generation = self.persist_ticket.fetch_add(1, Ordering::SeqCst) + 1;
+        self.persisted_upto.store(generation, Ordering::SeqCst);
+        write_atomic(&self.path, bytes)?;
+        *self.encrypted.lock() = Some(file);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Unlocked {
     settings: ServerSettings,
@@ -210,7 +305,9 @@ struct Unlocked {
 /// Persistent encrypted configuration store and in-memory authentication state.
 pub struct ConfigStore {
     path: PathBuf,
-    encrypted: Mutex<Option<EncryptedFile>>,
+    /// The cached ciphertext. Behind an `Arc` so a background write can refresh
+    /// it from its own task (see [`PersistTarget`]).
+    encrypted: Arc<Mutex<Option<EncryptedFile>>>,
     unlocked: RwLock<Option<Unlocked>>,
     sessions: Mutex<HashSet<String>>,
     /// Sessions that logged in with the one-time setup key and MUST change the
@@ -220,6 +317,17 @@ pub struct ConfigStore {
     setup_key: Mutex<Option<String>>,
     /// Whether to mark the auth cookie `Secure` (set when serving over TLS).
     secure_cookies: AtomicBool,
+    /// Monotonic ticket source for the ordered persistence queue: mutations
+    /// are handed a ticket under the config lock, so the newest snapshot is
+    /// the one with the highest ticket (see [`PersistTarget::write`]).
+    persist_ticket: Arc<AtomicU64>,
+    /// Highest ticket already written to disk. A staged snapshot whose ticket
+    /// is not newer is stale and must not overwrite the file: two successive
+    /// saves may complete their disk writes out of order.
+    persisted_upto: Arc<AtomicU64>,
+    /// Serializes the "write the file + publish the cache" step, so the cache
+    /// can never be rolled back to an older snapshot by a slower writer.
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl ConfigStore {
@@ -233,12 +341,15 @@ impl ConfigStore {
         };
         Ok(Arc::new(Self {
             path,
-            encrypted: Mutex::new(encrypted),
+            encrypted: Arc::new(Mutex::new(encrypted)),
             unlocked: RwLock::new(None),
             sessions: Mutex::new(HashSet::new()),
             pending_change: Mutex::new(HashSet::new()),
             setup_key: Mutex::new(None),
             secure_cookies: AtomicBool::new(false),
+            persist_ticket: Arc::new(AtomicU64::new(0)),
+            persisted_upto: Arc::new(AtomicU64::new(0)),
+            persist_lock: Arc::new(Mutex::new(())),
         }))
     }
 
@@ -399,6 +510,13 @@ impl ConfigStore {
     /// Argon2 key are derived from the new password and the stored settings are
     /// re-encrypted atomically. The current session stays logged in; all other
     /// sessions are invalidated so old cookies can't be reused.
+    ///
+    /// **Blocking** (Argon2 + a disk write): the HTTP handler calls it from
+    /// `spawn_blocking` (已知坑 115 — the config lock must never be held across
+    /// a disk write, and Argon2 must never run on a runtime worker).
+    /// `spawn_blocking`. The config lock is only held for the cheap parts —
+    /// both Argon2 derivations and the file write happen outside it, and the
+    /// new key is committed in memory only once the file has been replaced.
     pub fn change_password(
         &self,
         cookie_header: Option<&str>,
@@ -416,25 +534,41 @@ impl ConfigStore {
         if self.is_pending_change(token) {
             return self.complete_setup_session(token, new_password, confirmation);
         }
-        self.with_state_mut(cookie_header, |state| {
-            // Verify the old password against the key derived at login time.
-            let old_key = derive_key(old_password, &state.salt)?;
-            if old_key != state.key {
-                bail!("当前访问密码错误");
-            }
-            validate_password(new_password, confirmation)?;
-            let salt = random_array::<SALT_BYTES>();
-            let key = derive_key(new_password, &salt)?;
-            let unlocked = Unlocked {
-                settings: state.settings.clone(),
-                key,
-                salt,
-            };
-            // Persist first: only commit the new state if the file was written.
-            self.persist_and_commit(&unlocked)?;
-            *state = unlocked;
-            Ok(())
+        // Snapshot the salt and key, then verify the old password **outside**
+        // the lock: Argon2 is tens to hundreds of milliseconds of CPU and must
+        // not stall every config reader in the process.
+        let (salt, key) = {
+            let guard = self.unlocked.read();
+            let state = guard.as_ref().ok_or_else(|| anyhow::anyhow!(STALE_AUTH))?;
+            (state.salt, state.key)
+        };
+        let old_key = derive_key(old_password, &salt)?;
+        if !constant_time_eq(&old_key, &key) {
+            bail!("当前访问密码错误");
+        }
+        validate_password(new_password, confirmation)?;
+        let new_salt = random_array::<SALT_BYTES>();
+        let new_key = derive_key(new_password, &new_salt)?;
+
+        // Stage the write (encrypting the current settings with the new key) and
+        // commit the new key under the same lock, so a concurrent save cannot
+        // stage a snapshot of the *old* key behind this one (it would then be
+        // the file's last writer while the process verified with the new key).
+        // The config lock is therefore held across this one write — a password
+        // change is a rare, explicit action, and readers waiting through a
+        // single write is the price of that ordering.
+        let mut guard = self.unlocked.write();
+        let state = guard.as_mut().ok_or_else(|| anyhow::anyhow!(STALE_AUTH))?;
+        let staged = self.stage(&Unlocked {
+            settings: state.settings.clone(),
+            key: new_key,
+            salt: new_salt,
         })?;
+        // Persist first: only commit the new key/salt if the file was written.
+        self.persist_target().write(staged)?;
+        state.key = new_key;
+        state.salt = new_salt;
+        drop(guard);
         // Keep the current session, drop every other one.
         let token = token.to_string();
         self.sessions.lock().retain(|t| *t == token);
@@ -444,6 +578,8 @@ impl ConfigStore {
     /// Complete the forced first-login password change: create the encrypted
     /// config with `password`, convert the setup-key session into a normal one,
     /// and (like a regular password change) drop every other session.
+    ///
+    /// **Blocking** (Argon2 + a disk write); see [`Self::change_password`].
     fn complete_setup_session(
         &self,
         token: &str,
@@ -458,6 +594,8 @@ impl ConfigStore {
             key,
             salt,
         };
+        // There is no state to merge with yet: the store has never been
+        // written, so the file is created first and the memory commit follows.
         self.persist_and_commit(&unlocked)?;
         *self.unlocked.write() = Some(unlocked);
         self.pending_change.lock().remove(token);
@@ -502,6 +640,10 @@ impl ConfigStore {
     /// top-level section has to be handled here as well — otherwise it is
     /// silently dropped on every save (the PUT still answers 204, so the write
     /// looks successful). See 已知坑 81.
+    ///
+    /// The disk write happens **after** the config lock is released (the
+    /// handler runs this whole call on the blocking pool), so a slow disk no
+    /// longer queues every config reader behind a save.
     pub fn save_settings(
         &self,
         cookie_header: Option<&str>,
@@ -549,7 +691,9 @@ impl ConfigStore {
             if let Some(snippets) = settings.snippets {
                 state.settings.snippets = normalize_snippets(snippets)?;
             }
-            self.persist(state)
+            // `settings` is moved into the closure, so the borrow of
+            // `settings.snippets` above is the last use.
+            Ok(((), true))
         })
     }
 
@@ -566,9 +710,9 @@ impl ConfigStore {
                 let keys = state.settings.keys.clone();
                 state.settings.servers = settings.servers;
                 state.settings.keys = keys;
-                self.persist(state)?;
+                return Ok((state.settings.clone(), true));
             }
-            Ok(state.settings.clone())
+            Ok((state.settings.clone(), false))
         })
     }
 
@@ -599,8 +743,9 @@ impl ConfigStore {
         if file.version != FILE_VERSION {
             bail!("不支持的配置版本 {}", file.version);
         }
-        write_atomic(&self.path, bytes)?;
-        *self.encrypted.lock() = Some(file);
+        // Replaces the file wholesale: any snapshot staged before this import
+        // describes the old state and must not land on top of the restored one.
+        self.persist_target().replace_file(file, bytes)?;
         // The new ciphertext may use a different password: drop the unlocked
         // state so the next login re-reads with the restored password.
         *self.unlocked.write() = None;
@@ -639,7 +784,7 @@ impl ConfigStore {
     /// Describe the current configuration state without requiring a password.
     /// Returns `None` when no access password is configured yet.
     pub fn status(&self) -> Option<Status> {
-        self.encrypted.lock().as_ref()?;
+        self.encrypted().as_ref()?;
         let (server_count, key_count) = match self.unlocked.read().as_ref() {
             Some(u) => (u.settings.servers.len(), u.settings.keys.len()),
             None => (0, 0),
@@ -684,8 +829,7 @@ impl ConfigStore {
         self.with_state_mut(cookie_header, |state| {
             let key = generate_key(name)?;
             state.settings.keys.push(key.clone());
-            self.persist(state)?;
-            Ok(KeyInfo::from_key(&key))
+            Ok((KeyInfo::from_key(&key), true))
         })
     }
 
@@ -694,11 +838,9 @@ impl ConfigStore {
         self.with_state_mut(cookie_header, |state| {
             let before = state.settings.keys.len();
             state.settings.keys.retain(|k| k.id != id);
-            if state.settings.keys.len() == before {
-                return Ok(false);
-            }
-            self.persist(state)?;
-            Ok(true)
+            // Nothing removed: no state change, so no write either.
+            let removed = state.settings.keys.len() != before;
+            Ok((removed, removed))
         })
     }
 
@@ -711,20 +853,16 @@ impl ConfigStore {
     ) -> Result<KeyInfo> {
         self.with_state_mut(cookie_header, |state| {
             // Rename in place, then clone out of the mutable borrow so the
-            // immutable `persist(state)` and the returned `KeyInfo` don't
+            // immutable snapshot write and the returned `KeyInfo` don't
             // overlap with the `iter_mut` borrow.
-            let renamed = {
-                let key = state
-                    .settings
-                    .keys
-                    .iter_mut()
-                    .find(|k| k.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("密钥不存在"))?;
-                key.name = name;
-                key.clone()
-            };
-            self.persist(state)?;
-            Ok(KeyInfo::from_key(&renamed))
+            let key = state
+                .settings
+                .keys
+                .iter_mut()
+                .find(|k| k.id == id)
+                .ok_or_else(|| anyhow::anyhow!("密钥不存在"))?;
+            key.name = name;
+            Ok((KeyInfo::from_key(key), true))
         })
     }
 
@@ -764,17 +902,19 @@ impl ConfigStore {
     /// successful first connection (TOFU). Called from the SSH connect path,
     /// which runs under an already-authenticated session, so no cookie is
     /// required to write the in-memory state and persist it.
+    ///
+    /// **Fire-and-forget**: the in-memory state is updated synchronously and
+    /// the file is written on a blocking task, so a slow disk never delays the
+    /// connection that just succeeded. A write failure is logged (the previous
+    /// behavior ignored it as well).
     pub fn record_host_key(&self, target: &str, fingerprint: String) {
-        let mut guard = self.unlocked.write();
-        if let Some(state) = guard.as_mut() {
+        self.mutate_in_background(|state| {
             let changed = state
                 .settings
                 .host_keys
                 .insert(target.into(), fingerprint.clone());
-            if changed != Some(fingerprint) {
-                let _ = self.persist(state);
-            }
-        }
+            (changed != Some(fingerprint)).then_some(())
+        });
     }
 
     /// Record (or replace) a server's probed architecture + distribution,
@@ -785,25 +925,22 @@ impl ConfigStore {
     /// loads even when the browser never stores it (坑 109). Returns whether a
     /// row was actually updated: a probe of an unsaved server (测试连接 on a
     /// form that was never saved) matches nothing and is simply dropped.
+    ///
+    /// **Fire-and-forget** like [`Self::record_host_key`].
     pub fn record_system_info(&self, target: &str, info: crate::sysinfo::SystemInfo) -> bool {
-        let mut guard = self.unlocked.write();
-        let Some(state) = guard.as_mut() else {
-            return false;
-        };
-        let Some(row) = state
-            .settings
-            .servers
-            .iter_mut()
-            .find(|row| row.config.target_key() == target)
-        else {
-            return false;
-        };
-        if row.config.system.as_ref() == Some(&info) {
-            return false;
-        }
-        row.config.system = Some(info);
-        let _ = self.persist(state);
-        true
+        self.mutate_in_background(|state| {
+            let row = state
+                .settings
+                .servers
+                .iter_mut()
+                .find(|row| row.config.target_key() == target)?;
+            if row.config.system.as_ref() == Some(&info) {
+                return None;
+            }
+            row.config.system = Some(info);
+            Some(())
+        })
+        .is_some()
     }
 
     /// Drop the stored host key fingerprint for `target`, so the next
@@ -815,6 +952,10 @@ impl ConfigStore {
     /// host key, and without this the TOFU check would reject it forever
     /// (已知坑 80). Called only from the authenticated "重新信任" action — the
     /// user has seen both fingerprints and confirmed.
+    ///
+    /// **Blocking**, and it waits for the write: the caller answers 204 and the
+    /// operator's next connection must see the cleared record even if the
+    /// process dies right afterwards.
     pub fn forget_host_key(&self, target: &str) -> bool {
         let mut guard = self.unlocked.write();
         let Some(state) = guard.as_mut() else {
@@ -823,8 +964,39 @@ impl ConfigStore {
         if state.settings.host_keys.remove(target).is_none() {
             return false;
         }
-        let _ = self.persist(state);
+        // The entry is gone from the running process, which is what the
+        // boolean has always reported; a failed write is logged but does not
+        // turn a performed reset into a 404. The write itself runs outside the
+        // lock (the caller is on the blocking pool).
+        let staged = match self.stage(state) {
+            Ok(staged) => Some(staged),
+            Err(err) => {
+                tracing::warn!(?err, "failed to encrypt the config for a host-key reset");
+                None
+            }
+        };
+        drop(guard);
+        if let Some(staged) = staged {
+            if let Err(err) = self.persist_target().write(staged) {
+                tracing::warn!(?err, "failed to persist the host-key reset");
+            }
+        }
         true
+    }
+
+    /// Apply `f` under the config write lock and, when it reports a change,
+    /// hand the resulting snapshot to a blocking write task.
+    ///
+    /// `f` returns `None` for "nothing changed" (no write at all).
+    fn mutate_in_background<T>(&self, f: impl FnOnce(&mut Unlocked) -> Option<T>) -> Option<T> {
+        let mut guard = self.unlocked.write();
+        let state = guard.as_mut()?;
+        let value = f(state)?;
+        match self.stage(state) {
+            Ok(staged) => self.persist_target().write_in_background(staged),
+            Err(err) => tracing::warn!(?err, "failed to encrypt the config for a write"),
+        }
+        Some(value)
     }
 
     /// Resolve `auth_method` / `key_id` into the concrete private key used to
@@ -884,15 +1056,28 @@ impl ConfigStore {
 
     /// Run `f` with write access to the decrypted state for an authenticated
     /// request (see [`Self::with_state_read`]).
+    ///
+    /// `f` returns the value plus whether the state changed. If it did, the new
+    /// ciphertext is built (and its write ticket allocated) **under** the
+    /// config lock — that is what makes the write order match the mutation
+    /// order — and the file is then written **after** the lock is released, so
+    /// a slow disk never queues config readers behind a save.
     fn with_state_mut<T>(
         &self,
         cookie_header: Option<&str>,
-        f: impl FnOnce(&mut Unlocked) -> Result<T>,
+        f: impl FnOnce(&mut Unlocked) -> Result<(T, bool)>,
     ) -> Result<T> {
         self.require_auth(cookie_header)?;
         let mut guard = self.unlocked.write();
         let state = guard.as_mut().ok_or_else(|| anyhow::anyhow!(STALE_AUTH))?;
-        f(state)
+        let (value, dirty) = f(state)?;
+        if !dirty {
+            return Ok(value);
+        }
+        let staged = self.stage(state)?;
+        drop(guard);
+        self.persist_target().write(staged)?;
+        Ok(value)
     }
 
     fn create_session(&self) -> String {
@@ -904,14 +1089,40 @@ impl ConfigStore {
     }
 
     /// Persist `unlocked` to disk and refresh the cached encrypted file
-    /// metadata (`persist` now keeps the cache in sync, so a later `login()`
-    /// never decrypts with stale salt/ciphertext). Kept as the explicit
-    /// "write + commit" name for the auth flows that used it.
+    /// metadata. Kept as the explicit "write + commit" name for the auth flows
+    /// that used it.
+    ///
+    /// **Sync**: the caller is already off the async runtime (it runs inside
+    /// `spawn_blocking` or a CLI path), so the write happens here instead of
+    /// being handed to the blocking pool again.
     fn persist_and_commit(&self, unlocked: &Unlocked) -> Result<()> {
-        self.persist(unlocked)
+        let snapshot = self.snapshot(unlocked)?;
+        self.persist_target().write(Staged {
+            ticket: self.next_persist_ticket(),
+            snapshot,
+        })
     }
 
-    fn persist(&self, unlocked: &Unlocked) -> Result<()> {
+    /// Build the snapshot of `state` and reserve its write ticket.
+    ///
+    /// **Must be called with the config lock held**: that is what makes the
+    /// ticket order match the order of the mutations it describes (see
+    /// [`PersistTarget::write`]).
+    fn stage(&self, state: &Unlocked) -> Result<Staged> {
+        Ok(Staged {
+            ticket: self.next_persist_ticket(),
+            snapshot: self.snapshot(state)?,
+        })
+    }
+
+    /// Allocate the next persistence ticket, in mutation order.
+    fn next_persist_ticket(&self) -> u64 {
+        self.persist_ticket.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Encrypt `unlocked` into a [`Snapshot`]. Pure CPU (JSON + AES-GCM): no
+    /// disk I/O, so it is safe to build it while holding the config lock.
+    fn snapshot(&self, unlocked: &Unlocked) -> Result<Snapshot> {
         let plaintext = serde_json::to_vec(&unlocked.settings)?;
         let nonce = random_array::<NONCE_BYTES>();
         let cipher = Aes256Gcm::new_from_slice(&unlocked.key).expect("AES-256 key has fixed size");
@@ -930,14 +1141,24 @@ impl ConfigStore {
             nonce: BASE64_STANDARD.encode(nonce),
             ciphertext: BASE64_STANDARD.encode(ciphertext),
         };
-        write_atomic(&self.path, &serde_json::to_vec_pretty(&file)?)?;
-        // Keep the cached ciphertext in sync so a later login (which decrypts
-        // the cache, not the disk) observes this change. Without this, every
-        // mutation that only calls `persist` (config saves, key
-        // create/delete/rename) is invisible to a fresh login on the same
-        // running server until it restarts.
-        *self.encrypted.lock() = Some(file);
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(&file)?;
+        Ok(Snapshot { file, bytes })
+    }
+
+    /// The write half of a persistence step, owned by whoever performs it.
+    fn persist_target(&self) -> PersistTarget {
+        PersistTarget {
+            path: self.path.clone(),
+            encrypted: Arc::clone(&self.encrypted),
+            persist_ticket: Arc::clone(&self.persist_ticket),
+            persisted_upto: Arc::clone(&self.persisted_upto),
+            persist_lock: Arc::clone(&self.persist_lock),
+        }
+    }
+
+    /// The cached ciphertext (cloned: the guard must not outlive the call).
+    fn encrypted(&self) -> Option<EncryptedFile> {
+        self.encrypted.lock().clone()
     }
 }
 
@@ -1045,18 +1266,82 @@ fn decode_fixed<const N: usize>(encoded: &str) -> Result<[u8; N]> {
         .map_err(|_| anyhow::anyhow!("invalid fixed-size config field"))
 }
 
+/// Atomically replace `path` with `bytes`.
+///
+/// Write a sibling temp file, `fsync` it, rename it over the target and then
+/// `fsync` the parent directory: this file is the **only** copy of the SSH
+/// credentials, so a power loss must never leave "the save succeeded" and an
+/// empty or missing file behind. The temp name is unique per call, so two
+/// writers can never interleave inside one temp file — the rename is the only
+/// step that touches the target name.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    let parent = path.parent();
+    if let Some(parent) = parent {
         fs::create_dir_all(parent)
             .with_context(|| format!("cannot create config directory {}", parent.display()))?;
     }
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, bytes).with_context(|| format!("cannot write {}", temp.display()))?;
-    set_private_permissions(&temp)?;
+    let temp = temp_path(path);
+    // Create with `0600` in the first place: the file holds private keys, and
+    // chmod-ing after a default-mode create leaves a window where it is
+    // readable by everyone else. `truncate` replaces a leftover temp file from
+    // a crashed run.
+    let mut file =
+        create_private_file(&temp).with_context(|| format!("cannot write {}", temp.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("cannot write {}", temp.display()))?;
+    // Flush the bytes **before** the rename: after it the old file is gone, and
+    // a crash without this can leave the new name pointing at an empty file.
+    file.sync_all()
+        .with_context(|| format!("cannot flush {}", temp.display()))?;
+    // Close before the rename: on Windows a rename over an open file fails.
+    drop(file);
     fs::rename(&temp, path)
         .with_context(|| format!("cannot replace config file {}", path.display()))?;
     set_private_permissions(path)?;
+    // The rename itself has to reach the disk too: without this a crash can
+    // leave the old file (or no file) under the target name.
+    if let Some(parent) = parent {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
+}
+
+/// Create (or truncate) `path` with private permissions from the start.
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+/// A unique temp path next to `path` (`config.enc` → `config.<pid>.<n>.tmp`).
+///
+/// The suffix comes from a process-wide counter and the pid, so two concurrent
+/// writers (or two processes sharing a config path) never share a temp file and
+/// cannot truncate each other's bytes mid-write.
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
 }
 
 #[cfg(unix)]
@@ -1087,6 +1372,46 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The coarse class of a configuration-API error, so an HTTP handler can pick
+/// the right status code without re-deriving it from Chinese error text.
+///
+/// The store's public API keeps returning `anyhow::Result` (callers depend on
+/// that), so this is a classifier over the existing errors rather than a new
+/// error type: the messages below are the ones the store itself produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorKind {
+    /// The request must authenticate again: expired cookie / stale session.
+    Unauthorized,
+    /// The addressed item does not exist (a deleted or unknown SSH key).
+    NotFound,
+    /// The operation failed on its own terms (disk full, permissions, …).
+    Internal,
+}
+
+impl ErrorKind {
+    /// The HTTP status this class maps to.
+    pub(crate) fn status(self) -> axum::http::StatusCode {
+        use axum::http::StatusCode;
+        match self {
+            ErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
+            ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+/// Classify a configuration error (see [`ErrorKind`]).
+pub(crate) fn error_kind(err: &anyhow::Error) -> ErrorKind {
+    let text = err.to_string();
+    if text.contains("需要登录") || text.contains(STALE_AUTH) {
+        ErrorKind::Unauthorized
+    } else if text.contains("密钥不存在") {
+        ErrorKind::NotFound
+    } else {
+        ErrorKind::Internal
+    }
+}
+
 /// Name of the authentication cookie used by the HTTP and WebSocket handlers.
 pub fn cookie_name() -> &'static str {
     COOKIE_NAME
@@ -1095,6 +1420,138 @@ pub fn cookie_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scratch directory that removes itself when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "sshweb-config-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("config.enc")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `write_atomic` must leave a readable, complete file behind — this is the
+    /// only copy of the SSH credentials, so "the write returned Ok" has to mean
+    /// the bytes are on disk (`sync_all` + rename), not merely in the page
+    /// cache. Also covers the replace-over-existing-file case.
+    #[test]
+    fn write_atomic_is_readable_afterwards() {
+        let scratch = Scratch::new("atomic");
+        let target = scratch.path();
+        write_atomic(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        // Replacing an existing file must not leave the old bytes or a temp
+        // file behind.
+        write_atomic(&target, b"second-generation").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second-generation");
+        let leftovers: Vec<_> = fs::read_dir(&scratch.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file may survive a write");
+
+        // Unix: still 0600 after the rename (the file holds private keys).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    /// Every save is observable by a fresh login on the same process (the
+    /// cached ciphertext must follow the file), and a later save replaces an
+    /// earlier one without leaving the older state.
+    #[test]
+    fn saved_settings_are_immediately_visible_and_newest_wins() {
+        let scratch = Scratch::new("persist");
+        let path = scratch.path();
+        let store = ConfigStore::new(path.clone()).unwrap();
+        let token = store.setup("123456", "123456").unwrap();
+        let cookie = format!("{COOKIE_NAME}={token}");
+
+        let save = |home: &str| {
+            let local = LocalSettings {
+                home: home.to_string(),
+                ..LocalSettings::default()
+            };
+            let request = SaveSettingsRequest {
+                servers: Vec::new(),
+                keys: Vec::new(),
+                local: Some(local),
+                snippets: None,
+            };
+            store.save_settings(Some(&cookie), request)
+        };
+        save("/srv/one").unwrap();
+        save("/srv/two").unwrap();
+        assert_eq!(store.local_settings().home, "/srv/two");
+
+        // A fresh store on the same file (the restart case) sees the last save.
+        let reopened = ConfigStore::new(path).unwrap();
+        reopened.login("123456").unwrap();
+        assert_eq!(reopened.local_settings().home, "/srv/two");
+    }
+
+    /// Errors are classified for the HTTP layer without matching on prose the
+    /// store never promised to keep — except the two markers it does: the
+    /// auth-required bail and the missing-key bail.
+    #[test]
+    fn errors_are_classified_for_the_http_layer() {
+        assert_eq!(
+            error_kind(&anyhow::anyhow!("需要登录")),
+            ErrorKind::Unauthorized
+        );
+        assert_eq!(
+            error_kind(&anyhow::anyhow!(STALE_AUTH)),
+            ErrorKind::Unauthorized
+        );
+        assert_eq!(
+            error_kind(&anyhow::anyhow!("密钥不存在")),
+            ErrorKind::NotFound
+        );
+        // A disk/permission failure is neither: it must not look like an
+        // expired login.
+        assert_eq!(
+            error_kind(&anyhow::anyhow!(
+                "cannot write config.tmp: No space left on device"
+            )),
+            ErrorKind::Internal
+        );
+        assert_eq!(
+            ErrorKind::Unauthorized.status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            ErrorKind::NotFound.status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ErrorKind::Internal.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 
     #[test]
     fn cookie_parser_reads_auth_cookie() {

@@ -11,7 +11,8 @@
     onActivate: () => void;
     onClose: () => void;
     /** "terminal" tabs are larger with rounded-t styling and a close icon of
-     *  14px; "editor" tabs are compact (10px text, 11px icon). */
+     *  14px; "editor" tabs are compact (10px text, 11px icon). Both variants
+     *  are keyboard-operable (Enter/Space activate, Delete/Backspace close). */
     variant?: "terminal" | "editor";
     dragKey?: string | null;
     onTabDragStart?: (key: string) => void;
@@ -45,6 +46,22 @@
     const target = event.target as HTMLElement | null;
     return Boolean(target?.closest("button"));
   }
+
+  /** Keyboard operation shared by both variants: Enter/Space activate the tab,
+   *  Delete/Backspace close it (a tab must not be pointer-only). Events coming
+   *  from the close button are left alone — it is a real <button>, so Enter and
+   *  Space already click it. */
+  function onTabKeydown(event: KeyboardEvent) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button")) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onActivate();
+    } else if (event.key === "Delete" || event.key === "Backspace") {
+      event.preventDefault();
+      onClose();
+    }
+  }
 </script>
 
 <div
@@ -67,17 +84,9 @@
   role="tab"
   aria-selected={active}
   draggable={dragKey !== null}
-  tabindex={variant === "terminal" ? 0 : -1}
+  tabindex={0}
   onclick={onActivate}
-  onkeydown={(event) => {
-    if (
-      variant === "terminal" &&
-      (event.key === "Enter" || event.key === " ")
-    ) {
-      event.preventDefault();
-      onActivate();
-    }
-  }}
+  onkeydown={onTabKeydown}
   {title}
   use:draggable={{
     key: dragKey ?? "",

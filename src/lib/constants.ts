@@ -15,6 +15,15 @@ export const AUTH_PROBE_THROTTLE_MS = 5000;
 /** Default terminal scrollback lines. */
 export const DEFAULT_SCROLLBACK = 5000;
 
+/** Upper bound for the scrollback setting; `settings.ts` clamps to it.
+ *
+ *  The value is applied to xterm's `scrollback`, which keeps that many lines
+ *  per terminal in the browser's memory, so an unbounded (hand-edited or
+ *  pasted) number would slowly eat the tab's heap. 100k lines is ~4x the
+ *  default and already far beyond what any terminal is scrolled back on
+ *  purpose. */
+export const SCROLLBACK_MAX = 100000;
+
 /** Terminal font size (px) and the range the settings UI accepts.
  *
  *  xterm requires a positive size, and the character cell is measured from it,
@@ -121,6 +130,20 @@ export const EDITOR_DRAFT_MAX_BYTES = 1 << 20;
  *  (ms). Stale drafts could otherwise be overlaid onto a file that changed a
  *  lot on disk since. */
 export const EDITOR_DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+/** Coalescing interval for writing the editor draft table to sessionStorage
+ *  (ms). A session may hold several drafts of up to `EDITOR_DRAFT_MAX_BYTES`
+ *  each, so re-serializing the whole table on every typing debounce is
+ *  wasteful; the table is kept in memory and written at most once per
+ *  interval, plus forcibly on `pagehide`/`beforeunload`. */
+export const EDITOR_DRAFT_PERSIST_MS = 1000;
+
+/** Minimum interval between upload-task-list writes to sessionStorage (ms).
+ *  Every acknowledged chunk updates one task's progress, and a large upload has
+ *  thousands of chunks: the store is updated immediately (the panel must stay
+ *  live), only the storage write is coalesced. Task exit (done/error/cancel)
+ *  and page unload write immediately. */
+export const UPLOAD_TASKS_PERSIST_MS = 200;
 
 /** sessionStorage key for the file-manager view (browsed shell + path),
  *  restored after a refresh. */

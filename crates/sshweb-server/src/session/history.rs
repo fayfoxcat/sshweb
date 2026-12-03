@@ -78,22 +78,27 @@ impl Session {
                 let Some(home) = crate::utils::local_home() else {
                     return Ok((Vec::new(), None));
                 };
-                for name in HISTORY_FILES {
-                    let path = join_home(&home, name);
-                    if !std::path::Path::new(&path).is_file() {
-                        continue;
-                    }
-                    let text = Self::run_local(
-                        {
-                            let path = path.clone();
-                            move || read_tail_local(&path)
-                        },
-                        "history",
-                    )
-                    .await?;
-                    return Ok((parse_history(&text), None));
-                }
-                Ok((Vec::new(), None))
+                // Probe **and** read inside one blocking task: `Path::is_file`
+                // is a `stat` and `read_tail_local` reads the file, so neither
+                // may run on a runtime worker (已知坑 11).
+                let text = Self::run_local(
+                    move || {
+                        for name in HISTORY_FILES {
+                            let path = join_home(&home, name);
+                            if !std::path::Path::new(&path).is_file() {
+                                continue;
+                            }
+                            return read_tail_local(&path).map(Some);
+                        }
+                        Ok(None)
+                    },
+                    "history",
+                )
+                .await?;
+                Ok(match text {
+                    Some(text) => (parse_history(&text), None),
+                    None => (Vec::new(), None),
+                })
             }
         }
     }

@@ -1,3 +1,106 @@
+<script module lang="ts">
+  import {
+    EDITOR_DRAFT_PERSIST_MS,
+    EDITOR_DRAFT_TTL_MS,
+    EDITOR_DRAFTS_KEY,
+  } from "$lib/constants";
+  import type { Encoding as DraftEncoding } from "$lib/encoding";
+  import { storageGet, storageSet } from "$lib/storage";
+
+  /** One unsaved draft, exactly as stored in `EDITOR_DRAFTS_KEY`. */
+  type Draft = { text: string; encoding: DraftEncoding; savedAt: number };
+
+  /** The whole draft table, parsed **once per page** and then kept in memory.
+   *
+   *  Module scope, not a component field: several editors are open at once and
+   *  all share the single storage key, so a per-instance copy would let one
+   *  editor's write drop another's draft (and closing an editor must not drop
+   *  the table it borrowed).
+   *
+   *  Why not read/write through to `sessionStorage` on every call: the table may
+   *  hold several drafts of up to `EDITOR_DRAFT_MAX_BYTES` each, and the
+   *  save-on-edit path runs on a 400 ms debounce — that was `JSON.parse` +
+   *  `JSON.stringify` of a multi-megabyte string per keystroke burst. The parse
+   *  now happens once, the serialization is coalesced to one write per
+   *  `EDITOR_DRAFT_PERSIST_MS`, and unload handlers flush synchronously.
+   *
+   *  Storage format is unchanged (`EDITOR_DRAFTS_KEY` → `{ [key]: Draft }`), so
+   *  tables written by an older page load are read as-is. */
+  let draftCache: Record<string, Draft> | null = null;
+  /** The cache is newer than `sessionStorage` (a coalesced write is pending). */
+  let draftDirty = false;
+  let draftFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftFlushedAt = 0;
+
+  /** Write the cache to sessionStorage now, cancelling a pending coalesced
+   *  write. No-op when nothing changed. */
+  function flushDrafts(): void {
+    if (draftFlushTimer !== null) {
+      clearTimeout(draftFlushTimer);
+      draftFlushTimer = null;
+    }
+    if (!draftDirty || draftCache === null) return;
+    storageSet(EDITOR_DRAFTS_KEY, draftCache);
+    draftDirty = false;
+    draftFlushedAt = Date.now();
+  }
+
+  /** Mark the cache dirty and guarantee it reaches sessionStorage within
+   *  `EDITOR_DRAFT_PERSIST_MS` (one timer, so N saves in a burst → 1 write). */
+  function scheduleDraftFlush(): void {
+    draftDirty = true;
+    if (draftFlushTimer !== null) return;
+    const wait = Math.max(
+      0,
+      EDITOR_DRAFT_PERSIST_MS - (Date.now() - draftFlushedAt),
+    );
+    draftFlushTimer = setTimeout(() => {
+      draftFlushTimer = null;
+      flushDrafts();
+    }, wait);
+  }
+
+  /** The shared draft table, read (and pruned of expired drafts) on first use. */
+  function readDrafts(): Record<string, Draft> {
+    if (draftCache !== null) return draftCache;
+    let dropped = false;
+    const now = Date.now();
+    draftCache = storageGet<Record<string, Draft>>(
+      EDITOR_DRAFTS_KEY,
+      {},
+      (raw) => {
+        const all = JSON.parse(raw) as Record<string, Draft>;
+        const fresh: Record<string, Draft> = {};
+        for (const [p, d] of Object.entries(all)) {
+          const stale =
+            d &&
+            typeof d.savedAt === "number" &&
+            now - d.savedAt > EDITOR_DRAFT_TTL_MS;
+          if (d && !stale) {
+            fresh[p] = d;
+          } else {
+            dropped = true;
+          }
+        }
+        return fresh;
+      },
+    );
+    // Expired drafts are dropped for good on first read (the pruned table is
+    // written back), at most once per page load.
+    if (dropped) {
+      draftDirty = true;
+      flushDrafts();
+    }
+    return draftCache;
+  }
+
+  /** Replace the shared table and schedule its coalesced write. */
+  function writeDrafts(drafts: Record<string, Draft>): void {
+    draftCache = drafts;
+    scheduleDraftFlush();
+  }
+</script>
+
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import {
@@ -24,12 +127,7 @@
   } from "$lib/encoding";
   import { formatSize } from "$lib/format";
   import { basename } from "$lib/path";
-  import {
-    EDITOR_DRAFT_MAX_BYTES,
-    EDITOR_DRAFT_TTL_MS,
-    EDITOR_DRAFTS_KEY,
-  } from "$lib/constants";
-  import { storageGet, storageSet } from "$lib/storage";
+  import { EDITOR_DRAFT_MAX_BYTES } from "$lib/constants";
   import { editorKey } from "$lib/session/editors";
   import CodeEditor from "./CodeEditor.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
@@ -70,7 +168,11 @@
   let encodingMenu = $state(false);
 
   let edited = $state(false);
-  let lightMode = $state(false);
+  /** Light mode (big file: no highlighting / diff / search, 坑 5). Decided from
+   *  the **decoded text** as soon as the bytes arrive — `CodeEditor` cannot
+   *  decide this itself: it mounts before the read reply and its content is
+   *  handed over afterwards. `null` = no content decoded yet. */
+  let lightMode = $state<boolean | null>(null);
   let cursorLine = $state(1);
   let cursorCol = $state(1);
   let editor: CodeEditor;
@@ -133,40 +235,17 @@
   let pendingBytes = $state<Uint8Array | null>(null);
 
   // ---- Unsaved-draft persistence (survives a browser refresh) -----------
-  type Draft = { text: string; encoding: Encoding; savedAt: number };
+  // The table itself lives in this component's **module script** (shared by
+  // every editor, parsed once, written back on a coalescing timer).
   /** Composite draft key: `sid:path` — the same path on different servers is
    *  a different file, so drafts must not collide across servers. */
   function draftKey(): string {
     return editorKey(shellId ?? -1, filePath);
   }
-  function readDrafts(): Record<string, Draft> {
-    return storageGet<Record<string, Draft>>(EDITOR_DRAFTS_KEY, {}, (raw) => {
-      const all = JSON.parse(raw) as Record<string, Draft>;
-      const now = Date.now();
-      const fresh: Record<string, Draft> = {};
-      let dropped = false;
-      for (const [p, d] of Object.entries(all)) {
-        const stale =
-          d &&
-          typeof d.savedAt === "number" &&
-          now - d.savedAt > EDITOR_DRAFT_TTL_MS;
-        if (d && !stale) {
-          fresh[p] = d;
-        } else {
-          dropped = true;
-        }
-      }
-      if (dropped) writeDrafts(fresh);
-      return fresh;
-    });
-  }
-  function writeDrafts(drafts: Record<string, Draft>) {
-    storageSet(EDITOR_DRAFTS_KEY, drafts);
-  }
   function saveDraft() {
     const text = editor?.getDoc() ?? "";
     if (text.length > EDITOR_DRAFT_MAX_BYTES) return; // skip huge files
-    const drafts = readDrafts();
+    const drafts = { ...readDrafts() };
     drafts[draftKey()] = { text, encoding, savedAt: Date.now() };
     writeDrafts(drafts);
   }
@@ -177,8 +256,12 @@
     }
     const drafts = readDrafts();
     if (drafts[draftKey()]) {
-      delete drafts[draftKey()];
-      writeDrafts(drafts);
+      const next = { ...drafts };
+      delete next[draftKey()];
+      // No forced flush: the pending coalesced write serializes `draftCache`,
+      // which no longer holds this draft, so waiting for the timer cannot
+      // resurrect it (and a discard is not worth a multi-megabyte write).
+      writeDrafts(next);
     }
   }
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
@@ -188,13 +271,28 @@
    *  `restoreDraft`. Only a real user undo-to-clean clears the draft. */
   let suppressingClear = false;
 
-  // Flush a pending debounced draft on refresh/unload so the latest keystroke
-  // survives.
+  // Flush the pending debounce **and** the coalesced storage write on
+  // refresh/unload so the latest keystroke survives. `pagehide` is the reliable
+  // one (it also fires for bfcache/mobile navigations); `beforeunload` stays for
+  // browsers that skip it. Both run synchronously, which is why `flushDrafts`
+  // writes directly instead of waiting for its timer.
   onMount(() => {
-    window.addEventListener("beforeunload", saveDraft);
-    return () => window.removeEventListener("beforeunload", saveDraft);
+    const flush = () => {
+      saveDraft();
+      flushDrafts();
+    };
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("pagehide", flush);
+    };
   });
   onDestroy(() => {
+    // The debounce belongs to this instance: dropping it is all the cleanup the
+    // component needs (`closeEditor` already called `markClosed` → `clearDraft`
+    // before unmounting). The shared table is deliberately left alone — other
+    // editors may have pending drafts in the same cache.
     if (draftTimer) {
       clearTimeout(draftTimer);
       draftTimer = null;
@@ -205,6 +303,9 @@
   function loadContent(data: Uint8Array) {
     pendingBytes = data;
     const text = decodeBytes(data, encoding);
+    // Decide the editor mode **before** handing the text over: the content of
+    // a restored/reloaded tab arrives after `CodeEditor` mounted, so a check
+    // made there would always see the empty document and never downgrade.
     lightMode = text.split("\n").length > LIGHT_MODE_LINE_LIMIT;
     suppressingClear = true;
     setEdited(false);
@@ -218,10 +319,12 @@
     const drafts = readDrafts();
     let draft = drafts[draftKey()];
     if (!draft && drafts[filePath]) {
+      // Legacy table entry keyed by plain path: migrate it to `sid:path` once.
       draft = drafts[filePath];
-      delete drafts[filePath];
-      drafts[draftKey()] = draft;
-      writeDrafts(drafts);
+      const next = { ...drafts };
+      delete next[filePath];
+      next[draftKey()] = draft;
+      writeDrafts(next);
     }
     if (!draft) return;
     if (draft.encoding !== encoding) encoding = draft.encoding;
@@ -508,11 +611,12 @@
         <RotateCcwIcon size="16" />
       </button>
       <button
-        class="icon-btn"
+        class="icon-btn disabled:opacity-40"
         class:bg-zinc-700={searchOpen}
         class:text-zinc-100={searchOpen}
         onclick={() => editor?.toggleSearch()}
         onpointerdown={(e) => e.stopPropagation()}
+        disabled={lightMode === true}
         title={t($lang, "editor.search")}
       >
         <SearchIcon size="16" />
@@ -534,7 +638,7 @@
       <CodeEditor
         bind:this={editor}
         {filePath}
-        {lightMode}
+        light={lightMode ?? false}
         onEditedChange={handleEditedChange}
         onCursorChange={(line, col) => {
           cursorLine = line;

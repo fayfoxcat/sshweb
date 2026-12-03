@@ -22,6 +22,22 @@
       ? Math.min(100, Math.round((task.done / task.total) * 100))
       : 0;
   }
+
+  /** Status text for a running task.
+   *
+   *  A task that is still waiting for a transfer slot (`queued`, see
+   *  `UPLOAD_MAX_ACTIVE_TASKS`) has no progress to show, so a bare `0 %` reads
+   *  as a stall. It is worded with the **existing** `file.loading` state word
+   *  (no new i18n key: the dictionaries are not part of this change) and its
+   *  bar is drawn indeterminate below. */
+  function progressText(task: {
+    done: number;
+    total: number;
+    queued?: boolean;
+  }): string {
+    if (task.queued) return t($lang, "file.loading");
+    return task.total > 0 ? `${progressPct(task)}%` : "…";
+  }
 </script>
 
 {#if $uploadTasks.length > 0}
@@ -64,13 +80,9 @@
                   title={task.name}>{task.name}</span
                 >
                 {#if task.status === "running"}
-                  {#if task.total > 0}
-                    <span class="shrink-0 text-[10px] text-zinc-400"
-                      >{progressPct(task)}%</span
-                    >
-                  {:else}
-                    <span class="shrink-0 text-[10px] text-zinc-400">…</span>
-                  {/if}
+                  <span class="shrink-0 text-[10px] text-zinc-400"
+                    >{progressText(task)}</span
+                  >
                 {:else if task.status === "error"}
                   <AlertTriangleIcon size="13" class="shrink-0 text-red-400" />
                 {:else}
@@ -88,12 +100,14 @@
                 <div
                   class="mt-1 h-1 w-full overflow-hidden rounded-full bg-zinc-800"
                 >
-                  {#if task.total > 0}
+                  {#if task.total > 0 && !task.queued}
                     <div
                       class="h-full rounded-full bg-sky-500 transition-[width] duration-200"
                       style:width={`${progressPct(task)}%`}
                     ></div>
                   {:else}
+                    <!-- Queued (waiting for a transfer slot) or an empty file:
+                         indeterminate progress rather than a stuck 0 %. -->
                     <div
                       class="h-full w-1/3 animate-pulse rounded-full bg-zinc-500"
                     ></div>

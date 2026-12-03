@@ -4,6 +4,7 @@
   import { page } from "$app/stores";
 
   import logotypeDark from "$lib/assets/logotype-dark.svg";
+  import { lang, t } from "$lib/i18n";
 </script>
 
 <main class="p-4 max-w-xl mx-auto my-6 md:my-12 lg:my-24">
@@ -12,9 +13,13 @@
   <div class="space-y-4 mt-6 mb-8 text-zinc-300">
     <p>
       {#if $page.status === 404}
-        <b class="text-white">404 未找到。</b> 找不到此页面，很抱歉！
+        <b class="text-white">{t($lang, "error.notFound")}</b>
+        {t($lang, "error.notFoundHint")}
       {:else}
-        <b class="text-white">错误 {$page.status}。</b> 发生意外错误。
+        <b class="text-white"
+          >{t($lang, "error.generic", { status: $page.status })}</b
+        >
+        {t($lang, "error.genericHint")}
       {/if}
     </p>
     {#if $page.status !== 404}
@@ -23,19 +28,19 @@
 </pre>
     {/if}
     <p>
-      也许可以稍后再试？如果您有任何反馈，欢迎到项目
+      {t($lang, "error.retry")}
       <a
         class="underline text-white"
         href="https://github.com/fayfoxcat/sshweb/issues"
         target="_blank"
-        rel="noreferrer">提交 issue</a
-      >。
+        rel="noreferrer">{t($lang, "error.issueLink")}</a
+      >{t($lang, "error.issueSuffix")}
     </p>
   </div>
 
   <a
     href="/"
     class="inline-block font-medium px-6 py-2 rounded-full bg-indigo-900 hover:bg-indigo-700"
-    >返回首页</a
+    >{t($lang, "error.home")}</a
   >
 </main>

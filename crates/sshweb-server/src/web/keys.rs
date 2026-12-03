@@ -12,7 +12,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::auth::cookie_header;
-use super::{error_response, error_response_host_key, require_auth};
+use super::{config_error_response, error_response, error_response_host_key, require_auth};
 use crate::config::ConfigStore;
 use crate::web::protocol::ServerConfig;
 use crate::ServerState;
@@ -99,11 +99,14 @@ pub(crate) async fn list_keys(
     let config = state.config();
     match config.list_keys(cookie_header(&headers)) {
         Ok(keys) => Json(keys).into_response(),
-        Err(_) => super::unauthorized(),
+        Err(err) => config_error_response(err),
     }
 }
 
 /// `POST /api/keys` — generate a new Ed25519 keypair and persist it.
+///
+/// The store call does its own (blocking) disk write, so it runs on the
+/// blocking pool: a key-generation + save must not occupy a runtime worker.
 pub(crate) async fn create_key(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -115,10 +118,22 @@ pub(crate) async fn create_key(
     } else {
         name
     };
+    let cookie = cookie_header(&headers).map(str::to_owned);
     let config = state.config();
-    match config.create_key(cookie_header(&headers), name) {
-        Ok(key) => (StatusCode::CREATED, Json(key)).into_response(),
-        Err(_) => super::unauthorized(),
+    let result = {
+        let config = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || config.create_key(cookie.as_deref(), name)).await
+    };
+    match result {
+        Ok(Ok(key)) => (StatusCode::CREATED, Json(key)).into_response(),
+        Ok(Err(err)) => config_error_response(err),
+        Err(err) => {
+            tracing::warn!(?err, "create-key task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "生成密钥失败，请稍后重试",
+            )
+        }
     }
 }
 
@@ -128,11 +143,23 @@ pub(crate) async fn delete_key(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    let cookie = cookie_header(&headers).map(str::to_owned);
     let config = state.config();
-    match config.delete_key(cookie_header(&headers), &id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => error_response(StatusCode::NOT_FOUND, "密钥不存在"),
-        Err(_) => super::unauthorized(),
+    let result = {
+        let config = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || config.delete_key(cookie.as_deref(), &id)).await
+    };
+    match result {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => error_response(StatusCode::NOT_FOUND, "密钥不存在"),
+        Ok(Err(err)) => config_error_response(err),
+        Err(err) => {
+            tracing::warn!(?err, "delete-key task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "删除密钥失败，请稍后重试",
+            )
+        }
     }
 }
 
@@ -147,13 +174,25 @@ pub(crate) async fn rename_key(
     if name.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "密钥名称不能为空");
     }
+    let cookie = cookie_header(&headers).map(str::to_owned);
     let config = state.config();
-    match config.rename_key(cookie_header(&headers), &id, name) {
-        Ok(key) => Json(key).into_response(),
-        Err(err) if err.to_string().contains("密钥不存在") => {
-            error_response(StatusCode::NOT_FOUND, "密钥不存在")
+    let result = {
+        let config = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || config.rename_key(cookie.as_deref(), &id, name)).await
+    };
+    match result {
+        Ok(Ok(key)) => Json(key).into_response(),
+        // A missing id is a 404 (not 401): the caller is authenticated, the
+        // item simply is not there. The status comes from the store's own
+        // error class, so no Chinese-text matching happens here.
+        Ok(Err(err)) => config_error_response(err),
+        Err(err) => {
+            tracing::warn!(?err, "rename-key task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "重命名密钥失败，请稍后重试",
+            )
         }
-        Err(_) => super::unauthorized(),
     }
 }
 
@@ -273,7 +312,19 @@ pub(crate) async fn forget_host_key(
     if target.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "缺少目标服务器标识");
     }
-    if state.config().forget_host_key(target) {
+    // The reset must reach the disk before the 204 (see
+    // `ConfigStore::forget_host_key`), and it is a blocking write.
+    let config = Arc::clone(&state.config());
+    let target = target.to_string();
+    let forgotten = match tokio::task::spawn_blocking(move || config.forget_host_key(&target)).await
+    {
+        Ok(forgotten) => forgotten,
+        Err(err) => {
+            tracing::warn!(?err, "forget-host-key task failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "清除主机密钥失败");
+        }
+    };
+    if forgotten {
         StatusCode::NO_CONTENT.into_response()
     } else {
         error_response(StatusCode::NOT_FOUND, "没有该服务器的主机密钥记录")

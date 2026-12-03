@@ -14,6 +14,39 @@ use crate::sftp::SftpPool;
 use crate::utils::resolve_start_dir;
 use crate::web::protocol::{ServerConfig, WsServer};
 
+/// How many 64 KiB chunks may be queued between an archive producer and the
+/// HTTP response body.
+///
+/// **Bounded on purpose**: the local walker produces at disk speed, so an
+/// unbounded queue meant a slow browser made the whole ZIP pile up in memory
+/// (a multi-GB directory download). Eight chunks (~512 KiB) cover several
+/// response writes without ever letting the archive run far ahead of the
+/// client. The chunk size is `sftp/zip.rs::ARCHIVE_CHUNK` (64 KiB).
+const ARCHIVE_QUEUE_CAP: usize = 8;
+
+/// Largest file the **editor** will open through `sftpRead`.
+///
+/// The editor read is a whole-file read delivered as a single `SftpData`
+/// message: the browser decodes it in one CBOR frame and CodeMirror holds the
+/// text in memory. Opening a multi-GB log that way allocates the file three
+/// times over (server buffer → CBOR frame → JS string) and freezes the tab.
+/// 8 MiB is far above anything a text editor is useful on and far below the
+/// 16 MiB WebSocket frame limit; bigger files are downloaded instead (HTTP
+/// Range streaming, no size limit).
+const MAX_EDITOR_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Human-readable byte count for the "file too large" message (MiB with one
+/// decimal, GiB above that).
+fn format_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    }
+}
+
 /// An ordered-file write operation (chunked uploads + whole-file saves),
 /// applied strictly in FIFO order by the single worker spawned with the
 /// session — see `Session::new`. The channel is **bounded** (`WRITE_QUEUE_CAP`,
@@ -313,7 +346,29 @@ impl Session {
     /// Read a file for a shell.
     pub async fn sftp_read(&self, id: Sid, path: String) -> Result<()> {
         let path_for_send = path.clone();
+        // Stat first so an oversized file is refused **without** reading it.
+        // A failed stat is not fatal: the read below enforces the same limit on
+        // the bytes it actually got, which is also what catches a file that
+        // grew between the two calls.
+        match self.download_size(id, &path).await {
+            Ok(size) if size > MAX_EDITOR_BYTES => {
+                // The editor gets the whole file in one `SftpData` message, so
+                // a multi-GB log would allocate that much on both ends (and
+                // produce a CBOR frame no client can decode).
+                anyhow::bail!(
+                    "文件过大（{}），编辑器无法打开，请下载后查看",
+                    format_size(size)
+                );
+            }
+            Ok(_) | Err(_) => {}
+        }
         let data = self.read_file(id, &path).await?;
+        if data.len() as u64 > MAX_EDITOR_BYTES {
+            anyhow::bail!(
+                "文件过大（{}），编辑器无法打开，请下载后查看",
+                format_size(data.len() as u64)
+            );
+        }
         self.send(WsServer::SftpData(id, path_for_send, data));
         Ok(())
     }
@@ -741,6 +796,77 @@ impl Session {
         .await
     }
 
+    /// Remove **several** paths in one operation and report the outcome as a
+    /// single [`WsServer::SftpRemoveDone`].
+    ///
+    /// Multi-select delete used to fan out one `sftpRemove` per selected row,
+    /// and `web/socket.rs::spawn_op` refuses anything past
+    /// `MAX_CONCURRENT_OPS` (8) per session with
+    /// 「删除失败：操作过多，请稍后再试」 — so selecting more than eight rows
+    /// could never be deleted (已知坑 123). Doing the whole batch inside
+    /// **one** spawned operation bounds the resource use the same way (one
+    /// permit, one pool connection) while removing the per-row cap.
+    ///
+    /// The paths are removed **sequentially**: a remote batch otherwise opens
+    /// one SFTP request per row at once on a shared connection, and a wide
+    /// selection would queue them all behind the same `remote_timeout`.
+    /// Failures do not abort the batch — a single permission-denied entry must
+    /// not keep the other 99 selected rows alive — they are collected into the
+    /// reply so the client can report both halves (the few paths that failed
+    /// with their reasons, and how many succeeded). Only the first
+    /// [`MAX_DETAIL_LINES`] reasons are spelled out: the message is one CBOR
+    /// payload and the client renders it in a toast.
+    ///
+    /// A failed path is reported here rather than through `Session::error`:
+    /// that is the **broadcast** channel, so two open tabs would each show a
+    /// toast for the other tab's delete.
+    pub async fn sftp_remove_many(&self, id: Sid, paths: Vec<(String, bool)>) {
+        /// How many per-path failure lines are spelled out in the message. A
+        /// wide selection can fail on every row; the toast only needs the
+        /// first few plus the count.
+        const MAX_DETAIL_LINES: usize = 5;
+        /// Upper bound on one batch. The frontend can only select rows it
+        /// renders (`MAX_FILE_ROWS` = 2000), so anything past this is a
+        /// hand-crafted message; refusing it keeps the single operation — and
+        /// the permit it holds — bounded in time.
+        const MAX_BATCH_PATHS: usize = 5000;
+
+        if paths.len() > MAX_BATCH_PATHS {
+            self.error(format!(
+                "删除失败：一次最多删除 {MAX_BATCH_PATHS} 项，请分批操作"
+            ));
+            return;
+        }
+        let mut removed: Vec<String> = Vec::with_capacity(paths.len());
+        let mut failures: Vec<String> = Vec::new();
+        let mut failed = 0u64;
+        for (path, is_dir) in paths {
+            let rp = path.clone();
+            let lp = path.clone();
+            match self
+                .run_target(
+                    id,
+                    move |pool, server| async move {
+                        sftp::remove_remote(&pool, &server, &rp, is_dir).await
+                    },
+                    move || sftp::remove_local(&lp, is_dir),
+                    "remove task",
+                )
+                .await
+            {
+                Ok(()) => removed.push(path),
+                Err(err) => {
+                    failed += 1;
+                    if failures.len() < MAX_DETAIL_LINES {
+                        failures.push(format!("{path}：{err:#}"));
+                    }
+                    tracing::debug!(%id, %path, ?err, "batch delete: one path failed");
+                }
+            }
+        }
+        self.send(WsServer::SftpRemoveDone(id, removed, failures, failed));
+    }
+
     /// Rename a file or directory for a shell.
     pub async fn sftp_rename(&self, id: Sid, from: String, to: String) -> Result<()> {
         self.run_pair_op(
@@ -798,21 +924,30 @@ impl Session {
     /// `spawn_blocking`; remote SFTP reads are chunked (256 KiB) so the runtime
     /// never blocks on a huge read. `flat` unwraps a single folder's own name
     /// (its contents become the top-level entries).
+    ///
+    /// The chunk channel is **bounded** ([`ARCHIVE_QUEUE_CAP`]): the
+    /// producer waits for the HTTP body to consume (blocking send on the local
+    /// branch, `send().await` on the remote one), so a slow client throttles
+    /// the archive instead of letting it grow in memory. A closed receiver (the
+    /// browser aborted) stops the producer at once.
     pub fn sftp_archive_stream(
         &self,
         id: Sid,
         paths: Vec<String>,
         flat: bool,
     ) -> Result<impl futures_util::Stream<Item = Result<Bytes, anyhow::Error>>, anyhow::Error> {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(ARCHIVE_QUEUE_CAP);
         match self.shell_target(id) {
             Some((server, pool)) => {
+                // The producer reports its own failure; the receiver must not
+                // keep waiting for chunks that will never come.
                 let err_tx = tx.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
                         sftp::archive_remote_stream(&pool, &server, &paths, flat, tx).await
                     {
-                        let _ = err_tx.send(Err(err));
+                        // The receiver is gone: nobody is listening any more.
+                        let _ = err_tx.send(Err(err)).await;
                     }
                 });
             }
@@ -821,15 +956,15 @@ impl Session {
                 let err_tx = tx.clone();
                 tokio::task::spawn_blocking(move || {
                     if let Err(err) = sftp::archive_local_stream(&paths, flat, task_tx) {
-                        let _ = err_tx.send(Err(err));
+                        let _ = err_tx.blocking_send(Err(err));
                     }
                 });
             }
         }
-        // `mpsc::UnboundedReceiver` is not a `Stream` (it only offers
-        // `async recv`), so adapt it with `poll_fn` over the public
-        // `poll_recv`. This is what `tokio_stream::wrappers` would do, without
-        // the extra direct dependency for a single call site.
+        // `mpsc::Receiver` is not a `Stream` (it only offers `async recv`), so
+        // adapt it with `poll_fn` over the public `recv`. This is what
+        // `tokio_stream::wrappers` would do, without the extra dependency for a
+        // single call site.
         Ok(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
     }
 }

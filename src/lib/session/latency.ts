@@ -214,6 +214,22 @@ export function createLinkQuality() {
       if (sid === remoteSid) publish(true);
     },
 
+    /** Forget a shell that no longer exists. Both per-shell maps would
+     *  otherwise grow for the lifetime of the page (one entry per terminal ever
+     *  opened).
+     *
+     *  Deliberately silent: it does **not** republish. When the closed shell was
+     *  the active one, the component's `setActiveShell` effect republishes for
+     *  the new tab; when it was not, nothing on screen referenced its samples.
+     *  Republishing here would also have to guess the connection state — and
+     *  `publish(true)` would flip a down light back to a grade during a
+     *  disconnect. **Not** a reconnect path: `setConnected(false)` still drops
+     *  every sample at once (existing semantics, unchanged). */
+    forget(sid: number) {
+      remoteWindows.delete(sid);
+      remoteMsBySid.delete(sid);
+    },
+
     /** Connection up/down: down must show immediately (that is the whole point
      *  of the light), and the windows are dropped so a reconnect does not
      *  inherit a stale grade. */

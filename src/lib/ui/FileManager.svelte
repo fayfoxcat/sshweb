@@ -121,8 +121,6 @@
   let hoverY = $state(0);
 
   let deleteTarget = $state<string[] | null>(null);
-  let pendingDeletes = $state<Set<string>>(new Set());
-  let pendingDeleteNames = $state<string[]>([]);
   let promptDialog = $state<{ kind: "file" | "dir"; title: string } | null>(
     null,
   );
@@ -601,7 +599,11 @@
   }
 
   function rangeSelect(name: string) {
-    const names = entries.map((e) => e.name);
+    // The range is built from the **rendered** rows (`visibleEntries`), not the
+    // full listing: the DOM only shows the filtered/truncated slice, so a
+    // range computed over `entries` would silently select rows the user cannot
+    // see — and Delete would then remove files that were never on screen.
+    const names = visibleEntries.map((e) => e.name);
     const from = anchorName ? names.indexOf(anchorName) : 0;
     const to = names.indexOf(name);
     if (from === -1 || to === -1) return;
@@ -620,15 +622,53 @@
     anchorName = null;
   }
 
+  /** Keyboard focus, as an index into the **rendered** rows (`visibleEntries`)
+   *  — the same list `data-idx` numbers and the arrow keys walk. Indexing the
+   *  unfiltered `entries` here was a real defect: with a search filter active
+   *  or a directory longer than `MAX_FILE_ROWS`, the highlighted index pointed
+   *  at a different row than the one on screen, so Enter/Space/F2/Delete acted
+   *  on a file the user could not see (and could delete the wrong one). */
   let focusIndex = $state(-1);
   let listEl = $state<HTMLDivElement>();
 
+  /** Reset the keyboard cursor whenever the rendered rows change (a new listing,
+   *  a search-filter edit, truncation), so an index from the previous rows is
+   *  never resolved against the new ones. The bare read of `visibleEntries` is
+   *  what subscribes this effect to that list — the effect tracks exactly what
+   *  it reads (Svelte 5), so it must read the derived value itself. */
+  $effect(() => {
+    void visibleEntries;
+    focusIndex = -1;
+  });
+
+  /** The entry under the keyboard cursor, if it is still on screen. */
+  function focusedEntry(): WsSftpEntry | undefined {
+    if (focusIndex < 0 || focusIndex >= visibleEntries.length) return undefined;
+    return visibleEntries[focusIndex];
+  }
+
+  /** Selected names that are currently **rendered**.
+   *
+   *  A name can be selected and then hidden by a search filter (the selection
+   *  is not cleared when the filter changes). Acting on the raw `selected` set
+   *  would then delete or rename a row the list is not showing — precisely the
+   *  "Delete removed a file I could not see" failure. Keyboard actions
+   *  therefore resolve against the rendered rows only; a mouse-driven action
+   *  (context menu) still uses the selection it visibly came from. */
+  function visibleSelection(): string[] {
+    const shown = new Set(visibleEntries.map((e) => e.name));
+    return [...selected].filter((name) => shown.has(name));
+  }
+
   function moveFocus(delta: number) {
-    if (entries.length === 0) return;
+    if (visibleEntries.length === 0) {
+      focusIndex = -1;
+      return;
+    }
     if (focusIndex === -1) focusIndex = 0;
     else
       focusIndex = Math.min(
-        entries.length - 1,
+        visibleEntries.length - 1,
         Math.max(0, focusIndex + delta),
       );
     const el = listEl?.querySelector<HTMLElement>(`[data-idx="${focusIndex}"]`);
@@ -642,7 +682,7 @@
         event.preventDefault();
         moveFocus(1);
         if (!event.shiftKey && !event.ctrlKey) {
-          const e = entries[focusIndex];
+          const e = focusedEntry();
           if (e) selectOnly(e.name);
         }
         break;
@@ -650,39 +690,48 @@
         event.preventDefault();
         moveFocus(-1);
         if (!event.shiftKey && !event.ctrlKey) {
-          const e = entries[focusIndex];
+          const e = focusedEntry();
           if (e) selectOnly(e.name);
         }
         break;
-      case "Enter":
-        if (focusIndex >= 0 && focusIndex < entries.length) {
-          const e = entries[focusIndex];
-          if (e.isDir) enterDir(e.name);
-        }
+      case "Enter": {
+        const e = focusedEntry();
+        if (e?.isDir) enterDir(e.name);
         break;
-      case " ":
-        if (focusIndex >= 0 && focusIndex < entries.length) {
+      }
+      case " ": {
+        const e = focusedEntry();
+        if (e) {
           event.preventDefault();
-          toggleSelect(entries[focusIndex].name);
+          toggleSelect(e.name);
         }
         break;
-      case "F2":
-        if (selected.size === 1) {
-          startRename([...selected][0]);
-        }
+      }
+      case "F2": {
+        // Keyboard rename targets the rendered rows only (see
+        // `visibleSelection`): a selection left over from before a search
+        // filter must not rename a hidden file.
+        const names = visibleSelection();
+        if (names.length === 1) startRename(names[0]);
         break;
+      }
       case "Delete":
-      case "Backspace":
-        if (selected.size > 0) {
+      case "Backspace": {
+        const names = visibleSelection();
+        if (names.length > 0) {
           event.preventDefault();
-          deleteSelected();
+          deleteSelected(names);
         }
         break;
+      }
       case "a":
       case "A":
         if (event.ctrlKey || event.metaKey) {
           event.preventDefault();
-          selected = new Set(entries.map((e) => e.name));
+          // Only the rows that are actually rendered: selecting the whole
+          // listing would include files a search filter or MAX_FILE_ROWS is
+          // hiding, and the very next Delete would remove them unseen.
+          selected = new Set(visibleEntries.map((e) => e.name));
         }
         break;
       case "c":
@@ -744,10 +793,29 @@
     total: number;
     remaining: Set<string>;
   } | null>(null);
+  /** Bytes copied so far, per source path, for the copy progress line.
+   *
+   *  Replaced **immutably** on every update (`new Map(old).set(...)`), never
+   *  mutated in place: Svelte 5 does not proxy `Map`, so an in-place `.set()`
+   *  is invisible to reactivity and `copyBytesTotal` would stay at 0 forever —
+   *  the progress row simply never appeared (已知坑 71's progress reporting
+   *  was wired up but never rendered). */
   let copyBytesByFrom = $state(new Map<string, number>());
   let copyBytesTotal = $derived(
     [...copyBytesByFrom.values()].reduce((a, b) => a + b, 0),
   );
+
+  function setCopyProgress(from: string, bytes: number) {
+    copyBytesByFrom = new Map(copyBytesByFrom).set(from, bytes);
+  }
+
+  /** Drop one source path's progress (immutably — see `copyBytesByFrom`). */
+  function clearCopyProgress(from: string) {
+    if (!copyBytesByFrom.has(from)) return;
+    const next = new Map(copyBytesByFrom);
+    next.delete(from);
+    copyBytesByFrom = next;
+  }
 
   function beginMoveCopy(froms: string[], kind: "move" | "copy") {
     moveCopyBatch = { kind, total: froms.length, remaining: new Set(froms) };
@@ -1032,23 +1100,36 @@
     triggerBrowserDownload(url, name);
   }
 
-  function deleteSelected() {
+  /** Ask to delete the selection (or an explicit subset).
+   *
+   *  Keyboard callers pass `visibleSelection()`; the context-menu/button path
+   *  passes nothing and keeps deleting whatever the user selected with the
+   *  mouse (those rows were visible when they were clicked). */
+  function deleteSelected(names?: string[]) {
     if (!srocket || viewShellId === null) return;
-    if (selected.size === 0) return;
-    deleteTarget = [...selected];
+    const targets = names ?? [...selected];
+    if (targets.length === 0) return;
+    deleteTarget = targets;
   }
 
   function confirmDelete() {
     if (!deleteTarget || !srocket || viewShellId === null) return;
     const names = deleteTarget;
-    pendingDeletes = new Set(names.map((name) => join(path, name)));
-    pendingDeleteNames = names;
-    for (const name of names) {
-      const e = entries.find((x) => x.name === name);
-      srocket.send({
-        sftpRemove: [viewShellId, join(path, name), e ? e.isDir : false],
-      });
-    }
+    // **One** `sftpRemoveMany` for the whole selection, not one `sftpRemove`
+    // per row: the server caps concurrent operations per session
+    // (`MAX_CONCURRENT_OPS = 8`), so a selection of nine or more rows used to
+    // have the extras refused with 「删除失败：操作过多，请稍后再试」 and the
+    // batch could never complete (已知坑 123). The reply is a single
+    // `sftpRemoveDone`.
+    srocket.send({
+      sftpRemoveMany: [
+        viewShellId,
+        names.map((name) => {
+          const e = entries.find((x) => x.name === name);
+          return [join(path, name), e ? e.isDir : false] as [string, boolean];
+        }),
+      ],
+    });
     selected = new Set();
     deleteTarget = null;
   }
@@ -1206,7 +1287,9 @@
       }
     } else if (message.sftpCopyProgress) {
       const [, copyFrom, copyBytes] = message.sftpCopyProgress;
-      copyBytesByFrom.set(copyFrom, copyBytes);
+      setCopyProgress(copyFrom, copyBytes);
+    } else if (message.sftpRemoveDone) {
+      applyRemoveDone(message.sftpRemoveDone);
     } else if (message.sftpSuggest) {
       const [suggestShell, suggestDir, suggestPrefix, names] =
         message.sftpSuggest;
@@ -1235,28 +1318,10 @@
   }
 
   function applyAck([savedShell, savedPath]: [number, string]) {
-    if (pendingDeletes.has(savedPath)) {
-      pendingDeletes.delete(savedPath);
-      if (pendingDeletes.size === 0) {
-        const deleted = pendingDeleteNames;
-        pendingDeleteNames = [];
-        makeToast({
-          kind: "success",
-          message:
-            deleted.length === 1
-              ? t($lang, "file.toastDeleted", { name: deleted[0] })
-              : t($lang, "file.toastDeletedMany", { n: deleted.length }),
-        });
-      }
-      if (savedShell === viewShellId) {
-        refresh();
-      }
-      return;
-    }
     if (!onUploadAck(savedShell, savedPath)) {
       const batch = moveCopyBatch;
       if (batch && batch.remaining.delete(savedPath)) {
-        copyBytesByFrom.delete(savedPath);
+        clearCopyProgress(savedPath);
         if (batch.remaining.size === 0) {
           moveCopyBatch = null;
           copyBytesByFrom = new Map();
@@ -1286,12 +1351,48 @@
     onUploadAck(savedShell, savedPath, offset);
   }
 
+  /** `sftpRemoveDone`: the batch delete's single summary reply.
+   *
+   *  Two halves, reported together: `removed` (paths that are gone) and
+   *  `failures` (the first few failure lines) with `failed` being the real
+   *  count. A partial delete is never silent — the old per-path `sftpOk`
+   *  accounting showed *a* success toast as soon as the acks stopped coming,
+   *  even when half the selection was still there. */
+  function applyRemoveDone([shell, removed, failures, failed]: [
+    number,
+    string[],
+    string[],
+    number,
+  ]) {
+    const detail = failures.join("; ");
+    const okCount = removed.length;
+    if (failed === 0) {
+      makeToast({
+        kind: "success",
+        message:
+          okCount === 1
+            ? t($lang, "file.toastDeleted", { name: basename(removed[0]) })
+            : t($lang, "file.toastDeletedMany", { n: okCount }),
+      });
+    } else {
+      const message =
+        okCount === 0
+          ? t($lang, "file.toastDeleteFailed", {
+              n: failed,
+              detail,
+            })
+          : t($lang, "file.toastDeletedPartial", {
+              ok: okCount,
+              failed,
+              detail,
+            });
+      makeToast({ kind: "error", message });
+    }
+    if (shell === viewShellId) refresh();
+  }
+
   function applyError(message: string) {
     resolvePendingList();
-    if (message.startsWith("删除失败")) {
-      pendingDeletes = new Set();
-      pendingDeleteNames = [];
-    }
     // A connect failure caused by a changed host key: the text already names
     // both fingerprints, and re-trusting is the only way forward (已知坑 80).
     // The message carries the target identity, so the dialog never has to
@@ -1317,22 +1418,42 @@
 
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let hoverTarget: WsSftpEntry | null = null;
+  /** Latest pointer position (clamped to the viewport). The delayed callback
+   *  reads this rather than the `MouseEvent` that armed it: the pointer keeps
+   *  moving inside the row while the delay runs (`mousemove` events are not
+   *  stored anywhere else). */
+  let hoverPoint = { x: 0, y: 0 };
+  function trackHoverPoint(event: MouseEvent) {
+    hoverPoint = {
+      x: Math.min(event.clientX + 12, window.innerWidth - 260),
+      y: event.clientY + 12,
+    };
+  }
 
+  /** `mousemove` on a row.
+   *
+   *  The delay must be armed **once per row**: restarting the 500 ms timer on
+   *  every `mousemove` means it never fires while the pointer moves inside the
+   *  row (which is the normal way to reach it), so the tooltip never appeared
+   *  at all. Only a change of row restarts it; within the same row the pending
+   *  timer is left alone and just the coordinates are refreshed. */
   function showHover(event: MouseEvent, entry: WsSftpEntry) {
-    hoverTarget = entry;
+    trackHoverPoint(event);
     if (hoverEntry === entry) {
-      hoverX = Math.min(event.clientX + 12, window.innerWidth - 260);
-      hoverY = event.clientY + 12;
+      hoverX = hoverPoint.x;
+      hoverY = hoverPoint.y;
       return;
     }
+    const sameRow = hoverTarget === entry;
+    hoverTarget = entry;
+    if (sameRow && hoverTimer !== null) return;
     if (hoverTimer) clearTimeout(hoverTimer);
     hoverTimer = setTimeout(() => {
-      if (hoverTarget === entry) {
-        hoverEntry = entry;
-        hoverX = Math.min(event.clientX + 12, window.innerWidth - 260);
-        hoverY = event.clientY + 12;
-      }
       hoverTimer = null;
+      if (hoverTarget !== entry) return; // the pointer left this row meanwhile
+      hoverEntry = entry;
+      hoverX = hoverPoint.x;
+      hoverY = hoverPoint.y;
     }, TOOLTIP_DELAY_MS);
   }
 
@@ -1377,10 +1498,16 @@
            box (directories only, trailing slash kept) instead of navigating, so
            typing `/var/lo` can be finished to `/var/log/` in place. -->
       <div class="relative ml-1 min-w-0 flex-1">
+        <!-- Same field treatment as the search box below (`bg-transparent`,
+             no border, `text-xs text-zinc-300`, no padding trick): the path bar
+             is an inline text field of the sidebar, not a boxed form control.
+             Only the monospace face is kept — the path is read as code, and
+             switching font when the box opens would shift the text under the
+             caret. -->
         <input
           bind:this={pathInput}
           bind:value={pathDraft}
-          class="w-full rounded border border-indigo-500 bg-zinc-900 px-1 py-0.5 font-mono text-xs text-zinc-100 outline-none"
+          class="min-w-0 w-full bg-transparent font-mono text-xs text-zinc-300 outline-none placeholder:text-zinc-600"
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={suggestions.length > 0}

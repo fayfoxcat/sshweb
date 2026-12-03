@@ -13,9 +13,20 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::config::ConfigStore;
 use crate::web::protocol::{JumpHost, ProxyConfig, ServerConfig};
 
-/// Upper bound on establishing an SSH connection (transport + auth), shared by
-/// the terminal shell path, the SFTP pool and the SOCKS5 tunnel so a stalled
-/// proxy / jump tunnel fails fast instead of hanging forever.
+/// Upper bound on establishing an SSH connection (transport + auth).
+///
+/// Enforced **inside [`connect`]**, so every path that establishes a
+/// connection — the terminal shell, the SFTP pool, the SOCKS5 tunnel, the
+/// connection test and the key installer — shares one deadline. Without it, a
+/// stalled proxy / jump tunnel / half-dead sshd hangs the caller forever
+/// (`russh`'s connect has no timeout of its own): a terminal task never
+/// finishes, the frontend shows "连接中" indefinitely and the session can never
+/// be reclaimed.
+///
+/// The SFTP pool and the proxy registry additionally wrap the call in their
+/// own timeout of the same length. That outer deadline is created (and thus
+/// expires) marginally earlier, so those paths still report their own
+/// message; nesting the same bound is otherwise harmless.
 pub const SSH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Bidirectional byte stream trait (proxy/tunnel/direct connection).
@@ -177,9 +188,14 @@ fn make_config(server: &ServerConfig) -> client::Config {
 }
 
 /// Whether the target needs a custom transport (HTTP/SOCKS5 proxy or SSH jump
-/// hosts) rather than a plain TCP connection. Used by both the terminal
-/// (`connect`) and the SFTP pool (`connect_session`) so the two paths never
-/// drift on this decision.
+/// hosts) rather than a plain TCP connection.
+///
+/// This is the **single decision point** for the transport: it picks the arm of
+/// [`connect_inner`] and is also the precondition [`connect_stream`]
+/// `debug_assert`s. Every connection — terminal, SFTP pool, SOCKS5 tunnel,
+/// connection test, key installer — goes through [`connect`], so the two paths
+/// can never drift on this decision. Do not re-derive `proxy.is_some() ||
+/// !hosts.is_empty()` at a call site.
 pub fn uses_custom_transport(server: &ServerConfig) -> bool {
     server.proxy.is_some() || !server.hosts.is_empty()
 }
@@ -187,7 +203,43 @@ pub fn uses_custom_transport(server: &ServerConfig) -> bool {
 /// When `host_keys` is provided the target's SSH host key is verified against
 /// the stored fingerprint (TOFU, 安全审查 H2): the first successful connection
 /// records the key, later connections reject a mismatched key.
+///
+/// The whole establishment — transport (TCP / proxy / jump chain) **and**
+/// authentication — is bounded by [`SSH_CONNECT_TIMEOUT`]. Only the deadline is
+/// new here: a failure raised by the connection itself (including the
+/// [`HostKeyChanged`] mismatch, which callers downcast to offer "重新信任";
+/// 已知坑 80) is returned exactly as before, never wrapped into the timeout
+/// error.
 pub async fn connect(
+    server: &ServerConfig,
+    host_keys: Option<&ConfigStore>,
+) -> Result<client::Handle<SshHandler>> {
+    with_connect_timeout(connect_inner(server, host_keys)).await
+}
+
+/// Apply [`SSH_CONNECT_TIMEOUT`] to the establishment future.
+///
+/// On expiry the future is dropped (closing whatever transport was half-open)
+/// and a clear Chinese error is returned. A future that *fails* is passed
+/// through untouched — the error value (including [`HostKeyChanged`]) is not
+/// wrapped, so callers can keep downcasting it (已知坑 80).
+async fn with_connect_timeout<F, T>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(SSH_CONNECT_TIMEOUT, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!(
+            "SSH 连接超时（{}s）",
+            SSH_CONNECT_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Establish and authenticate one SSH connection; the bounded part of
+/// [`connect`]. Never called directly — it must run under the shared deadline
+/// or a stalled tunnel hangs the caller forever.
+async fn connect_inner(
     server: &ServerConfig,
     host_keys: Option<&ConfigStore>,
 ) -> Result<client::Handle<SshHandler>> {
@@ -201,9 +253,25 @@ pub async fn connect(
         "establishing ssh connection"
     );
 
-    let mut handle = if !uses_custom_transport(server) {
-        // Plain direct connection: use russh's built-in TCP connect.
-        client::connect(config, (server.host.as_str(), server.port), handler)
+    // Two transports, chosen once, here:
+    //
+    // * no proxy and no jump host → russh's built-in `client::connect`. It resolves
+    //   the address and produces the error text users/logs have seen since day one,
+    //   so a plain target keeps byte-for-byte the same failure messages.
+    // * proxy or jump chain → [`connect_stream`] builds the stream and russh
+    //   handshakes over it.
+    //
+    // The alternative (routing *everything* through `connect_stream`) would
+    // have meant re-deriving the address/error behaviour of `client::connect`
+    // by hand for no benefit; keeping the direct branch here is also what makes
+    // `connect_stream` provably custom-transport-only. Do not add a
+    // direct-connect fallback back into `connect_stream`: it is unreachable
+    // from this call site and only makes the transport list look longer than
+    // it is.
+    let mut handle = if uses_custom_transport(server) {
+        // Proxy / jump: handshake over a custom stream.
+        let stream = connect_stream(server).await?;
+        client::connect_stream(config, stream, handler)
             .await
             .map_err(|e| {
                 connect_error(
@@ -214,9 +282,8 @@ pub async fn connect(
                 )
             })?
     } else {
-        // Proxy / jump: handshake over a custom stream.
-        let stream = connect_stream(server).await?;
-        client::connect_stream(config, stream, handler)
+        // Plain direct connection: use russh's built-in TCP connect.
+        client::connect(config, (server.host.as_str(), server.port), handler)
             .await
             .map_err(|e| {
                 connect_error(
@@ -319,26 +386,36 @@ async fn authenticate(
     Ok(())
 }
 
-/// Open a byte stream to `host:port` honouring proxy / jump settings.
-pub(crate) async fn connect_stream(server: &ServerConfig) -> Result<Box<dyn ByteStream>> {
-    let (host, port) = (server.host.clone(), server.port);
+/// Open the transport for a target that needs a proxy or a jump chain.
+///
+/// **Only valid when [`uses_custom_transport`] is true.** A plain target is
+/// connected by russh's own `client::connect` in [`connect_inner`]: it resolves
+/// the address, honours the client config and reports failures in russh's
+/// wording, which is exactly the behaviour the direct path has always had.
+///
+/// There is deliberately **no direct-connect fallback** at the end of this
+/// function. There used to be one, but it could never run: the only caller
+/// reaches this helper from the `uses_custom_transport(server)` arm of
+/// [`connect_inner`], and that predicate is `proxy.is_some() ||
+/// !hosts.is_empty()` — so one of the two branches below always returns.
+/// Keeping a `TcpStream::connect` tail there meant a future reader had to prove
+/// unreachability before trusting the transport list; now the last statement is
+/// a real call and the `debug_assert` states the precondition.
+async fn connect_stream(server: &ServerConfig) -> Result<Box<dyn ByteStream>> {
+    debug_assert!(
+        uses_custom_transport(server),
+        "connect_stream is only for proxy / jump hosts; a plain target goes through russh's \
+         client::connect (see connect_inner)"
+    );
 
     // Proxy first (applies to the outermost hop to the target).
     if let Some(proxy) = &server.proxy {
-        let stream = connect_via_proxy(proxy, &host, port).await?;
-        return Ok(stream);
+        return connect_via_proxy(proxy, &server.host, server.port).await;
     }
 
-    // Jump hosts: connect through each in order.
-    if !server.hosts.is_empty() {
-        return connect_via_jumps(server, &server.hosts).await;
-    }
-
-    // Direct connection.
-    let stream = tokio::net::TcpStream::connect((host.as_str(), port))
-        .await
-        .with_context(|| format!("TCP connect to {host}:{port} failed"))?;
-    Ok(Box::new(stream))
+    // Jump hosts: connect through each in order. `uses_custom_transport` has
+    // already ruled out an empty chain (that case is a plain direct target).
+    connect_via_jumps(server, &server.hosts).await
 }
 
 /// Connect through a chain of SSH jump hosts to the target.
@@ -627,6 +704,42 @@ mod tests {
             "root@host:22",
             None,
             &seen,
+        );
+        assert!(err.downcast_ref::<HostKeyChanged>().is_none());
+    }
+
+    /// The connect timeout is applied inside `connect`, but a failure raised
+    /// inside the bounded future must pass through **unwrapped** — callers
+    /// `downcast_ref::<HostKeyChanged>()` to offer "重新信任" (已知坑 80), and
+    /// wrapping it into a timeout error would silently break that path.
+    #[tokio::test]
+    async fn timeout_passes_the_inner_error_through_untouched() {
+        let inner: Result<()> = Err(anyhow::Error::new(HostKeyChanged {
+            target: "root@host:22".into(),
+            expected: "SHA256:old".into(),
+            actual: "SHA256:new".into(),
+        }));
+        let err = with_connect_timeout(async { inner })
+            .await
+            .expect_err("the inner error must be returned");
+        assert!(
+            err.downcast_ref::<HostKeyChanged>().is_some(),
+            "the typed mismatch must survive the timeout wrapper: {err:#}"
+        );
+    }
+
+    /// A future that never completes is cut off after the shared deadline with
+    /// a clear message, instead of hanging the caller forever (the terminal
+    /// shell path had no timeout at all: a stalled proxy / jump chain left the
+    /// frontend on "连接中" and the session unreclaimable).
+    #[tokio::test(start_paused = true)]
+    async fn connect_timeout_fires_on_a_stalled_handshake() {
+        let err = with_connect_timeout(std::future::pending::<Result<()>>())
+            .await
+            .expect_err("a stalled connect must time out");
+        assert_eq!(
+            err.to_string(),
+            format!("SSH 连接超时（{}s）", SSH_CONNECT_TIMEOUT.as_secs())
         );
         assert!(err.downcast_ref::<HostKeyChanged>().is_none());
     }

@@ -270,6 +270,9 @@ fn download_stream(
             return None;
         }
         let want = remaining.min(CHUNK) as usize;
+        // Allocate exactly `want` and let the reader fill it: handing the whole
+        // `Bytes` to the body (after truncating to the bytes actually read)
+        // means one buffer per chunk instead of a `Vec` plus a copy of it.
         let mut buf = vec![0u8; want];
         let n = match reader.read(&mut buf).await {
             Ok(n) => n,
@@ -285,6 +288,9 @@ fn download_stream(
             return None;
         }
         remaining -= n as u64;
-        Some((Ok(Bytes::from(buf[..n].to_vec())), (reader, remaining)))
+        // A short read (EOF before the requested range) would otherwise send
+        // the untouched tail of the buffer as file content.
+        buf.truncate(n);
+        Some((Ok(Bytes::from(buf)), (reader, remaining)))
     })
 }

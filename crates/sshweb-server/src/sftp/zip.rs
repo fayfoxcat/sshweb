@@ -5,6 +5,11 @@
 //! skipped and recursion is depth-capped (see 已知坑 15). There is no zip64
 //! support: a single file or a whole archive above 4 GB, or more than 65535
 //! entries, raises an error.
+//!
+//! The caller's channel is **bounded** and written with backpressure
+//! (`blocking_send` from the local walker, `send().await` from the remote one):
+//! a slow HTTP client then throttles the archive instead of letting it grow in
+//! memory (已知坑 15's buffering half).
 
 #[cfg(test)]
 mod tests {
@@ -36,20 +41,35 @@ mod tests {
     }
 
     /// Produce a ZIP archive for a single path and collect its bytes.
+    ///
+    /// The archive is built on a **blocking** task (`archive_local_stream` uses
+    /// `blocking_send`) while this task drains the bounded channel, exactly
+    /// like the HTTP handler does — running both in one async task would
+    /// deadlock on the first full channel and `blocking_send` would panic.
     fn collect_archive(path: &str) -> Vec<u8> {
         collect_archive_with(path, false)
     }
 
     /// Same, with an explicit `flat` flag.
     fn collect_archive_with(path: &str, flat: bool) -> Vec<u8> {
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        // A deliberately small bound: the test drives the same bounded-channel
+        // protocol the HTTP handler uses (producer on a blocking task, consumer
+        // here), and a small capacity is what makes the backpressure real.
+        const CAP: usize = 8;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            archive_local_stream(&[path.to_string()], flat, tx).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(CAP);
+            let paths = vec![path.to_string()];
+            let handle =
+                tokio::task::spawn_blocking(move || archive_local_stream(&paths, flat, tx));
             let mut out = Vec::new();
             while let Some(chunk) = rx.recv().await {
                 out.extend_from_slice(&chunk.unwrap());
             }
+            handle.await.unwrap().unwrap();
             out
         })
     }
@@ -63,7 +83,7 @@ mod tests {
         let mut names = Vec::new();
         let mut i = cd_off;
         let end = cd_off + cd_size;
-        while i + 46 <= end && &out[i..i + 4] == [0x50, 0x4b, 0x01, 0x02] {
+        while i + 46 <= end && out[i..i + 4] == [0x50, 0x4b, 0x01, 0x02] {
             let name_len = u16::from_le_bytes([out[i + 28], out[i + 29]]) as usize;
             names.push(String::from_utf8(out[i + 46..i + 46 + name_len].to_vec()).unwrap());
             let extra = u16::from_le_bytes([out[i + 30], out[i + 31]]) as usize;
@@ -205,18 +225,28 @@ struct ZipCentralEntry {
 /// A minimal streaming ZIP writer: local headers + data descriptors are
 /// emitted entry by entry and pushed to the browser in 64 KiB chunks the
 /// moment they exist. No temp file, no whole-archive buffering, no `Seek`.
+///
+/// Chunks are **queued**, not delivered: [`StreamZip::pop_chunk`] is how the
+/// driver hands them to the HTTP response stream. That split is what lets the
+/// same writer serve both a blocking producer (`archive_local_stream`, inside
+/// `spawn_blocking`) and an async one (`archive_remote_stream`): the driver
+/// owns the bounded-channel send, so it can use `blocking_send` where it must
+/// block and `send().await` where it can await. Producing a chunk never blocks,
+/// so at most one file read's worth of data (~`ARCHIVE_READ` compressed) is
+/// ever queued beyond what the consumer accepted.
 struct StreamZip {
-    tx: tokio::sync::mpsc::UnboundedSender<Result<Bytes, anyhow::Error>>,
     buf: Vec<u8>,
+    /// 64 KiB chunks produced by [`Self::queue_chunk`], waiting for the driver.
+    pending: std::collections::VecDeque<Bytes>,
     pos: u64,
     entries: Vec<ZipCentralEntry>,
 }
 
 impl StreamZip {
-    fn new(tx: tokio::sync::mpsc::UnboundedSender<Result<Bytes, anyhow::Error>>) -> Self {
+    fn new() -> Self {
         Self {
-            tx,
             buf: Vec::with_capacity(ARCHIVE_CHUNK),
+            pending: std::collections::VecDeque::new(),
             pos: 0,
             entries: Vec::new(),
         }
@@ -229,19 +259,58 @@ impl StreamZip {
         self.buf.extend_from_slice(data);
         self.pos += data.len() as u64;
         if self.buf.len() >= ARCHIVE_CHUNK {
-            self.flush()?;
+            self.queue_chunk();
         }
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<()> {
+    /// Move the accumulated bytes into the pending queue as one `Bytes`.
+    fn queue_chunk(&mut self) {
         if self.buf.is_empty() {
-            return Ok(());
+            return;
         }
         let chunk = std::mem::take(&mut self.buf);
-        // The receiver is dropped when the client aborts: stop immediately.
-        if self.tx.send(Ok(Bytes::from(chunk))).is_err() {
-            bail!("client aborted download");
+        self.pending.push_back(Bytes::from(chunk));
+    }
+
+    /// Move everything left in the write buffer into the queue (end of
+    /// archive).
+    fn flush_buffer(&mut self) {
+        self.queue_chunk();
+    }
+
+    /// Take the next chunk to hand to the response stream.
+    fn pop_chunk(&mut self) -> Option<Bytes> {
+        self.pending.pop_front()
+    }
+
+    /// Hand every queued chunk to a **blocking** caller's bounded channel.
+    ///
+    /// `blocking_send` blocks this thread until the consumer has room, which is
+    /// exactly the backpressure the local archive needs (it is already running
+    /// inside `spawn_blocking`); a closed receiver means the browser aborted.
+    fn drain_blocking(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<Result<Bytes, anyhow::Error>>,
+    ) -> Result<()> {
+        while let Some(chunk) = self.pop_chunk() {
+            if tx.blocking_send(Ok(chunk)).is_err() {
+                bail!("client aborted download");
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand every queued chunk to an async caller's bounded channel, awaiting
+    /// room (the remote archive's backpressure point).
+    async fn drain_async(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<Result<Bytes, anyhow::Error>>,
+    ) -> Result<()> {
+        while let Some(chunk) = self.pop_chunk() {
+            if tx.send(Ok(chunk)).await.is_err() {
+                bail!("client aborted download");
+            }
         }
         Ok(())
     }
@@ -326,8 +395,10 @@ impl StreamZip {
         })
     }
 
-    /// Finish the archive: central directory + end-of-central-directory.
-    fn finish(mut self) -> Result<()> {
+    /// Finish the archive: central directory + end-of-central-directory. The
+    /// remaining chunks stay in the pending queue for the driver to send, so
+    /// `self` goes back to the caller.
+    fn finish(mut self) -> Result<Self> {
         let central_start = self.pos;
         let mut central: Vec<Vec<u8>> = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -379,7 +450,8 @@ impl StreamZip {
         eocd.extend_from_slice(&(central_start as u32).to_le_bytes());
         eocd.extend_from_slice(&0u16.to_le_bytes()); // comment length
         self.emit(&eocd)?;
-        self.flush()
+        self.flush_buffer();
+        Ok(self)
     }
 }
 
@@ -521,9 +593,14 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Stream a ZIP archive of local paths: walks the filesystem, pushing 64 KiB
 /// `Bytes` chunks into `tx` while it goes (off-thread; see 已知坑 11).
 ///
-/// Symbolic links are skipped and depth is capped (see 已知坑 15). If the
-/// browser disconnects, sending fails and the walk aborts. There is no
-/// temp file: `tx` receives errors and the caller sends one final error.
+/// Symbolic links are skipped and depth is capped (see 已知坑 15). There is no
+/// temp file.
+///
+/// `tx` is **bounded** and drained with `blocking_send` (this function already
+/// runs inside `spawn_blocking`): the walker produces at disk speed, so without
+/// that backpressure a slow browser would make the whole archive pile up in
+/// memory. A closed receiver (client aborted the download) ends the walk at
+/// once.
 ///
 /// When `flat` is true (a single folder downloaded on its own) the folder's
 /// own name is not wrapped into the archive — its contents appear at the top
@@ -531,11 +608,11 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub fn archive_local_stream(
     paths: &[String],
     flat: bool,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<Bytes, anyhow::Error>>,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, anyhow::Error>>,
 ) -> Result<()> {
     use std::io::Read;
 
-    let mut zip = StreamZip::new(tx);
+    let mut zip = StreamZip::new();
     for path in paths {
         let base = if flat {
             String::new()
@@ -569,13 +646,17 @@ pub fn archive_local_stream(
                         break;
                     }
                     entry.push(&mut zip, &buf[..n])?;
+                    // Backpressure point: blocks this (blocking-pool) thread
+                    // until the response stream has room again.
+                    zip.drain_blocking(&tx)?;
                 }
                 entry.finish(&mut zip)?;
             }
-            Ok(())
+            zip.drain_blocking(&tx)
         })?;
     }
-    zip.finish()
+    let mut zip = zip.finish()?;
+    zip.drain_blocking(&tx)
 }
 
 /// Streaming ZIP archive of remote SFTP paths, emitting 64 KiB chunks into
@@ -585,12 +666,16 @@ pub fn archive_local_stream(
 /// Symbolic links are skipped and depth is capped (see
 /// [`super::remote::walk_remote`]); on mid-archival I/O errors (e.g. a dead
 /// tunnel) the pool is invalidated so later operations reconnect.
+///
+/// `tx` is **bounded** and awaited (`send().await`, this is an async producer),
+/// so a slow client throttles the remote reads instead of buffering the whole
+/// archive. A closed receiver ends the archive immediately.
 pub async fn archive_remote_stream(
     pool: &SftpPool,
     server: &ServerConfig,
     paths: &[String],
     flat: bool,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<Bytes, anyhow::Error>>,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, anyhow::Error>>,
 ) -> Result<()> {
     /// Visitor streaming one remote tree into the archive.
     struct ArchiveRemoteVisitor {
@@ -598,6 +683,7 @@ pub async fn archive_remote_stream(
         root: String,
         base: String,
         flat: bool,
+        tx: tokio::sync::mpsc::Sender<Result<Bytes, anyhow::Error>>,
     }
 
     impl super::remote::RemoteWalker for ArchiveRemoteVisitor {
@@ -640,17 +726,20 @@ pub async fn archive_remote_stream(
                         }
                         entry.push(&mut self.zip, &data)?;
                         remaining -= data.len() as u64;
+                        // Backpressure point: a slow client pauses the SFTP
+                        // reads instead of letting the archive grow in memory.
+                        self.zip.drain_async(&self.tx).await?;
                     }
                     entry.finish(&mut self.zip)?;
                     let _ = file.close().await;
                 }
-                Ok(())
+                self.zip.drain_async(&self.tx).await
             })
         }
     }
 
     let client = pool.client(server).await?;
-    let mut zip = StreamZip::new(tx);
+    let mut zip = StreamZip::new();
     for path in paths {
         let name = if flat {
             String::new()
@@ -662,6 +751,7 @@ pub async fn archive_remote_stream(
             root: path.clone(),
             base: name,
             flat,
+            tx: tx.clone(),
         };
         if let Err(err) = super::remote::walk_remote(&client, path, 0, &mut visitor).await {
             pool.invalidate().await;
@@ -669,5 +759,6 @@ pub async fn archive_remote_stream(
         }
         zip = visitor.zip;
     }
-    zip.finish()
+    let mut zip = zip.finish()?;
+    zip.drain_async(&tx).await
 }

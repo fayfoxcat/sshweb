@@ -63,6 +63,11 @@ export type WsServer = {
   /** Progress of an in-flight remote `sftpCopy`: [shell, source path,
    *  cumulative bytes copied so far], sent throttled for the progress line. */
   sftpCopyProgress?: [Sid, string, number];
+  /** Outcome of a `sftpRemoveMany` (multi-select delete): [shell, removed
+   *  paths, failure lines, total failure count]. One summary message instead of
+   *  one `sftpOk` per row — a wide selection would otherwise flood the bounded
+   *  outbound queue. The failure lines are capped; `failed` is the real count. */
+  sftpRemoveDone?: [Sid, string[], string[], number];
   /** Reply to a `commandHistoryRequest`: the shell's history entries, **most
    *  recent first**, deduplicated and capped, plus a notice when the history
    *  file could not be read at all (an empty list *with* a notice is an error;
@@ -186,6 +191,12 @@ export type WsClient = {
   sftpUploadAbort?: [Sid, string];
   sftpMkdir?: [Sid, string];
   sftpRemove?: [Sid, string, boolean];
+  /** Delete several paths in one operation (`(path, isDirectory)` pairs) —
+   *  the file manager's multi-select delete. The server walks them
+   *  sequentially inside a **single** spawned operation and answers with one
+   *  `sftpRemoveDone`; sending N `sftpRemove`s instead hits the per-session
+   *  concurrent-operation cap (8) and the rest fail with 操作过多. */
+  sftpRemoveMany?: [Sid, [string, boolean][]];
   sftpRename?: [Sid, string, string];
   sftpCopy?: [Sid, string, string];
   /** Ask a shell for its current working directory (for uploading a dragged

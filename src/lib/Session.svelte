@@ -50,8 +50,49 @@
   import Servers from "./ui/Servers.svelte";
   import ServerStats from "./ui/ServerStats.svelte";
   import Settings from "./ui/Settings.svelte";
-  /** Reused UTF-8 decoder for terminal chunks. */
-  const utf8Decoder = new TextDecoder();
+
+  /** One streaming UTF-8 decoder **per shell**.
+   *
+   *  A `chunks` payload is an arbitrary slice of the shell's byte stream, so a
+   *  multi-byte character (Chinese, emoji) is routinely split across two
+   *  chunks. Decoding each chunk on its own is a *non-streaming* decode: the
+   *  incomplete tail becomes U+FFFD and the next chunk starts mid-character, so
+   *  the terminal shows ``. `decode(bytes, { stream: true })` keeps the
+   *  incomplete tail inside the decoder until the next chunk completes it.
+   *
+   *  Per shell, not shared: one shared streaming decoder would splice shell
+   *  A's half-character into shell B's next chunk (both write into different
+   *  terminals but the decoder state is global). 已知坑 85 is the same rule on
+   *  the server side — a decoder must persist across reads. */
+  const utf8Decoders = new Map<number, TextDecoder>();
+
+  function decoderFor(shellId: number): TextDecoder {
+    let decoder = utf8Decoders.get(shellId);
+    if (!decoder) {
+      decoder = new TextDecoder();
+      utf8Decoders.set(shellId, decoder);
+    }
+    return decoder;
+  }
+
+  /** Flush a shell's decoder and forget it (shell closed / connection lost).
+   *
+   *  The flushed text is discarded on purpose: it is at most one incomplete
+   *  character, and the terminal it belonged to is gone (or is about to be
+   *  cleared by the disconnect handler). Dropping the decoder also guarantees
+   *  the next stream on that id starts on a byte boundary instead of finishing
+   *  a character from a previous session's bytes. */
+  function releaseDecoder(shellId: number): void {
+    const decoder = utf8Decoders.get(shellId);
+    if (!decoder) return;
+    // `decode()` with no argument flushes; the result is intentionally unused.
+    decoder.decode();
+    utf8Decoders.delete(shellId);
+  }
+
+  function releaseAllDecoders(): void {
+    for (const shellId of [...utf8Decoders.keys()]) releaseDecoder(shellId);
+  }
 
   let srocket = $state<Srocket<WsServer, WsClient> | null>(null);
 
@@ -108,10 +149,27 @@
       exitReason = null;
     },
     onChunks: (shellId, chunks) => {
-      locks[shellId](async () => {
+      // A late chunk can arrive after the shell left `shells` (closed, or a
+      // reconnect replayed an empty list): its lock/writer were dropped by the
+      // cleanup effect below. Re-create the lock only for a shell that is still
+      // listed; otherwise drop the output — throwing here would abort
+      // `rt.dispatch` for every following message.
+      let lock = locks[shellId];
+      if (!lock) {
+        if (!shells.some(([sid]) => sid === shellId)) return;
+        lock = locks[shellId] = createLock();
+      }
+      lock(async () => {
         await tick();
+        // `tick` is what guarantees the terminal exists and bound its writer;
+        // re-read it instead of trusting the state at call time.
+        const write = writers[shellId];
+        if (!write) return;
+        // Streamed, not one-shot: a chunk boundary may fall inside a
+        // multi-byte character (see `decoderFor`).
+        const decoder = decoderFor(shellId);
         for (const data of chunks) {
-          writers[shellId](utf8Decoder.decode(data));
+          write(decoder.decode(data, { stream: true }));
         }
       });
     },
@@ -120,12 +178,20 @@
       snippetPanel?.handleHistory(sid, entries, notice),
     onPwd: (shellId, path) => {
       const pending = pendingPwdUploads.get(shellId);
-      if (pending && path) {
-        pendingPwdUploads.delete(shellId);
-        void uploadToTerminal(shellId, path, pending);
-      } else {
-        pendingPwdUploads.delete(shellId);
+      // Always drop the pending payload: one reply per request, and a stale
+      // payload would otherwise upload into whatever the *next* pwd reports.
+      pendingPwdUploads.delete(shellId);
+      if (!pending) return;
+      if (!path) {
+        // An empty reply means "directory unknown" (a remote shell whose
+        // prompt was not parsed yet, or was never recognized — see the pwd
+        // notes in §四). Silently dropping the files here made them vanish
+        // with no explanation, so this reports the same failure the locate
+        // button uses instead of doing nothing.
+        makeToast({ kind: "info", message: t($lang, "file.toastLocatedFail") });
+        return;
       }
+      void uploadToTerminal(shellId, path, pending);
     },
     onPong: () => linkQuality.onPong(),
     onLatency: (shellId, ms) => linkQuality.onLatencyRemote(shellId, ms),
@@ -276,13 +342,18 @@
 
   let themeBg = $derived(themes[$settings.theme].background);
 
+  /** Reactive inputs of the stats poller, read fresh on every tick so a tab
+   *  switch or a reconnect mid-second is picked up without restarting the
+   *  timer. Shared by the restart and the visibility hook. */
+  const statsParams = {
+    sessionName: () => sessionName,
+    shellServers: () => shellServers,
+    activeId: () => activeId,
+    connected: () => connected,
+  };
+
   function restartStats() {
-    statsPolling.restart({
-      sessionName: () => sessionName,
-      shellServers: () => shellServers,
-      activeId: () => activeId,
-      connected: () => connected,
-    });
+    statsPolling.restart(statsParams);
   }
 
   function probeAuthAfterDisconnect() {
@@ -326,22 +397,44 @@
   });
 
   /** Drop per-shell caches when a terminal is closed: its recorded commands
-   *  (`snippets.ts`) would otherwise leak for the lifetime of the page. */
+   *  (`snippets.ts`), its streaming decoder (`decoderFor`), its write
+   *  lock/writer and its link-quality samples (`latency.ts::forget`) would
+   *  otherwise leak for the lifetime of the page. The decoder is flushed (not
+   *  just dropped) so a later shell reusing the id never inherits a
+   *  half-decoded character. */
   $effect(() => {
     const open = new Set(shells.map(([sid]) => sid));
     for (const sid of Object.keys(recordedShells)) {
       if (!open.has(Number(sid))) {
         clearSessionCommands(Number(sid));
+        releaseDecoder(Number(sid));
+        linkQuality.forget(Number(sid));
         delete recordedShells[Number(sid)];
         delete termRefs[Number(sid)];
+        // The bound writer closure keeps the (disposed) xterm alive, and the
+        // lock only exists to serialize writes into that terminal. A chunk that
+        // arrives for this sid afterwards is dropped by `onChunks`.
+        delete writers[Number(sid)];
+        delete locks[Number(sid)];
+        // Requests that can no longer be answered: a drop-upload waiting for
+        // the shell's `pwd`, and editor reads whose `sftpData` will never come.
+        pendingPwdUploads.delete(Number(sid));
+        for (const key of [...pendingReads]) {
+          if (key.startsWith(`${sid}:`)) pendingReads.delete(key);
+        }
       }
     }
     for (const sid of open) recordedShells[sid] = true;
   });
 
-  /** Tab visibility changed: let the probe resume/suspend (see `latency.ts`). */
+  /** Tab visibility changed: let both pollers resume/suspend (see
+   *  `session/latency.ts` and `session/stats.ts`). Both skip their scheduled
+   *  ticks in a hidden tab — a background tab's timers are throttled to ~1/min,
+   *  so the samples would measure the browser's scheduling rather than the
+   *  link or the server. */
   function onVisibilityChange() {
     linkQuality.onVisibilityChange();
+    statsPolling.onVisibilityChange(statsParams);
   }
 
   /** Dot colour per link grade. Kept as plain CSS values (not Tailwind classes)
@@ -428,6 +521,10 @@
         connected = false;
         replaySettled = false;
         probeAuthAfterDisconnect();
+        // Every shell's stream is interrupted: flush and drop its decoder so
+        // the next connection starts on a fresh byte boundary instead of
+        // finishing a character that belongs to the old stream.
+        releaseAllDecoders();
         for (const write of Object.values(writers)) {
           if (write) write("\x1b[2J\x1b[3J\x1b[H");
         }
@@ -437,8 +534,12 @@
       onClose(event) {
         if (event.code === 4404) {
           exitReason = t($lang, "session.connFailed") + event.reason;
+          // 4404/4500 end the session: no reconnect is attempted (see
+          // `srocket.ts`), so the sockets' decoders will never be needed again.
+          releaseAllDecoders();
         } else if (event.code === 4500) {
           exitReason = t($lang, "session.serverError") + event.reason;
+          releaseAllDecoders();
         }
       },
     });
@@ -448,6 +549,7 @@
     srocket?.dispose();
     statsPolling.stop();
     linkQuality.stop();
+    releaseAllDecoders();
     document.removeEventListener("visibilitychange", onVisibilityChange);
   });
 
@@ -749,6 +851,8 @@
 
     <div
       class="flex flex-1 items-center gap-1 overflow-x-auto no-scrollbar"
+      role="tablist"
+      aria-label={t($lang, "session.tabs")}
       use:droppable={{
         onDragOver: () => $tabsSource !== null,
         onDrop: onStripDrop,
@@ -896,6 +1000,8 @@
   {#if openEditors.length > 0}
     <div
       class="flex shrink-0 items-center gap-1 overflow-x-auto no-scrollbar border-t border-zinc-800 bg-zinc-900 px-2 py-1"
+      role="tablist"
+      aria-label={t($lang, "session.titleEditors")}
     >
       {#each openEditors as key (key)}
         {@const path = editorPathForKey(key)}

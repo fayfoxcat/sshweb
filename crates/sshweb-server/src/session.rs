@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
-use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use sftp_ops::WriteOp;
 use sshweb_core::{IdCounter, Sid};
@@ -36,6 +35,11 @@ use crate::web::protocol::{ServerConfig, WsServer, WsWinsize};
 
 /// Per-connection outbound queue capacity (坑 13: bounded, non-blocking sends).
 const SUBSCRIBER_CAPACITY: usize = 512;
+/// How often a full **input** queue may be reported to the clients. The queue
+/// is tiny (16 entries) and refills immediately while the shell is not
+/// draining its PTY, so without this a blocked terminal would emit one error
+/// message per keystroke.
+const INPUT_BACKLOG_REPORT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Terminal output retained per shell for replay after a reconnect. Oldest
 /// bytes are dropped past this bound.
 const TERMINAL_BUFFER_BYTES: usize = 1 << 20; // 1 MiB
@@ -59,6 +63,32 @@ const MAX_TRACKED_UPLOADS: usize = 4096;
 /// its own lower `MAX_TERMINALS`; this is the hard limit so a malicious client
 /// cannot spawn unbounded local PTY processes.
 const MAX_SHELLS_PER_SESSION: usize = 64;
+
+/// Per-shell labels of the **visible** shells, in display order — the payload
+/// of [`WsServer::ShellsMeta`], used only by the attach replay.
+fn meta_of(shells: &[(Sid, Shell)]) -> Vec<(Sid, String)> {
+    shells
+        .iter()
+        .filter(|(_, shell)| !shell.hidden)
+        .map(|(id, shell)| (*id, shell.label.clone()))
+        .collect()
+}
+
+/// Server configs of the visible (`headless = false`,
+/// [`WsServer::ShellsConfig`]) or headless ([`WsServer::HeadlessShells`])
+/// shells, credentials redacted — used only by the attach replay.
+fn config_of(shells: &[(Sid, Shell)], headless: bool) -> Vec<(Sid, ServerConfig)> {
+    shells
+        .iter()
+        .filter(|(_, shell)| shell.hidden == headless)
+        .filter_map(|(id, shell)| {
+            shell
+                .server
+                .as_ref()
+                .map(|cfg| (*id, redact_credentials(cfg)))
+        })
+        .collect()
+}
 
 /// Split a terminal ring buffer into ≤64 KiB chunks for replay, so a single
 /// 1 MiB message doesn't block the client's renderer for long.
@@ -147,6 +177,13 @@ fn same_target(cfg: &ServerConfig, other: &ServerConfig) -> bool {
 /// passwords it submitted (its own `connections` store) and re-merges them by
 /// target; sending them back would hand every session-attached client the
 /// stored passwords for free.
+///
+/// **Every** secret in the config must be cleared — the password, the resolved
+/// private key, every jump host's password and key, the proxy password and the
+/// SOCKS5 tunnel's inbound password. The tunnel password is a credential like
+/// any other: a session-attached client has no use for it (the tunnel is
+/// configured from the settings page) and must not be handed it just by
+/// attaching (已知坑 66).
 fn redact_credentials(server: &ServerConfig) -> ServerConfig {
     let mut s = server.clone();
     s.password.clear();
@@ -157,6 +194,9 @@ fn redact_credentials(server: &ServerConfig) -> ServerConfig {
     }
     if let Some(proxy) = &mut s.proxy {
         proxy.password.clear();
+    }
+    if let Some(tunnel) = &mut s.socks5_tunnel {
+        tunnel.password.clear();
     }
     s
 }
@@ -201,6 +241,17 @@ pub struct Session {
 
     /// Instant the client count last dropped to zero (drives idle reclamation).
     idle_since: Mutex<Option<Instant>>,
+
+    /// Last time a full input queue was reported for this session (see
+    /// [`Self::report_input_backlog`]); throttles the notice so a blocked
+    /// shell does not emit one error per keystroke.
+    last_input_backlog: Mutex<Option<Instant>>,
+
+    /// Bounds how many SFTP-ish operations run at once for this session
+    /// (`web/socket.rs::spawn_op`). The operations are spawned off the message
+    /// loop, but nothing else limits them, and an authenticated client can
+    /// send them faster than they complete.
+    pub(crate) ops: Arc<tokio::sync::Semaphore>,
 
     /// The active (visible) shell tab, replayed on attach so a refresh restores
     /// it.
@@ -251,35 +302,20 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("{label} panicked: {e}"))?
     }
 
-    /// Find the sid of a shell whose server targets the same host as `server`
-    /// (host / port / user), optionally restricted to hidden (headless) shells.
-    fn find_shell(&self, server: &ServerConfig, hidden_only: bool) -> Option<Sid> {
-        self.shells
-            .read()
-            .iter()
-            .find(|(_, shell)| {
-                (!hidden_only || shell.hidden)
-                    && shell
-                        .server
-                        .as_ref()
-                        .is_some_and(|cfg| same_target(cfg, server))
-            })
-            .map(|(id, _)| *id)
-    }
-
-    /// Reuse the SFTP pool of an existing shell targeting the same server
-    /// (host / port / user), so N terminals sharing a host share one
-    /// SSH/SFTP connection (probe included). Falls back to a fresh pool.
-    fn pool_for_shared(&self, server: &ServerConfig) -> SftpPool {
-        self.find_shell(server, false)
-            .and_then(|id| self.with_shell(id, |shell| shell.sftp.clone()))
-            .unwrap_or_else(|| SftpPool::new(Arc::clone(&self.config)))
-    }
-
-    /// Allocate a new sid, register a shell entry (fresh input channel, shared
-    /// or fresh SFTP pool) and return its sid plus the input receiver.
-    fn insert_shell(
+    /// Register a shell entry (fresh sid + input channel, shared or fresh SFTP
+    /// pool) with `shells` already write-locked and after every check has run,
+    /// so the check and the insert cannot be split by a concurrent attach /
+    /// `create` / `sftpConnect` (known pitfall 65: two WS connections of one
+    /// session could otherwise exceed `MAX_SHELLS_PER_SESSION`, or create two
+    /// headless shells for one target).
+    ///
+    /// There is deliberately **no** `find_shell` helper for the dedupe paths
+    /// any more: a "read the vector, then insert" helper is exactly the
+    /// racy shape that caused 坑 65, so the lookups below run on the guard
+    /// the caller already holds.
+    fn push_shell_locked(
         &self,
+        shells: &mut Vec<(Sid, Shell)>,
         server: Option<ServerConfig>,
         hidden: bool,
         cwd: Option<String>,
@@ -287,14 +323,89 @@ impl Session {
     ) -> (Sid, mpsc::Receiver<ShellData>) {
         let id = self.counter.next_sid();
         let (input_tx, input_rx) = mpsc::channel(16);
+        // Reuse the SFTP pool of an existing shell targeting the same server
+        // (host / port / user), so N terminals sharing a host share one
+        // SSH/SFTP connection (probe included). The lookup runs on the vector
+        // we are already holding; taking the read lock again here would be a
+        // self-deadlock under this write lock.
         let sftp = match &server {
-            Some(cfg) => self.pool_for_shared(cfg),
+            Some(cfg) => shells
+                .iter()
+                .find(|(_, shell)| {
+                    shell
+                        .server
+                        .as_ref()
+                        .is_some_and(|other| same_target(other, cfg))
+                })
+                .map(|(_, shell)| shell.sftp.clone())
+                .unwrap_or_else(|| SftpPool::new(Arc::clone(&self.config))),
             None => SftpPool::default(),
         };
-        self.shells
-            .write()
-            .push((id, Shell::new(input_tx, server, sftp, hidden, cwd, label)));
+        shells.push((id, Shell::new(input_tx, server, sftp, hidden, cwd, label)));
         (id, input_rx)
+    }
+
+    /// Register a new **visible** shell, enforcing `MAX_SHELLS_PER_SESSION` in
+    /// the same critical section as the insert.
+    ///
+    /// The cap used to be checked under a read lock and applied under a
+    /// separate write lock; two WS connections of the same session calling
+    /// `create` concurrently could both pass it and open 65+ PTYs (安全审查
+    /// M4). The error text is unchanged.
+    fn insert_shell_checked(
+        &self,
+        server: Option<ServerConfig>,
+        cwd: Option<String>,
+        label: String,
+    ) -> Result<(Sid, mpsc::Receiver<ShellData>)> {
+        let mut shells = self.shells.write();
+        // Counted over *all* shells (headless SFTP ones included), as before.
+        if shells.len() >= MAX_SHELLS_PER_SESSION {
+            bail!("终端数量已达上限（{MAX_SHELLS_PER_SESSION}）");
+        }
+        Ok(self.push_shell_locked(&mut shells, server, false, cwd, label))
+    }
+
+    /// Register a headless (SFTP-only) shell for `server`, **or** return the
+    /// sid of the existing one for the same target — deciding both under one
+    /// write lock so a concurrent `sftpConnect` cannot create a second headless
+    /// shell (two SSH/SFTP connections) for the same host (已知坑 24/65).
+    ///
+    /// Returns only the sid: a headless shell has no runner task, so its input
+    /// receiver is dropped immediately (the channel then rejects input, which
+    /// is exactly the documented behavior).
+    fn insert_headless_shell_checked(&self, server: ServerConfig) -> Sid {
+        let mut shells = self.shells.write();
+        if let Some((id, _)) = shells.iter().find(|(_, shell)| {
+            shell.hidden
+                && shell
+                    .server
+                    .as_ref()
+                    .is_some_and(|cfg| same_target(cfg, &server))
+        }) {
+            return *id;
+        }
+        let (id, _input_rx) =
+            self.push_shell_locked(&mut shells, Some(server), true, None, String::new());
+        id
+    }
+
+    /// Register a shell entry without any cap / dedupe check.
+    ///
+    /// The raw primitive is only for the unit tests; every production path goes
+    /// through [`Self::insert_shell_checked`] or
+    /// [`Self::insert_headless_shell_checked`] so its check and insert are
+    /// atomic.
+    #[cfg(test)]
+    fn insert_shell(
+        &self,
+        server: Option<ServerConfig>,
+        hidden: bool,
+        cwd: Option<String>,
+        label: String,
+    ) -> (Sid, mpsc::Receiver<ShellData>) {
+        let mut shells = self.shells.write();
+        self.push_shell_locked(&mut shells, server, hidden, cwd, label)
     }
 
     /// Construct a new (empty) session bound to the stable key `name`. The
@@ -314,6 +425,10 @@ impl Session {
             // Start idle at creation: a session that never receives a client
             // (e.g. the upgrade failed right after creation) is still reaped.
             idle_since: Mutex::new(Some(Instant::now())),
+            last_input_backlog: Mutex::new(None),
+            ops: Arc::new(tokio::sync::Semaphore::new(
+                crate::web::socket::MAX_CONCURRENT_OPS,
+            )),
             active: RwLock::new(None),
             write_queue: write_tx,
             shutdown: Shutdown::new(),
@@ -408,16 +523,31 @@ impl Session {
     /// Attach a new WebSocket client, returning a subscriber id (for
     /// [`Self::detach`]) and the client's message receiver.
     ///
-    /// Registers the subscriber first, then replays the session's current
-    /// state in order — `Hello`, `Shells`, `ShellsMeta`, buffered output — so
-    /// a reconnecting client sees exactly the live session. Registration is
-    /// synchronous with the replay (no awaits), so a runner's output cannot be
-    /// interleaved and lost.
+    /// The new subscriber's channel is filled with the session's current state
+    /// in order — `Hello`, `Shells`, `ShellsConfig`, `ShellsMeta`,
+    /// `HeadlessShells`, `ActiveShell`, buffered output — and only then is the
+    /// client allowed to see live traffic, so `Hello` really is its first
+    /// message and the replay is contiguous. Nothing in the block awaits.
+    ///
+    /// **The replay goes to the new subscriber only** (已知坑 112), never
+    /// [`Self::send`] (which clones into every attached client). Broadcasting
+    /// it made a second tab replay `Hello` to the first one (the frontend pops
+    /// a "connected" toast and resets `replayDone`), re-sent up to 1 MiB of
+    /// terminal output per shell, and ran `onReplayComplete` again in every
+    /// other tab.
+    ///
+    /// The snapshot is taken **under a `shells` read lock held until the
+    /// subscriber is registered and filled**: a runner appending output needs
+    /// that lock's write side, so its `Chunks` can only land before the
+    /// snapshot (and are replayed) or after the channel is published (and are
+    /// queued behind the replay). Neither a lost chunk nor a duplicated one,
+    /// and a `send` cannot interleave into the middle of the replay because
+    /// the subscribers write lock is held while filling.
     pub fn attach(&self) -> (usize, mpsc::Receiver<WsServer>) {
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_CAPACITY);
         let sub_id = self.next_sub.fetch_add(1, Ordering::Relaxed);
-        self.subscribers.write().push((sub_id, tx));
-
+        // Count the client before doing any work: the idle sweeper runs on
+        // another task and must never observe "0 clients" while a client is
+        // attaching (it would reclaim the session under the new connection).
         self.clients.fetch_add(1, Ordering::Relaxed);
         *self.idle_since.lock() = None;
 
@@ -426,31 +556,72 @@ impl Session {
         // client), the per-shell server configs and tab labels, the headless
         // SFTP targets, then the active tab (the last state message — the
         // client fires `onReplayComplete` on it, so everything needed to
-        // restore editor tabs / the file view must already be in place),
-        // then the buffered output.
-        self.send(WsServer::Hello(self.name.clone()));
-        self.sync_shells();
-        self.send(WsServer::ShellsConfig(self.shells_config()));
-        self.send(WsServer::ShellsMeta(self.shells_meta()));
-        self.send(WsServer::HeadlessShells(self.headless_shells()));
-        if let Some(active) = self.active() {
-            self.send(WsServer::ActiveShell(active));
-        }
-
-        let buffered: Vec<(Sid, Vec<Bytes>)> = {
+        // restore editor tabs / the file view must already be in place), then
+        // the buffered output.
+        let rx = {
             let shells = self.shells.read();
-            shells
-                .iter()
-                .filter(|(_, s)| !s.hidden)
-                .filter(|(_, s)| !s.ring.is_empty())
-                .map(|(id, s)| (*id, split_buffer(&s.ring)))
-                .collect()
+            // Read `active` under the same snapshot: a tab created concurrently
+            // must not be announced as active while it is missing from `Shells`.
+            let active = self.active();
+            let replay = Self::replay_messages(&self.name, &shells, active);
+            // Size the queue for the replay: it is enqueued before anyone polls
+            // the receiver, so a queue smaller than the replay (up to
+            // `MAX_SHELLS_PER_SESSION` buffered `Chunks` plus the state
+            // messages) would silently drop its tail. The live bound stays at
+            // `SUBSCRIBER_CAPACITY` (坑 13/21).
+            let capacity = SUBSCRIBER_CAPACITY.max(replay.len());
+            let (tx, rx) = mpsc::channel(capacity);
+            // Publish **and** fill under the subscribers write lock, with the
+            // `shells` read lock still held:
+            // - `add_data` (the only ordering-critical producer) needs the `shells` write
+            //   lock, so it either lands in the snapshot or is broadcast after the
+            //   registration — never in between, and never lost;
+            // - `send` needs the subscribers read lock, so no live message can slip between
+            //   the replay's own messages: `Hello` is really the first thing this client
+            //   sees, and the replay is contiguous.
+            let mut subscribers = self.subscribers.write();
+            subscribers.push((sub_id, tx.clone()));
+            for msg in replay {
+                if let Err(err) = tx.try_send(msg) {
+                    // Cannot happen with the size above, but never drop a
+                    // replay message silently.
+                    warn!(?err, "failed to enqueue replay message");
+                }
+            }
+            drop(subscribers);
+            rx
         };
-        for (id, chunks) in buffered {
-            self.send(WsServer::Chunks(id, chunks));
-        }
 
         (sub_id, rx)
+    }
+
+    /// Build the ordered attach-replay messages from a `shells` snapshot.
+    ///
+    /// Takes the guard instead of re-locking so the caller can hold it across
+    /// the registration (see [`Self::attach`]); [`Session::list_shells`] and
+    /// friends derive the same data from their own snapshot, this just avoids a
+    /// second lock acquisition.
+    fn replay_messages(name: &str, shells: &[(Sid, Shell)], active: Option<Sid>) -> Vec<WsServer> {
+        let mut messages = vec![
+            WsServer::Hello(name.to_string()),
+            WsServer::Shells(
+                shells
+                    .iter()
+                    .filter(|(_, shell)| !shell.hidden)
+                    .map(|(id, shell)| (*id, shell.winsize))
+                    .collect(),
+            ),
+            WsServer::ShellsConfig(config_of(shells, false)),
+            WsServer::ShellsMeta(meta_of(shells)),
+            WsServer::HeadlessShells(config_of(shells, true)),
+        ];
+        messages.extend(active.map(WsServer::ActiveShell));
+        for (id, shell) in shells.iter().filter(|(_, s)| !s.hidden) {
+            if !shell.ring.is_empty() {
+                messages.push(WsServer::Chunks(*id, split_buffer(&shell.ring)));
+            }
+        }
+        messages
     }
 
     /// Detach a WebSocket client. When the last client leaves, record the idle
@@ -501,48 +672,6 @@ impl Session {
             .iter()
             .filter(|(_, shell)| !shell.hidden)
             .map(|(id, shell)| (*id, shell.winsize))
-            .collect()
-    }
-
-    /// Per-shell display labels for visible shells, in display order.
-    pub fn shells_meta(&self) -> Vec<(Sid, String)> {
-        self.shells
-            .read()
-            .iter()
-            .filter(|(_, shell)| !shell.hidden)
-            .map(|(id, shell)| (*id, shell.label.clone()))
-            .collect()
-    }
-
-    /// SSH credentials are redacted (安全审查 M6); the browser re-merges the
-    /// passwords it submitted from its own store.
-    pub fn shells_config(&self) -> Vec<(Sid, ServerConfig)> {
-        self.shells
-            .read()
-            .iter()
-            .filter(|(_, shell)| !shell.hidden)
-            .filter_map(|(id, shell)| {
-                shell
-                    .server
-                    .as_ref()
-                    .map(|cfg| (*id, redact_credentials(cfg)))
-            })
-            .collect()
-    }
-
-    /// Server configs of headless SFTP shells, replayed on attach so the file
-    /// manager's targets survive a refresh. SSH credentials are redacted.
-    pub fn headless_shells(&self) -> Vec<(Sid, ServerConfig)> {
-        self.shells
-            .read()
-            .iter()
-            .filter(|(_, shell)| shell.hidden)
-            .filter_map(|(id, shell)| {
-                shell
-                    .server
-                    .as_ref()
-                    .map(|cfg| (*id, redact_credentials(cfg)))
-            })
             .collect()
     }
 
@@ -643,12 +772,10 @@ impl Session {
         if let Some(cfg) = &mut server {
             self.resolve_auth(cfg)?;
         }
-        // Hard server-side cap so a malicious client cannot spawn unbounded
-        // local PTY processes (安全审查 M4; the frontend's lower MAX_TERMINALS
-        // is only a UI guard).
-        if self.shells.read().len() >= MAX_SHELLS_PER_SESSION {
-            bail!("终端数量已达上限（{MAX_SHELLS_PER_SESSION}）");
-        }
+        // Hard server-side cap so a malicious client cannot spawn unbounded local
+        // PTY processes (安全审查 M4; the frontend's lower MAX_TERMINALS is only
+        // a UI guard). Enforced by `insert_shell_checked`, which checks and
+        // inserts in one critical section.
         // 本机终端的起始目录:前端对本机一律发 `null`,由本机设置兜底(已知坑 81)。
         // 远程不动——它的启动目录由前端算出,`~` 交给远程登录 shell 自己展开。
         let local = self.config.local_settings();
@@ -657,7 +784,9 @@ impl Session {
         } else {
             cwd
         };
-        let (id, input_rx) = self.insert_shell(server.clone(), false, cwd.clone(), label);
+        // The cap is re-checked and the shell inserted atomically: two WS
+        // connections of this session may call `create` concurrently.
+        let (id, input_rx) = self.insert_shell_checked(server.clone(), cwd.clone(), label)?;
         // The first shell becomes the active tab (later switches are driven by
         // the client's `setActive`).
         if self.active().is_none() {
@@ -725,14 +854,14 @@ impl Session {
     /// runner task). The connection is lazy: the first SFTP operation opens
     /// it. Returns an existing headless shell if one is already open for the
     /// same target, and announces the sid to the client.
+    ///
+    /// The dedupe lookup and the insert happen under one `shells` write lock
+    /// (`insert_headless_shell_checked`): two concurrent `sftpConnect` messages
+    /// for the same target must not produce two headless shells — that would
+    /// mean two SSH/SFTP connections and two file-manager identities for one
+    /// server (已知坑 24/65).
     pub fn connect_sftp_shell(&self, server: ServerConfig) -> Sid {
-        // Reuse an existing headless shell for the same target.
-        if let Some(id) = self.find_shell(&server, true) {
-            self.send(WsServer::SftpShell(id));
-            return id;
-        }
-
-        let (id, _input_rx) = self.insert_shell(Some(server), true, None, String::new());
+        let id = self.insert_headless_shell_checked(server);
         self.send(WsServer::SftpShell(id));
         id
     }
@@ -784,15 +913,52 @@ impl Session {
     }
 
     /// Forward terminal input from the client to a shell's PTY.
+    ///
+    /// The input queue is small (16 entries) and the write end is paced by the
+    /// shell actually draining its PTY, so it can fill up — e.g. a `cat` the
+    /// shell is not reading from, or a burst of paste over a slow link. The
+    /// input **cannot** be dropped silently: the user would just see "typing
+    /// does nothing". Instead the losing message gets a (throttled) error
+    /// report so the UI can say what happened, and the queue keeps its bound
+    /// (坑 13/21 apply to the output side; this is the input twin).
     pub fn send_input(&self, id: Sid, data: Vec<u8>) {
+        let mut full = false;
         if self
             .with_shell(id, |shell| {
-                shell.input_tx.try_send(ShellData::Data(data)).ok();
+                if shell.input_tx.try_send(ShellData::Data(data)).is_err() {
+                    full = true;
+                }
             })
             .is_none()
         {
             warn!(%id, "received data for non-existing shell");
+            return;
         }
+        if full {
+            self.report_input_backlog(id);
+        }
+    }
+
+    /// Report a full input queue at most once per [`INPUT_BACKLOG_REPORT`]:
+    /// a blocked shell would otherwise produce one toast per keystroke.
+    ///
+    /// The lock is taken exactly once and released before the broadcast: the
+    /// guard must not be a temporary of an `if let`, whose lifetime extends
+    /// over the `else` branch (parking_lot's mutex is not reentrant).
+    fn report_input_backlog(&self, id: Sid) {
+        let now = Instant::now();
+        {
+            let mut last = self.last_input_backlog.lock();
+            if let Some(at) = *last {
+                if now.duration_since(at) < INPUT_BACKLOG_REPORT {
+                    return;
+                }
+            }
+            *last = Some(now);
+        }
+        self.error(format!(
+            "终端 {id} 输入未送达：输入队列已满（终端可能正在执行不读输入的程序）"
+        ));
     }
 
     /// Record a local shell's child PID so [`Self::pwd_request`] can read its
@@ -820,13 +986,33 @@ impl Session {
             return;
         }
         // Local shell: read /proc/<pid>/cwd for the live directory.
+        //
+        // The read is a filesystem access and must not run on the caller's
+        // thread: `pwd_request` is invoked straight from the per-connection
+        // WebSocket message loop (已知坑 11/12 — a blocked message loop stalls
+        // every other message of that socket). The reply is therefore
+        // published from a detached task, and **always** sent — an empty path
+        // is the documented "could not determine" answer the frontend turns
+        // into `file.toastLocatedFail`, whereas a missing reply would leave the
+        // waiters (drag-drop upload, locate button) waiting for their timeout.
         let pid = self.with_shell(id, |shell| shell.pid).flatten();
-        let path = pid.and_then(|pid| {
-            std::fs::read_link(format!("/proc/{pid}/cwd"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
+        let session = Arc::clone(self);
+        tokio::spawn(async move {
+            let path = match pid {
+                Some(pid) => {
+                    let target = format!("/proc/{pid}/cwd");
+                    match tokio::fs::read_link(&target).await {
+                        Ok(path) => path.to_string_lossy().into_owned(),
+                        Err(err) => {
+                            tracing::debug!(%id, pid, %err, "cannot read the shell's cwd");
+                            String::new()
+                        }
+                    }
+                }
+                None => String::new(),
+            };
+            session.send(WsServer::Pwd(id, path));
         });
-        self.send(WsServer::Pwd(id, path.unwrap_or_default()));
     }
 
     /// Announce a shell's current working directory (parsed from the prompt by
@@ -944,7 +1130,10 @@ impl Session {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use bytes::Bytes;
+
     use super::*;
+    use crate::web::protocol::{JumpHost, ProxyConfig, Socks5Tunnel};
 
     /// A session with a throwaway config file. `#[tokio::test]` is required:
     /// `Session::new` spawns the write worker, which needs a runtime.
@@ -957,6 +1146,46 @@ mod tests {
         ));
         let config = ConfigStore::new(dir.join("config.enc")).unwrap();
         Session::new("reorder-test".into(), "/bin/sh".into(), config)
+    }
+
+    /// A remote server config carrying a distinct value for **every** secret
+    /// the replay must redact.
+    fn remote_config() -> ServerConfig {
+        ServerConfig {
+            name: "srv".into(),
+            host: "10.0.0.9".into(),
+            port: 22,
+            username: "root".into(),
+            password: "ssh-password".into(),
+            encoding: "utf-8".into(),
+            hosts: vec![JumpHost {
+                host: "jump".into(),
+                port: 22,
+                username: "ju".into(),
+                password: "jump-password".into(),
+                key_id: None,
+                private_key: Some("jump-private-key".into()),
+            }],
+            proxy: Some(ProxyConfig {
+                kind: "socks5".into(),
+                host: "proxy".into(),
+                port: 1080,
+                username: "pu".into(),
+                password: "proxy-password".into(),
+            }),
+            macs: Vec::new(),
+            startup: String::new(),
+            startup_dir: String::new(),
+            auth_method: None,
+            key_id: None,
+            private_key: Some("ssh-private-key".into()),
+            socks5_tunnel: Some(Socks5Tunnel {
+                port: 10800,
+                username: "tunnel-user".into(),
+                password: "tunnel-password".into(),
+            }),
+            system: None,
+        }
     }
 
     /// 已知坑 110: the file manager's headless SFTP shell is part of
@@ -997,5 +1226,249 @@ mod tests {
             2,
             "a rejected list changes nothing"
         );
+    }
+
+    /// 已知坑 66: the attach replay must not hand a session's SSH credentials
+    /// to every client that attaches. Every secret — SSH password, resolved
+    /// private key, jump-host password/key, proxy password **and the SOCKS5
+    /// tunnel's inbound password** — must be gone; the non-secret fields
+    /// (tunnel username, port) must survive so the UI can still show them.
+    #[tokio::test]
+    async fn redact_credentials_clears_every_secret_including_the_socks5_tunnel() {
+        let redacted = redact_credentials(&remote_config());
+
+        assert!(redacted.password.is_empty(), "SSH password");
+        assert_eq!(redacted.private_key, None, "resolved private key");
+        assert!(redacted.hosts[0].password.is_empty(), "jump password");
+        assert_eq!(redacted.hosts[0].private_key, None, "jump private key");
+        assert!(
+            redacted.proxy.as_ref().unwrap().password.is_empty(),
+            "proxy password"
+        );
+        let tunnel = redacted
+            .socks5_tunnel
+            .as_ref()
+            .expect("the tunnel config itself must still be replayed");
+        assert!(tunnel.password.is_empty(), "SOCKS5 tunnel password");
+        // Non-secrets are preserved: the UI needs the tunnel's identity/port.
+        assert_eq!(tunnel.username, "tunnel-user");
+        assert_eq!(tunnel.port, 10800);
+        assert_eq!(redacted.username, "root");
+        assert_eq!(redacted.port, 22);
+    }
+
+    /// 坑 4 (this change): a second attach replays the session state to the
+    /// **new** subscriber only. Broadcasting it made the already-connected tab
+    /// receive a duplicate `Hello` / up to 1 MiB of output per shell.
+    #[tokio::test]
+    async fn attach_replays_only_to_the_new_subscriber() {
+        let session = test_session();
+        let (first, mut first_rx) = session.attach();
+        // Drain the first replay so the assertions below are about the second
+        // attach's messages only.
+        let first_count = drain(&mut first_rx).len();
+        assert!(first_count >= 2, "the first attach replays its state");
+
+        let (a, _ra) = session.insert_shell(None, false, None, "a".into());
+        session.set_active(a);
+        session
+            .add_data(a, vec![Bytes::from_static(b"hello")])
+            .unwrap();
+        // `add_data` is a live broadcast: the first subscriber gets it (and is
+        // cleared here) before the second attach happens.
+        assert!(
+            drain(&mut first_rx).iter().any(|m| matches!(
+                m,
+                WsServer::Chunks(sid, chunks) if *sid == a && chunks.concat() == b"hello"
+            )),
+            "a live chunk reaches the already-attached subscriber"
+        );
+
+        let (_second, mut second_rx) = session.attach();
+        let replayed = drain(&mut second_rx);
+        assert!(
+            matches!(replayed.first(), Some(WsServer::Hello(name)) if name == "reorder-test"),
+            "the new subscriber must be replayed Hello first: {replayed:?}"
+        );
+        assert!(
+            replayed
+                .iter()
+                .any(|m| matches!(m, WsServer::Chunks(sid, chunks)
+                    if *sid == a && chunks.concat() == b"hello")),
+            "the new subscriber must get the buffered output: {replayed:?}"
+        );
+
+        // The already-attached subscriber sees none of the replay.
+        assert!(
+            drain(&mut first_rx).is_empty(),
+            "an existing subscriber must not be re-sent the replay"
+        );
+        session.detach(first);
+    }
+
+    /// 坑 4: the replay is enqueued into the subscriber's bounded queue before
+    /// anyone polls it. This pins that a replay **larger than the live 512
+    /// message budget** arrives complete: the queue is sized to the replay, so
+    /// no `Chunks` message is silently dropped (a dropped tail means a
+    /// reconnecting tab shows truncated scrollback for the last shells).
+    #[tokio::test]
+    async fn attach_replays_the_whole_buffer_without_dropping_chunks() {
+        let session = test_session();
+        // 64 shells × 9 chunks = 576 replay messages > `SUBSCRIBER_CAPACITY`,
+        // and each ring stays under its 1 MiB bound (9 × 64 KiB = 576 KiB).
+        const CHUNKS_PER_SHELL: usize = 9;
+        let chunk = vec![b'x'; 64 * 1024];
+        let total_chunks = MAX_SHELLS_PER_SESSION * CHUNKS_PER_SHELL;
+        assert!(
+            total_chunks > SUBSCRIBER_CAPACITY,
+            "the replay must exceed the live queue budget for this test to bite"
+        );
+        let mut sids = Vec::new();
+        for _ in 0..MAX_SHELLS_PER_SESSION {
+            let (sid, _rx) = session.insert_shell(None, false, None, "s".into());
+            for _ in 0..CHUNKS_PER_SHELL {
+                session
+                    .add_data(sid, vec![Bytes::from(chunk.clone())])
+                    .unwrap();
+            }
+            sids.push(sid);
+        }
+        let (_sub, mut rx) = session.attach();
+        let replayed = drain(&mut rx);
+        let replayed_sids: Vec<Sid> = replayed
+            .iter()
+            .filter_map(|m| match m {
+                WsServer::Chunks(sid, _) => Some(*sid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replayed_sids, sids,
+            "every shell with buffered output must appear, in shell order"
+        );
+        // Nothing was dropped: all buffered bytes are replayed.
+        let bytes: usize = replayed
+            .iter()
+            .map(|m| match m {
+                WsServer::Chunks(_, chunks) => chunks.iter().map(Bytes::len).sum::<usize>(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(bytes, total_chunks * chunk.len());
+    }
+
+    /// 坑 6: the shell cap is enforced in the same critical section as the
+    /// insert, so concurrent creates cannot exceed it.
+    #[tokio::test]
+    async fn insert_shell_checked_enforces_the_cap_atomically() {
+        let session = test_session();
+        for _ in 0..MAX_SHELLS_PER_SESSION {
+            session
+                .insert_shell_checked(None, None, String::new())
+                .expect("under the cap");
+        }
+        let err = session
+            .insert_shell_checked(None, None, String::new())
+            .expect_err("the 65th shell must be refused");
+        assert_eq!(
+            err.to_string(),
+            format!("终端数量已达上限（{MAX_SHELLS_PER_SESSION}）"),
+            "the error text is part of the UI contract"
+        );
+        assert_eq!(session.shells.read().len(), MAX_SHELLS_PER_SESSION);
+    }
+
+    /// 坑 6: two concurrent headless connects for the same target must share
+    /// one shell (one SSH/SFTP connection), not create two.
+    #[tokio::test]
+    async fn headless_shells_are_deduplicated_atomically() {
+        let session = test_session();
+        let first = session.insert_headless_shell_checked(remote_config());
+        // A concurrent second call (same host/port/user) reuses it — even with
+        // different display details.
+        let mut same_target = remote_config();
+        same_target.name = "renamed".into();
+        let second = session.insert_headless_shell_checked(same_target);
+        assert_eq!(first, second, "same target must reuse the headless shell");
+        assert_eq!(session.shells.read().len(), 1);
+
+        // A different target gets its own headless shell.
+        let mut other = remote_config();
+        other.port = 2222;
+        let third = session.insert_headless_shell_checked(other);
+        assert_ne!(first, third);
+        assert_eq!(session.shells.read().len(), 2);
+    }
+
+    /// Drain every message currently queued on a subscriber channel.
+    fn drain(rx: &mut mpsc::Receiver<WsServer>) -> Vec<WsServer> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    /// 已知坑 123: a multi-select delete is **one** operation, not one per
+    /// row. Sending N `SftpRemove`s hit `MAX_CONCURRENT_OPS` and the client
+    /// rendered 「删除失败：操作过多，请稍后再试」, so a selection bigger than
+    /// the cap could never be deleted. The batch must also report both
+    /// halves — what went away and what did not — in a single
+    /// `SftpRemoveDone`.
+    #[tokio::test]
+    async fn remove_many_deletes_every_path_and_reports_failures() {
+        let session = test_session();
+        let (sid, _rx) = session.insert_shell(None, false, None, "s".into());
+
+        // A directory of files to remove, plus one path that does not exist.
+        let dir = std::env::temp_dir().join(format!("sshweb-remove-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..12 {
+            let file = dir.join(format!("f{i}.txt"));
+            std::fs::write(&file, b"x").unwrap();
+            paths.push((file.to_string_lossy().into_owned(), false));
+        }
+        // A directory (recursive removal) and a missing path.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(sub.join("inner")).unwrap();
+        std::fs::write(sub.join("inner/kept.txt"), b"x").unwrap();
+        paths.push((sub.to_string_lossy().into_owned(), true));
+        let missing = dir.join("nope.txt");
+        let missing_path = missing.to_string_lossy().into_owned();
+        paths.push((missing_path.clone(), false));
+
+        let (_sub, mut rx) = session.attach();
+        drain(&mut rx);
+
+        session.sftp_remove_many(sid, paths.clone()).await;
+        let messages = drain(&mut rx);
+        let done = messages
+            .iter()
+            .find_map(|m| match m {
+                WsServer::SftpRemoveDone(_, removed, failures, failed) => {
+                    Some((removed.clone(), failures.clone(), *failed))
+                }
+                _ => None,
+            })
+            .expect("a batch delete must answer with exactly one SftpRemoveDone");
+
+        let (removed, failures, failed) = done;
+        assert_eq!(failed, 1, "only the missing path may fail");
+        assert_eq!(removed.len(), paths.len() - 1, "everything else is gone");
+        assert_eq!(failures.len(), 1);
+        assert!(
+            failures[0].starts_with(&missing_path),
+            "the failure line must name the path: {failures:?}"
+        );
+        // The files really are gone, including the whole directory tree.
+        assert!(!dir.join("f0.txt").exists());
+        assert!(!sub.exists(), "a directory must be removed recursively");
+        assert!(
+            messages.iter().all(|m| !matches!(m, WsServer::Error(_))),
+            "a failed entry must not be broadcast as a session error"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,11 +12,18 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use openssh_sftp_client::{Sftp, SftpOptions};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::config::ConfigStore;
 use crate::ssh::{self, SshHandler};
 use crate::web::protocol::ServerConfig;
+
+/// The cached result of a connect + probe (`Arc<Sftp>`, login dir, user),
+/// shared through the single-flight cell. The error side is an [`Arc`] because
+/// the cell's result is handed to every waiter and `anyhow::Error` is not
+/// cloneable.
+type Probe = (Arc<Sftp>, String, String);
+type ProbeResult = std::result::Result<Probe, Arc<SftpConnectError>>;
 
 /// A reusable SFTP connection to a remote server, together with the cached
 /// browsing probe (login directory + user) gathered on the same connection.
@@ -24,7 +31,12 @@ use crate::web::protocol::ServerConfig;
 /// connection (TOFU, 安全审查 H2).
 #[derive(Clone)]
 pub struct SftpPool {
-    inner: Arc<Mutex<Option<(Arc<Sftp>, (String, String))>>>,
+    /// The live connection (fast path, read under the lock).
+    inner: Arc<Mutex<Option<Probe>>>,
+    /// The single in-flight connect. When the cache is cold, concurrent callers
+    /// all wait on this cell instead of each opening (and discarding) their own
+    /// SSH connection — see [`SftpPool::client_probe`].
+    connecting: Arc<Mutex<Option<Arc<OnceCell<ProbeResult>>>>>,
     config: Option<Arc<ConfigStore>>,
 }
 
@@ -32,6 +44,7 @@ impl Default for SftpPool {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            connecting: Arc::new(Mutex::new(None)),
             config: None,
         }
     }
@@ -81,6 +94,15 @@ impl From<anyhow::Error> for SftpConnectError {
     }
 }
 
+impl std::fmt::Display for SftpConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SftpConnectError::Connect(err) => write!(f, "{err:#}"),
+            SftpConnectError::NoSftp { user, error } => write!(f, "{user}: {error:#}"),
+        }
+    }
+}
+
 impl SftpConnectError {
     /// Flatten to the underlying `anyhow` error, dropping the
     /// `Connect`/`NoSftp` distinction. Used by callers that only report the
@@ -99,6 +121,7 @@ impl SftpPool {
     pub fn new(config: Arc<ConfigStore>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            connecting: Arc::new(Mutex::new(None)),
             config: Some(config),
         }
     }
@@ -106,8 +129,7 @@ impl SftpPool {
     /// Get (or lazily establish) a connected SFTP client for the server.
     ///
     /// The connection is established **outside** the pool lock, so a slow or
-    /// hanging connect never blocks other operations for the same shell. The
-    /// lock is only used to (re-)store the ready client.
+    /// hanging connect never blocks other operations for the same shell.
     pub(crate) async fn client(&self, server: &ServerConfig) -> Result<Arc<Sftp>> {
         self.client_probe(server)
             .await
@@ -124,32 +146,93 @@ impl SftpPool {
     ///
     /// The probe result is cached next to the client; a warm pool answers
     /// instantly with no reconnection.
+    ///
+    /// **Single-flight**: a cold pool performs one connect for all concurrent
+    /// callers. Without it, a target that is unreachable turned N simultaneous
+    /// first calls (the file manager's path-bar autocomplete fires one
+    /// `sftp_suggest` per keystroke) into N SSH handshakes, each waiting out
+    /// `CONNECT_TIMEOUT`, with only one of the results ever stored. The first
+    /// caller publishes its result into a shared [`OnceCell`]; the others await
+    /// that cell and take the same outcome — success *and* failure.
     pub(crate) async fn client_probe(
         &self,
         server: &ServerConfig,
-    ) -> Result<(Arc<Sftp>, String, String), SftpConnectError> {
-        // Fast path: reuse an existing connection and its probe.
+    ) -> Result<Probe, SftpConnectError> {
+        // Fast path: reuse an existing connection and its probe. A warm pool
+        // takes no other lock, exactly as before.
         {
             let guard = self.inner.lock().await;
-            if let Some((client, (cwd, user))) = guard.as_ref() {
+            if let Some((client, cwd, user)) = guard.as_ref() {
                 return Ok((client.clone(), cwd.clone(), user.clone()));
             }
         }
 
-        let (client, cwd, user) = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            open_sftp_probe(server, self.config.as_deref()),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("SFTP 连接超时（{CONNECT_TIMEOUT:?}）"))??;
-
-        // Another task may have connected while we were waiting; prefer it.
-        let mut guard = self.inner.lock().await;
-        if let Some((existing, (cwd, user))) = guard.as_ref() {
-            return Ok((existing.clone(), cwd.clone(), user.clone()));
+        // Cold: join the in-flight connect, or start one and publish it.
+        let cell = {
+            let mut slot = self.connecting.lock().await;
+            // Re-check under the connect lock: the previous connect may have
+            // finished between the fast-path check above and this lock, and
+            // starting a second handshake for an already-warm pool is exactly
+            // what this lock exists to prevent.
+            {
+                let guard = self.inner.lock().await;
+                if let Some((client, cwd, user)) = guard.as_ref() {
+                    return Ok((client.clone(), cwd.clone(), user.clone()));
+                }
+            }
+            match slot.as_ref() {
+                Some(cell) => cell.clone(),
+                None => {
+                    let cell = Arc::new(OnceCell::new());
+                    *slot = Some(Arc::clone(&cell));
+                    cell
+                }
+            }
+        };
+        // Whoever wins the race to initialize runs the connect; everyone else
+        // awaits the same result. `get_or_init` cannot be cancelled halfway, so
+        // the cell is always initialized once this returns.
+        let outcome = cell
+            .get_or_init(|| async {
+                let result = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    open_sftp_probe(server, self.config.as_deref()),
+                )
+                .await
+                .map_err(|_| {
+                    SftpConnectError::Connect(anyhow::anyhow!(
+                        "SFTP 连接超时（{CONNECT_TIMEOUT:?}）"
+                    ))
+                })
+                .and_then(|result| result);
+                match result {
+                    Ok((client, cwd, user)) => {
+                        *self.inner.lock().await =
+                            Some((Arc::clone(&client), cwd.clone(), user.clone()));
+                        Ok((client, cwd, user))
+                    }
+                    Err(err) => Err(Arc::new(err)),
+                }
+            })
+            .await
+            .clone();
+        // Drop the shared slot without dropping a *newer* connect that a
+        // concurrent `invalidate` may have started (same pointer check).
+        {
+            let mut slot = self.connecting.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &cell))
+            {
+                *slot = None;
+            }
         }
-        *guard = Some((client.clone(), (cwd.clone(), user.clone())));
-        Ok((client, cwd, user))
+        outcome.map_err(|err| match Arc::try_unwrap(err) {
+            Ok(err) => err,
+            // Other waiters still hold the shared error: re-classify by text
+            // rather than cloning (the class only drives the notice wording).
+            Err(shared) => SftpConnectError::Connect(anyhow::anyhow!("{shared}")),
+        })
     }
 
     /// Drop any cached connection (e.g. on error). Dropping the [`Sftp`] also
@@ -159,6 +242,10 @@ impl SftpPool {
         // holding the pool lock would make a slow runtime shutdown serialize
         // every later SFTP operation unnecessarily.
         self.inner.lock().await.take();
+        // Also drop any in-flight connect: it was started against the broken
+        // connection state, and a caller arriving now should start fresh (the
+        // waiters on the old cell still get its result, as they must).
+        self.connecting.lock().await.take();
     }
 }
 
@@ -265,9 +352,16 @@ fn parse_probe_output(text: &str) -> Result<(String, String), anyhow::Error> {
     Ok((cwd, user))
 }
 
-/// Run a remote SFTP operation against the pool's client, invalidating the
-/// connection on any error so the next operation reconnects fresh (see
-/// 已知坑 20/25). Errors get the `label` context.
+/// Run a remote SFTP operation against the pool's client and give the failure a
+/// `label` context.
+///
+/// The cached connection is dropped **unless** the failure is a per-operation
+/// SFTP rejection (`no such directory`, `permission denied`, `rename` onto an
+/// existing name …) — those are normal answers from a healthy server, and
+/// dropping the pool for them made every mis-typed directory pay a fresh SSH
+/// handshake. Anything else (I/O error, broken channel, dead background task,
+/// or an error whose type was already flattened to text) still invalidates, so
+/// a half-dead connection is cleaned up as before (已知坑 20/25).
 pub(crate) async fn with_remote<T, E, Fut>(
     pool: &SftpPool,
     server: &ServerConfig,
@@ -279,11 +373,34 @@ where
     Fut: Future<Output = std::result::Result<T, E>>,
 {
     let client = pool.client(server).await?;
-    match f(client.clone()).await {
+    match f(client).await {
         Ok(value) => Ok(value),
         Err(err) => {
-            pool.invalidate().await;
-            Err(err.into()).context(label)
+            let err = err.into();
+            if !is_operation_error(&err) {
+                pool.invalidate().await;
+            }
+            Err(err).context(label)
         }
+    }
+}
+
+/// Whether an SFTP failure is a **per-operation** rejection rather than a
+/// transport problem.
+///
+/// Only the typed `SftpError` reply (and a stale response id, which the crate
+/// documents as ignorable) qualify: the connection is fine and the server
+/// simply refused this request. Everything unclassifiable counts as a
+/// transport failure — invalidating one connection too many only costs a
+/// reconnect, while keeping a dead one makes the file manager hang until the
+/// 30 s operation timeout.
+pub(crate) fn is_operation_error(err: &anyhow::Error) -> bool {
+    use openssh_sftp_client::Error as E;
+    match err.downcast_ref::<E>() {
+        Some(E::SftpError(..)) | Some(E::InvalidResponseId { .. }) => true,
+        Some(_) => false,
+        // The error was flattened to a string somewhere below (some helpers
+        // format the SFTP error); be conservative and reconnect.
+        None => false,
     }
 }

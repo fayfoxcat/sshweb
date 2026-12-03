@@ -20,7 +20,7 @@ mod keys;
 pub mod protocol;
 mod proxies;
 pub(crate) mod ratelimit;
-mod socket;
+pub(crate) mod socket;
 
 /// Query parameters for `/api/stats`: an optional target shell. When both
 /// are supplied the payload describes that shell's server (remote SSH host or
@@ -193,6 +193,28 @@ fn unauthorized() -> Response {
     error_response(StatusCode::UNAUTHORIZED, "需要登录")
 }
 
+/// Turn a configuration-store error into the right HTTP response.
+///
+/// Every configuration/key endpoint used to answer 401 「需要登录」 for *any*
+/// error, so a full disk or a permission failure looked like an expired login:
+/// the frontend bounced the user to the login page while the settings were
+/// never written. The status now follows the error class (see
+/// [`crate::config::error_kind`]) and the original text is preserved for the
+/// 500 case, where it is the only clue the operator gets.
+pub(crate) fn config_error_response(err: anyhow::Error) -> Response {
+    let kind = crate::config::error_kind(&err);
+    match kind {
+        crate::config::ErrorKind::Unauthorized => unauthorized(),
+        crate::config::ErrorKind::NotFound => {
+            error_response(StatusCode::NOT_FOUND, err.to_string())
+        }
+        crate::config::ErrorKind::Internal => {
+            tracing::warn!(?err, "config operation failed");
+            error_response(kind.status(), err.to_string())
+        }
+    }
+}
+
 /// Require a valid authentication cookie for the request to proceed. A session
 /// that logged in with the setup key and is still pending a forced password
 /// change is also rejected here, so pending sessions can only reach the status
@@ -253,6 +275,10 @@ pub(crate) fn auth_session(
 /// terminal: the remote SSH host for remote shells (sampled over the existing
 /// connection), or the machine running sshweb-server for local shells. Without
 /// the parameters the local machine is reported.
+///
+/// Sampling the local machine reads `/proc/stat`, `/proc/net/dev` and
+/// `/proc/meminfo`, so it runs on the blocking pool: the frontend polls this
+/// endpoint once per second and those reads must never occupy a runtime worker.
 async fn get_stats(
     State(state): State<Arc<ServerState>>,
     Query(query): Query<StatsQuery>,
@@ -274,14 +300,26 @@ async fn get_stats(
             }
         }
     }
-    let stats = state.stats();
-    let (down, up) = stats.net_rates();
+    // The tracker lives in `ServerState`, which is behind `Arc`: moving the
+    // `Arc` into the blocking task keeps the borrow `'static` (the sample
+    // sequence itself is serialized by the tracker's own lock).
+    let owner = Arc::clone(&state);
+    let sample = match tokio::task::spawn_blocking(move || owner.stats().sample()).await {
+        Ok(sample) => sample,
+        Err(err) => {
+            // Only reachable if the sampling task panicked or the runtime is
+            // shutting down; falling back to an inline sample here would block
+            // the very worker this endpoint is keeping free.
+            tracing::warn!(?err, "stats sampling task failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "无法读取本机系统状态");
+        }
+    };
     Json(crate::stats::HostStats {
-        cpu: stats.cpu_usage(),
-        memory: stats.memory_usage(),
-        up,
-        down,
-        time: stats.now(),
+        cpu: sample.cpu,
+        memory: sample.memory,
+        up: sample.up,
+        down: sample.down,
+        time: sample.time,
     })
     .into_response()
 }
@@ -292,12 +330,19 @@ async fn get_stats(
 /// The list shows a distro logo and an arch label for every row; the remote
 /// ones get theirs from the probe on their own connection, and this endpoint is
 /// how the local row gets the same decoration (坑 109). Cheap: two file reads,
-/// no process spawns.
+/// no process spawns — but still file reads, so they run on the blocking pool
+/// (`probe_local`'s own docs say it must be called from a blocking context).
 async fn get_system(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
     if let Some(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    Json(crate::sysinfo::probe_local()).into_response()
+    match tokio::task::spawn_blocking(crate::sysinfo::probe_local).await {
+        Ok(info) => Json(info).into_response(),
+        Err(err) => {
+            tracing::warn!(?err, "local system probe failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "无法读取本机系统信息")
+        }
+    }
 }
 
 #[cfg(test)]

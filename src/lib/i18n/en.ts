@@ -1,6 +1,6 @@
-import type { ZhKey } from "./zh";
+import type { MessageKey } from "./zh";
 
-/** English UI strings; must cover exactly the `zh` key set (see `ZhKey`). */
+/** English UI strings; must cover exactly the `zh` key set (see `MessageKey`). */
 const en = {
   "common.confirm": "Confirm",
   "common.ok": "OK",
@@ -16,16 +16,12 @@ const en = {
 
   "auth.loading": "Connecting to server…",
   "auth.loginTitle": "Sign in to sshweb",
-  "auth.setupTitle": "First-time setup",
   "auth.loginHint": "Enter the page access password to continue.",
-  "auth.setupHint":
-    "Set the page access password. It protects and encrypts the server-side configuration.",
   "auth.password": "Password",
   "auth.confirm": "Confirm password",
   "auth.minLength": "Password must be at least 6 characters.",
   "auth.processing": "Processing…",
   "auth.login": "Sign in",
-  "auth.setup": "Set and enter",
   "auth.empty": "Please enter the access password.",
   "auth.mismatch": "Passwords do not match.",
   "auth.errConnect": "Cannot reach the server",
@@ -189,6 +185,8 @@ const en = {
   "file.toastClipCut": "Cut to clipboard.",
   "file.toastDeleted": "Deleted {name}.",
   "file.toastDeletedMany": "Deleted {n} items.",
+  "file.toastDeletedPartial": "Deleted {ok} item(s); {failed} failed: {detail}",
+  "file.toastDeleteFailed": "Failed to delete {n} item(s): {detail}",
   "file.uploaded": "{name} uploaded to {dir}.",
   "file.toastPasteCopied": "Copied {n} item(s).",
   "file.toastPasteMoved": "Moved {n} item(s).",
@@ -251,8 +249,6 @@ const en = {
   "servers.proxyHint":
     "Reach the target SSH server through an HTTP/SOCKS5 proxy.",
   "servers.proxyType": "Type",
-  "servers.proxyHost": "Host",
-  "servers.proxyPort": "Port",
   "servers.proxyUser": "Username (optional)",
   "servers.proxyPass": "Password (optional)",
   // SOCKS5 tunnel (inbound proxy to the remote network)
@@ -280,14 +276,12 @@ const en = {
   "servers.socks5DirectNeedConfig":
     "Local SOCKS5 proxy not enabled; enable it in the local settings first.",
   "servers.socks5Start": "Start SOCKS5 tunnel",
-  "servers.socks5Stop": "Close SOCKS5 tunnel",
   "servers.socks5StopAt": "Close SOCKS5 tunnel (socks5://127.0.0.1:{port})",
   "servers.socks5Started":
     "SOCKS5 tunnel for {name} started: socks5://127.0.0.1:{port}",
   "servers.socks5Stopped": "SOCKS5 tunnel for {name} stopped.",
   "servers.socks5NeedConfig":
     "SOCKS5 tunnel not enabled; enable it and set a port in the server settings first.",
-  "servers.socks5ErrPort": "Local port is unavailable or already in use.",
   "servers.errHostUser": "Host and username are required.",
   "servers.errPassword": "Password is required.",
   "servers.updated": 'Updated server "{name}".',
@@ -322,7 +316,6 @@ const en = {
   "servers.keyInstallLabel": "SSH password (used once, not saved)",
   "servers.keyInstallBtn": "Upload",
   "servers.errKeyRequired": "Please select or generate a key.",
-  "servers.errInstallPwd": "Enter the SSH password to install the public key.",
   "servers.test": "Test",
   "servers.testing": "Testing…",
 
@@ -341,6 +334,8 @@ const en = {
 
   // Command snippets sidebar
   "session.titleSnippets": "Command snippets",
+  "session.tabs": "Terminal tabs",
+  "session.titleEditors": "Open files",
   "snippet.add": "New command",
   "snippet.addHint": "Save a command you use often",
   "snippet.history": "History",
@@ -418,6 +413,20 @@ const en = {
   "api.requestFailed": "Request failed ({status})",
   "api.invalidResponse":
     "Invalid server response (the server may be out of date; restart it and refresh).",
+
+  // Page title (`+page.svelte`, the terminal page)
+  "page.title": "Remote terminal",
+
+  // Error page (`+error.svelte`)
+  "error.notFound": "404 Not found.",
+  "error.notFoundHint": "Sorry, this page does not exist.",
+  "error.generic": "Error {status}.",
+  "error.genericHint": "Something went wrong.",
+  "error.retry": "Try again later? If you have any feedback, please",
+  "error.issueLink": "file an issue",
+  "error.issueSuffix": "on the project page.",
+  "error.home": "Back to home",
+
   "hostkey.title": "Server host key changed",
   "hostkey.message":
     "The SSH host key this server presented does not match the fingerprint recorded on the first connection, so the connection was refused.",
@@ -428,6 +437,6 @@ const en = {
   "hostkey.retrust": "Re-trust",
   "hostkey.retrusting": "Working…",
   "hostkey.done": "Re-trusted {target}. Please retry the connection.",
-} satisfies Record<ZhKey, string>;
+} satisfies Record<MessageKey, string>;
 
 export { en };

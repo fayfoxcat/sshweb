@@ -39,7 +39,7 @@
   } from "$lib/connections";
   import { TERMINAL_ENCODINGS } from "$lib/encoding";
   import { hostKeyPrompt, hostKeyPromptFrom } from "$lib/hostkey";
-  import { lang, t } from "$lib/i18n";
+  import { lang, t, type MessageKey } from "$lib/i18n";
   import { createKey, installKey, keys } from "$lib/keys";
   import { makeToast, toastError } from "$lib/toast";
   import { copyText } from "$lib/clipboard";
@@ -93,13 +93,16 @@
 
   /** Descriptor for a plain add/edit form field, rendered by the `{#each}`
    *  grids below. `key` binds `form[key]` (text/number/password inputs);
-   *  `select` picks one of the fixed-option selects. */
+   *  `select` picks one of the fixed-option selects. `labelKey` /
+   *  `placeholderKey` are literal dictionary keys (not `string`), so a typo in
+   *  the tables below fails `npm run check` instead of falling back to the raw
+   *  key at runtime. */
   type FieldSpec = {
     key?: string;
-    labelKey: string;
+    labelKey: MessageKey;
     type?: "text" | "number" | "password";
     placeholder?: string;
-    placeholderKey?: string;
+    placeholderKey?: MessageKey;
     min?: number;
     max?: number;
     select?: "auth" | "encoding" | "proxyKind";
@@ -420,23 +423,31 @@
     if (guardForm()) return;
     if (!editing && guardPassword()) return;
     const input = buildInput();
-    if (editing) {
-      await updateServer(editing.id, input);
-      makeToast({
-        kind: "success",
-        message: t($lang, "servers.updated", { name: form.name }),
-      });
-    } else {
-      const added = await addServer(input);
-      // A 测试连接 done before saving probed the target already; carry that
-      // value onto the new row so the list shows the right icon at once
-      // (坑 109). Without it the row starts with the fallback icon until the
-      // first terminal connect.
-      if (formSystem) void setServerSystem(added.id, formSystem);
-      makeToast({
-        kind: "success",
-        message: t($lang, "servers.added", { name: form.name }),
-      });
+    // A failed write must not close the dialog or clear the form: the user
+    // would lose every field they just typed and get nothing but a toast. The
+    // success path (and its toasts) is unchanged.
+    try {
+      if (editing) {
+        await updateServer(editing.id, input);
+        makeToast({
+          kind: "success",
+          message: t($lang, "servers.updated", { name: form.name }),
+        });
+      } else {
+        const added = await addServer(input);
+        // A 测试连接 done before saving probed the target already; carry that
+        // value onto the new row so the list shows the right icon at once
+        // (坑 109). Without it the row starts with the fallback icon until the
+        // first terminal connect.
+        if (formSystem) void setServerSystem(added.id, formSystem);
+        makeToast({
+          kind: "success",
+          message: t($lang, "servers.added", { name: form.name }),
+        });
+      }
+    } catch (err) {
+      toastError(err);
+      return;
     }
     cancelForm();
   }
@@ -458,7 +469,14 @@
   async function confirmDelete() {
     if (!deleteTarget) return;
     const target = deleteTarget;
-    await deleteServer(target.id);
+    // Keep the confirmation open on failure: closing it would suggest the row
+    // is gone while the server still has it (and the list would not change).
+    try {
+      await deleteServer(target.id);
+    } catch (err) {
+      toastError(err);
+      return;
+    }
     makeToast({
       kind: "info",
       message: t($lang, "servers.deleted", { name: target.name }),
@@ -468,7 +486,13 @@
 
   /** Duplicate the server, creating a copy with a "副本" suffix. */
   async function copyServer(server: ServerConfig) {
-    const copy = await duplicateServer(server.id);
+    let copy: ServerConfig | null;
+    try {
+      copy = await duplicateServer(server.id);
+    } catch (err) {
+      toastError(err);
+      return;
+    }
     if (copy) {
       makeToast({
         kind: "success",
@@ -578,8 +602,13 @@
 
   async function onRowDrop(server: ServerConfig) {
     const from = serversDragDrop();
-    if (from !== null && from !== server.id) {
+    if (from === null || from === server.id) return;
+    // A rejected reorder leaves the list exactly as it was, so the only thing
+    // to do is say why (the row would otherwise look "stuck" for no reason).
+    try {
       await moveServer(from, server.id);
+    } catch (err) {
+      toastError(err);
     }
   }
 </script>

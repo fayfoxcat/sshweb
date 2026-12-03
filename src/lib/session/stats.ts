@@ -23,17 +23,46 @@ type StatsParams = {
   connected: () => boolean;
 };
 
+/** Give up on an unanswered `/api/stats` after this long (ms).
+ *
+ *  A request that never answers would otherwise hold the single in-flight slot
+ *  forever and freeze the panel on its last numbers — the same reason the link
+ *  probe has `STALE_PROBE_MS`. Shorter than the generic API timeout: these are
+ *  cheap one-second samples, and a missed one is simply skipped. */
+const STALE_STATS_MS = 5000;
+
 /** Polls `/api/stats` once per second for the active shell. Remote shells
  *  report the stats of their SSH host; local shells keep reporting the machine
  *  running sshweb-server. Only the active shell is polled; the timer restarts
- *  when the active tab or the connection state changes. */
+ *  when the active tab or the connection state changes.
+ *
+ *  The ticks are guarded like the link-quality probe (`session/latency.ts`):
+ *  hidden tabs skip them (a background tab's timers are throttled to ~1/min,
+ *  so the samples would be noise, and the panel is invisible anyway), and only
+ *  one request may be in flight — otherwise a slow answer resolves out of
+ *  order and the displayed numbers jump backwards. */
 export function createStatsPolling() {
   const byShell = writable<Record<number, StatsData>>({});
   let timer: ReturnType<typeof setInterval> | null = null;
+  /** When the single in-flight request was started, or `null` when idle. */
+  let inflightAt: number | null = null;
+  let visible = true;
 
-  async function pollOnce(params: StatsParams) {
+  async function pollOnce(params: StatsParams, force = false) {
+    // Never ask without a live socket or an active shell: a disconnected
+    // session has no stats to show, and `/api/stats` would just fail (or,
+    // worse, report the machine running sshweb as if it were the tab's host).
+    if (!params.connected()) return;
     const activeId = params.activeId();
     if (activeId < 0) return;
+    // Scheduled ticks are skipped in a hidden tab; the *first* sample is
+    // forced, so a page opened in the background (restored tab, another
+    // window) does not stay blank until a `visibilitychange` arrives.
+    if (!visible && !force) return;
+    // One request at a time (see the doc comment). A request older than
+    // `STALE_STATS_MS` released its slot even if its promise never settled.
+    const now = performance.now();
+    if (inflightAt !== null && now - inflightAt < STALE_STATS_MS) return;
     const sessionName = params.sessionName();
     const shellServers = params.shellServers();
     const url =
@@ -42,10 +71,14 @@ export function createStatsPolling() {
             sessionName,
           )}&sid=${activeId}`
         : "/api/stats";
+    inflightAt = now;
     try {
       const res = await fetch(url);
       if (res.status !== 200) return;
       const data = await res.json();
+      // Stored under the id the request was made for, which is the shell the
+      // numbers belong to — switching tabs while it was in flight does not
+      // misattribute them.
       byShell.update((m) => ({
         ...m,
         [activeId]: {
@@ -56,8 +89,13 @@ export function createStatsPolling() {
           time: data.time,
         },
       }));
-    } catch (err) {
+    } catch {
       // Ignore transient failures; keep the previous values.
+    } finally {
+      // Only release the slot if it is still this request's: a request that
+      // outlived `STALE_STATS_MS` may already have been superseded, and
+      // clearing the newer marker would allow a second one in flight.
+      if (inflightAt === now) inflightAt = null;
     }
   }
 
@@ -69,8 +107,10 @@ export function createStatsPolling() {
       timer = null;
     }
     if (params.activeId() >= 0 && params.connected()) {
-      void pollOnce(params);
-      timer = setInterval(() => pollOnce(params), STATS_POLL_MS);
+      visible = document.visibilityState !== "hidden";
+      // Force the first sample (see `pollOnce`).
+      void pollOnce(params, true);
+      timer = setInterval(() => void pollOnce(params), STATS_POLL_MS);
     }
   }
 
@@ -80,6 +120,16 @@ export function createStatsPolling() {
       clearInterval(timer);
       timer = null;
     }
+    inflightAt = null;
+  }
+
+  /** Track tab visibility the way the link probe does: skipping hidden ticks,
+   *  then taking one sample as soon as the tab is visible again. */
+  function onVisibilityChange(params?: StatsParams) {
+    visible = document.visibilityState !== "hidden";
+    // Take a sample immediately on becoming visible: a scheduled tick could be
+    // up to a second away, and the panel would otherwise keep pre-hide numbers.
+    if (visible && params && timer !== null) void pollOnce(params, true);
   }
 
   /** Drop stats for shells that no longer exist (closed tabs), so a long
@@ -97,5 +147,5 @@ export function createStatsPolling() {
     });
   }
 
-  return { byShell, restart, stop, prune };
+  return { byShell, restart, stop, prune, onVisibilityChange };
 }

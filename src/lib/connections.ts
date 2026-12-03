@@ -262,6 +262,25 @@ function normalizeSettings(value: SettingsPayload): ServerSettings {
   };
 }
 
+/** Tail of the write chain: every mutation runs after the previous one has
+ *  finished (see [`mutate`]). */
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+/** Run `task` after all previously queued writes, keeping the chain alive even
+ *  when a task rejects (the caller still sees the rejection). */
+function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = writeQueue.then(task);
+  writeQueue = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+/** `PUT /api/config` + adopt the result as the store value.
+ *
+ *  Only ever called from [`mutate`]: the payload is the full intended state,
+ *  and the server merges it section-wise (known pitfalls 81/109). */
 async function persist(next: ServerSettings): Promise<void> {
   await request<void>("/api/config", {
     method: "PUT",
@@ -270,49 +289,79 @@ async function persist(next: ServerSettings): Promise<void> {
   serverStore.set(next);
 }
 
+/** Apply one mutation to the live store, then persist it — **serialized**.
+ *
+ *  Every write used to do "read the store → build the next state → PUT → set
+ *  the store". Two of them running at once (e.g. an async `setServerSystem`
+ *  from a `serverInfo` probe while the user saves or deletes a server) each
+ *  built their payload from the same snapshot, so whichever PUT landed last
+ *  silently dropped the other's change. Now the read *and* the write happen
+ *  inside the queue, so each task sees the state the previous one stored.
+ *
+ *  `build` returns `{ next, result }`; returning `next: null` means "nothing to
+ *  change" (no request is sent at all). */
+function mutate<T>(
+  build: (current: ServerSettings) => {
+    next: ServerSettings | null;
+    result: T;
+  },
+): Promise<T> {
+  return enqueueWrite(async () => {
+    const { next, result } = build(get(serverStore));
+    if (next) await persist(next);
+    return result;
+  });
+}
+
 /** Load the authenticated configuration.
+ *
+ *  Runs through the same queue as the writes: the store is replaced wholesale
+ *  here, so a load racing a save/delete would otherwise be able to drop the
+ *  in-flight mutation (or be dropped by it).
  *
  *  One-time migration: when the server store is still empty and the old
  *  browser store (`sshx-servers-store`) still holds servers, they are
  *  decrypted and imported via `/api/config/import` before the key is cleared.
  *  Otherwise the server-side settings are used as-is. */
-export async function loadServers(): Promise<void> {
-  const remote = await request<SettingsPayload>("/api/config");
-  if (remote.servers?.length) {
+export function loadServers(): Promise<void> {
+  return enqueueWrite(async () => {
+    const remote = await request<SettingsPayload>("/api/config");
+    if (remote.servers?.length) {
+      clearLegacyServers();
+      serverStore.set(normalizeSettings(remote));
+      return;
+    }
+    const legacy = await readLegacyServers();
+    if (legacy) {
+      const imported = await request<SettingsPayload>("/api/config/import", {
+        method: "POST",
+        body: JSON.stringify({
+          servers: legacy.map((s) => serverConfig({ ...s })),
+        }),
+      });
+      clearLegacyServers();
+      serverStore.set(normalizeSettings(imported));
+      return;
+    }
+    // No remote servers and no legacy store: the (already-empty) server list is
+    // correct, but the store must still adopt the payload — it also carries the
+    // 「本机」设置, which would otherwise stay at its defaults on an instance with
+    // no servers at all (i.e. exactly the fresh install that configures them
+    // first). See 已知坑 81.
     clearLegacyServers();
     serverStore.set(normalizeSettings(remote));
-    return;
-  }
-  const legacy = await readLegacyServers();
-  if (legacy) {
-    const imported = await request<SettingsPayload>("/api/config/import", {
-      method: "POST",
-      body: JSON.stringify({
-        servers: legacy.map((s) => serverConfig({ ...s })),
-      }),
-    });
-    clearLegacyServers();
-    serverStore.set(normalizeSettings(imported));
-    return;
-  }
-  // No remote servers and no legacy store: the (already-empty) server list is
-  // correct, but the store must still adopt the payload — it also carries the
-  // 「本机」设置, which would otherwise stay at its defaults on an instance with
-  // no servers at all (i.e. exactly the fresh install that configures them
-  // first). See 已知坑 81.
-  clearLegacyServers();
-  serverStore.set(normalizeSettings(remote));
+  });
 }
 
 /** Add and persist a server configuration. */
 export async function addServer(input: ServerInput): Promise<ServerConfig> {
-  const current = get(serverStore);
-  const config = serverConfig({ id: uuid(), ...input });
-  await persist({
-    ...current,
-    servers: [...current.servers, config],
+  return mutate((current) => {
+    const config = serverConfig({ id: uuid(), ...input });
+    return {
+      next: { ...current, servers: [...current.servers, config] },
+      result: config,
+    };
   });
-  return config;
 }
 
 /** Update a server. An empty password preserves the current SSH password. */
@@ -320,34 +369,38 @@ export async function updateServer(
   id: string,
   input: ServerInput,
 ): Promise<void> {
-  const current = get(serverStore);
-  const existing = current.servers.find((server) => server.id === id);
-  if (!existing) throw new Error(tr("session.serverNotFound"));
-  const updated = serverConfig({
-    id,
-    name: input.name || input.host,
-    host: input.host,
-    port: input.port,
-    username: input.username,
-    password: effectivePassword(input.password, existing.password),
-    encoding: input.encoding || existing.encoding,
-    hosts: input.hosts ?? existing.hosts,
-    proxy: input.proxy,
-    macs: input.macs ?? existing.macs,
-    startup: input.startup ?? existing.startup,
-    startupDir: input.startupDir ?? existing.startupDir ?? "",
-    authMethod: input.authMethod || existing.authMethod || "password",
-    keyId: input.keyId ?? null,
-    socks5Tunnel: input.socks5Tunnel,
-    // Not part of the form: an edit must keep whatever the last probe found,
-    // otherwise every save would flash the list's icon back to the fallback.
-    system: existing.system ?? null,
-  });
-  await persist({
-    ...current,
-    servers: current.servers.map((server) =>
-      server.id === id ? updated : server,
-    ),
+  await mutate((current) => {
+    const existing = current.servers.find((server) => server.id === id);
+    if (!existing) throw new Error(tr("session.serverNotFound"));
+    const updated = serverConfig({
+      id,
+      name: input.name || input.host,
+      host: input.host,
+      port: input.port,
+      username: input.username,
+      password: effectivePassword(input.password, existing.password),
+      encoding: input.encoding || existing.encoding,
+      hosts: input.hosts ?? existing.hosts,
+      proxy: input.proxy,
+      macs: input.macs ?? existing.macs,
+      startup: input.startup ?? existing.startup,
+      startupDir: input.startupDir ?? existing.startupDir ?? "",
+      authMethod: input.authMethod || existing.authMethod || "password",
+      keyId: input.keyId ?? null,
+      socks5Tunnel: input.socks5Tunnel,
+      // Not part of the form: an edit must keep whatever the last probe found,
+      // otherwise every save would flash the list's icon back to the fallback.
+      system: existing.system ?? null,
+    });
+    return {
+      next: {
+        ...current,
+        servers: current.servers.map((server) =>
+          server.id === id ? updated : server,
+        ),
+      },
+      result: undefined,
+    };
   });
 }
 
@@ -364,15 +417,23 @@ export async function setServerSystem(
   id: string,
   system: WsSystemInfo,
 ): Promise<void> {
-  const current = get(serverStore);
-  const existing = current.servers.find((server) => server.id === id);
-  if (!existing) return;
-  if (sameSystem(existing.system, system)) return;
-  await persist({
-    ...current,
-    servers: current.servers.map((server) =>
-      server.id === id ? { ...server, system } : server,
-    ),
+  await mutate((current) => {
+    const existing = current.servers.find((server) => server.id === id);
+    // Gone (deleted while the probe was in flight) or unchanged: nothing to
+    // write. The no-op is decided inside the queue, against the state the
+    // previous write left behind.
+    if (!existing || sameSystem(existing.system, system)) {
+      return { next: null, result: undefined };
+    }
+    return {
+      next: {
+        ...current,
+        servers: current.servers.map((server) =>
+          server.id === id ? { ...server, system } : server,
+        ),
+      },
+      result: undefined,
+    };
   });
 }
 
@@ -401,18 +462,22 @@ function sameSystem(
 
 /** Delete a server. */
 export async function deleteServer(id: string): Promise<void> {
-  const current = get(serverStore);
-  await persist({
-    ...current,
-    servers: current.servers.filter((server) => server.id !== id),
-  });
+  await mutate((current) => ({
+    next: {
+      ...current,
+      servers: current.servers.filter((server) => server.id !== id),
+    },
+    result: undefined,
+  }));
 }
 
 /** Replace the 「本机」设置. The full store (servers included) is sent back so
  *  the server-side partial merge keeps both sections intact (已知坑 81). */
 export async function updateLocalSettings(local: LocalSettings): Promise<void> {
-  const current = get(serverStore);
-  await persist({ ...current, local });
+  await mutate((current) => ({
+    next: { ...current, local },
+    result: undefined,
+  }));
 }
 
 /** Append a saved command snippet and persist it. The whole store goes back for
@@ -420,10 +485,13 @@ export async function updateLocalSettings(local: LocalSettings): Promise<void> {
  *  merge, and a payload that omits a section must not be the one that drops it
  *  (已知坑 81). Resolves the stored snippet (it carries the generated id). */
 export async function addSnippet(command: string): Promise<CommandSnippet> {
-  const current = get(serverStore);
-  const snippet: CommandSnippet = { id: uuid(), command };
-  await persist({ ...current, snippets: [...current.snippets, snippet] });
-  return snippet;
+  return mutate((current) => {
+    const snippet: CommandSnippet = { id: uuid(), command };
+    return {
+      next: { ...current, snippets: [...current.snippets, snippet] },
+      result: snippet,
+    };
+  });
 }
 
 /** Replace one saved snippet's command in place and persist. Keeps the id so a
@@ -434,13 +502,19 @@ export async function updateSnippet(
   id: string,
   command: string,
 ): Promise<void> {
-  const current = get(serverStore);
-  if (!current.snippets.some((snippet) => snippet.id === id)) return;
-  await persist({
-    ...current,
-    snippets: current.snippets.map((snippet) =>
-      snippet.id === id ? { ...snippet, command } : snippet,
-    ),
+  await mutate((current) => {
+    if (!current.snippets.some((snippet) => snippet.id === id)) {
+      return { next: null, result: undefined };
+    }
+    return {
+      next: {
+        ...current,
+        snippets: current.snippets.map((snippet) =>
+          snippet.id === id ? { ...snippet, command } : snippet,
+        ),
+      },
+      result: undefined,
+    };
   });
 }
 
@@ -448,11 +522,13 @@ export async function updateSnippet(
  *  an explicit empty list — the server distinguishes that from "section
  *  omitted", so the deletion sticks (see `config.rs::SaveSettingsRequest`). */
 export async function deleteSnippet(id: string): Promise<void> {
-  const current = get(serverStore);
-  await persist({
-    ...current,
-    snippets: current.snippets.filter((snippet) => snippet.id !== id),
-  });
+  await mutate((current) => ({
+    next: {
+      ...current,
+      snippets: current.snippets.filter((snippet) => snippet.id !== id),
+    },
+    result: undefined,
+  }));
 }
 
 /** Put a deleted snippet back at the position it had, for the delete toast's
@@ -462,41 +538,53 @@ export async function restoreSnippet(
   snippet: CommandSnippet,
   index: number,
 ): Promise<void> {
-  const current = get(serverStore);
-  if (current.snippets.some((s) => s.id === snippet.id)) return;
-  const next = [...current.snippets];
-  next.splice(Math.max(0, Math.min(index, next.length)), 0, snippet);
-  await persist({ ...current, snippets: next });
+  await mutate((current) => {
+    if (current.snippets.some((s) => s.id === snippet.id)) {
+      return { next: null, result: undefined };
+    }
+    const snippets = [...current.snippets];
+    snippets.splice(Math.max(0, Math.min(index, snippets.length)), 0, snippet);
+    return { next: { ...current, snippets }, result: undefined };
+  });
 }
 
 /** Duplicate a server, appending a visible copy suffix. */
 export async function duplicateServer(
   id: string,
 ): Promise<ServerConfig | null> {
-  const current = get(serverStore);
-  const source = current.servers.find((server) => server.id === id);
-  if (!source) return null;
-  const copy: ServerConfig = {
-    ...source,
-    id: uuid(),
-    name: `${source.name}${tr("common.copySuffix")}`,
-    hosts: source.hosts.map((host) => ({ ...host })),
-    proxy: source.proxy ? { ...source.proxy } : null,
-  };
-  await persist({ ...current, servers: [...current.servers, copy] });
-  return copy;
+  return mutate((current) => {
+    const source = current.servers.find((server) => server.id === id);
+    if (!source) return { next: null, result: null };
+    const copy: ServerConfig = {
+      ...source,
+      id: uuid(),
+      name: `${source.name}${tr("common.copySuffix")}`,
+      hosts: source.hosts.map((host) => ({ ...host })),
+      proxy: source.proxy ? { ...source.proxy } : null,
+    };
+    return {
+      next: { ...current, servers: [...current.servers, copy] },
+      result: copy,
+    };
+  });
 }
 
 /** Reorder the saved server list. */
 export async function moveServer(fromId: string, toId: string): Promise<void> {
-  const current = get(serverStore);
-  const from = current.servers.findIndex((server) => server.id === fromId);
-  const to = current.servers.findIndex((server) => server.id === toId);
-  if (from === -1 || to === -1 || from === to) return;
-  const reordered = [...current.servers];
-  const [item] = reordered.splice(from, 1);
-  reordered.splice(to, 0, item);
-  await persist({ ...current, servers: reordered });
+  await mutate((current) => {
+    const from = current.servers.findIndex((server) => server.id === fromId);
+    const to = current.servers.findIndex((server) => server.id === toId);
+    if (from === -1 || to === -1 || from === to) {
+      return { next: null, result: undefined };
+    }
+    const reordered = [...current.servers];
+    const [item] = reordered.splice(from, 1);
+    reordered.splice(to, 0, item);
+    return {
+      next: { ...current, servers: reordered },
+      result: undefined,
+    };
+  });
 }
 
 /** Test an (possibly unsaved) server configuration by having the server open an

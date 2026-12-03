@@ -4,6 +4,7 @@ import {
   DEFAULT_SCROLLBACK,
   FONT_SIZE_MAX,
   FONT_SIZE_MIN,
+  SCROLLBACK_MAX,
   STORAGE_KEY_SETTINGS,
 } from "./constants";
 import themes, { defaultTheme, type ThemeName } from "./ui/themes";
@@ -30,9 +31,17 @@ export const settings: Readable<Settings> = derived(
     }
 
     let scrollback = $storedSettings.scrollback;
-    if (typeof scrollback !== "number" || scrollback < 0) {
+    if (
+      typeof scrollback !== "number" ||
+      !Number.isFinite(scrollback) ||
+      scrollback < 0
+    ) {
       scrollback = DEFAULT_SCROLLBACK;
     }
+    // Clamped, like `fontSize` below: the upper bound is what keeps a
+    // hand-edited / pasted value from making xterm allocate an absurd buffer
+    // per terminal. The lower bound (>= 0) is kept above.
+    scrollback = Math.min(SCROLLBACK_MAX, scrollback);
 
     // Clamped, not rejected: a value stored by an older/hand-edited build must
     // not be able to make the terminal unusable (a 0 made every row overlap).

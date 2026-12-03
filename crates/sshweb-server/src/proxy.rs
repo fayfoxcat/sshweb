@@ -147,6 +147,14 @@ pub struct ProxyStatus {
 #[derive(Clone)]
 pub struct ProxyRegistry {
     inner: Arc<Mutex<HashMap<String, Arc<Socks5Proxy>>>>,
+    /// 启动串行化闸门:**查重 + 占位 + bind + 落库**必须是一条不可穿插的路径。
+    ///
+    /// 只靠 `inner`(注册表锁)做不到:`bind().await` 是网络 I/O,不能在持锁时做;
+    /// 而「锁内查重 → 放锁 → bind → 再锁内 insert」会让同 key 的两次
+    /// `POST /api/proxies` 都通过查重,后插入者覆盖前者,先启动的 listener 任务
+    /// 还在跑却已从注册表消失——端口与 SSH 连接永久泄漏且再也 stop 不掉。
+    /// 这把锁只保护**冷启动**路径,绑定期间的 `list`/`stop` 不受影响。
+    start_gate: Arc<Mutex<()>>,
     config: Option<Arc<ConfigStore>>,
 }
 
@@ -161,6 +169,7 @@ impl ProxyRegistry {
     pub fn new(config: Option<Arc<ConfigStore>>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
+            start_gate: Arc::new(Mutex::new(())),
             config,
         }
     }
@@ -199,6 +208,10 @@ impl ProxyRegistry {
     ///
     /// 远程隧道与直连代理共用**同一个注册表**:第二个注册表会让端口分配器打架
     /// ——显式端口的冲突检测与从 10801 起的自动探测都必须看到全部已占端口。
+    ///
+    /// 整条「查重 → 绑定 → 落库 → 起监听」路径由 [`Self::start_gate`] 串行化:
+    /// 同键并发两次启动不能都通过查重,否则后插入者覆盖前者,先起的 listener
+    /// 仍在跑却已从注册表消失(端口 + SSH 连接泄漏,且 stop 再也找不到它)。
     async fn insert_and_spawn(
         &self,
         key: String,
@@ -207,15 +220,14 @@ impl ProxyRegistry {
         auth: Option<(String, String)>,
         port: u16,
     ) -> Result<ProxyStatus> {
-        {
-            let guard = self.inner.lock().await;
-            if let Some(existing) = guard.get(&key) {
-                return Ok(ProxyStatus {
-                    server_key: key,
-                    name: existing.name.clone(),
-                    port: existing.port,
-                });
-            }
+        let _gate = self.start_gate.lock().await;
+
+        if let Some(existing) = self.inner.lock().await.get(&key) {
+            return Ok(ProxyStatus {
+                server_key: key,
+                name: existing.name.clone(),
+                port: existing.port,
+            });
         }
 
         let listener = self.bind_listener(port).await?;
@@ -713,5 +725,33 @@ mod tests {
         assert_eq!(first.port, second.port);
         assert_eq!(registry.list().await.len(), 1);
         registry.stop(LOCAL_PROXY_KEY).await;
+    }
+
+    /// 同键**并发**两次启动:查重与落库必须在同一条不可穿插的路径里。
+    ///
+    /// 旧实现「锁内查重 → 放锁 → bind → 再锁内 insert」会让两次并发都通过查重,
+    /// 后插入者覆盖前者,先起的 listener 仍在跑却已从注册表消失——端口与 SSH
+    /// 连接永久泄漏且再也 stop 不掉。这里用被 yield 抢占的方式逼出交错,断言
+    /// 最终只有一条代理、且它就是返回的那个端口。
+    #[tokio::test]
+    async fn concurrent_starts_never_leak_a_listener() {
+        let registry = ProxyRegistry::default();
+        // Race two starts for the same key. Without the start gate both pass the
+        // dedupe check and both bind (two listeners, one entry).
+        let tunnel = empty_tunnel();
+        let (a, b) = tokio::join!(
+            registry.start_direct(&tunnel),
+            registry.start_direct(&tunnel)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.port, b.port, "concurrent starts must agree on one port");
+
+        let listed = registry.list().await;
+        assert_eq!(listed.len(), 1, "exactly one proxy may be registered");
+        assert_eq!(listed[0].port, a.port);
+
+        // Both returned ports must still be the live, stoppable one.
+        assert!(registry.stop(LOCAL_PROXY_KEY).await);
+        assert!(registry.list().await.is_empty());
     }
 }

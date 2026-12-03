@@ -2,6 +2,7 @@
 
 <script lang="ts">
   import Session from "$lib/Session.svelte";
+  import { lang, t } from "$lib/i18n";
 
   // `/` 直接渲染终端页(认证由 +layout.svelte 的 AuthGate 处理)。WS 会话 key
   // 由前端存于 sessionStorage(sshweb-session-key)并在每次刷新后重连同一
@@ -9,7 +10,7 @@
 </script>
 
 <svelte:head>
-  <title>远程终端</title>
+  <title>{t($lang, "page.title")}</title>
 
   <style>
     body {

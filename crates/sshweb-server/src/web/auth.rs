@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{error_response, require_auth_any, unauthorized};
+use super::{config_error_response, error_response, require_auth_any};
 use crate::tls::PeerInfo;
 use crate::ServerState;
 
@@ -77,19 +77,30 @@ pub(crate) async fn get_auth_status(
 /// accepted credential is the one-time setup key printed at startup; the
 /// resulting session is forced to set an access password before any other use.
 ///
-/// Per-source-IP failures are rate limited (安全审查 M1).
+/// Per-source-IP attempts are rate limited (安全审查 M1). The budget is
+/// claimed **atomically, once per request** (`RateLimiter::try_acquire`): the
+/// old "check, then record the failure later" split let a concurrent burst all
+/// pass the check. A wrong password therefore needs no second recording, and a
+/// successful login hands the budget back.
 pub(crate) async fn post_auth_login(
     ConnectInfo(addr): ConnectInfo<PeerInfo>,
     State(state): State<Arc<ServerState>>,
     Json(payload): Json<PasswordPayload>,
 ) -> Response {
     let ip = addr.0.ip();
-    if state.auth_limiter().is_blocked(ip) {
+    if !state.auth_limiter().try_acquire(ip) {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试");
     }
     let config = state.config();
-    match config.login(&payload.password) {
-        Ok(token) => {
+    // Argon2 (tens to hundreds of ms of CPU plus 19 MiB) must not run on a
+    // runtime worker: it would stall every other request of this server.
+    let password = payload.password;
+    let attempt = {
+        let config = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || config.login(&password)).await
+    };
+    match attempt {
+        Ok(Ok(token)) => {
             state.auth_limiter().clear(ip);
             Response::builder()
                 .status(StatusCode::NO_CONTENT)
@@ -100,9 +111,12 @@ pub(crate) async fn post_auth_login(
                 .body(Body::empty())
                 .expect("valid auth response")
         }
+        Ok(Err(err)) => error_response(StatusCode::UNAUTHORIZED, err.to_string()),
+        // A panicked/cancelled blocking task: never report it as a wrong
+        // password (that would burn a legitimate login attempt).
         Err(err) => {
-            state.auth_limiter().record_failure(ip);
-            error_response(StatusCode::UNAUTHORIZED, err.to_string())
+            tracing::error!(?err, "login task failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "登录失败，请稍后重试")
         }
     }
 }
@@ -117,26 +131,42 @@ pub(crate) async fn post_auth_change_password(
     Json(payload): Json<PasswordPayload>,
 ) -> Response {
     let ip = addr.0.ip();
-    if state.auth_limiter().is_blocked(ip) {
-        return error_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试");
-    }
-    let config = state.config();
+    // Authenticate **before** claiming an attempt slot: an expired cookie is
+    // not a password guess and must not burn the legitimate user's budget.
     if let Some(resp) = require_auth_any(&state, &headers) {
         return resp;
     }
-    match config.change_password(
-        cookie_header(&headers),
-        &payload.old_password,
-        &payload.password,
-        &payload.confirmation,
-    ) {
-        Ok(()) => {
+    if !state.auth_limiter().try_acquire(ip) {
+        return error_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试");
+    }
+    let config = state.config();
+    let cookie = cookie_header(&headers).map(str::to_owned);
+    // Same reason as the login path: the new password's Argon2 derivation (and
+    // the old one's verification) is synchronous CPU work.
+    let attempt = {
+        let config = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || {
+            config.change_password(
+                cookie.as_deref(),
+                &payload.old_password,
+                &payload.password,
+                &payload.confirmation,
+            )
+        })
+        .await
+    };
+    match attempt {
+        Ok(Ok(())) => {
             state.auth_limiter().clear(ip);
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, err.to_string()),
         Err(err) => {
-            state.auth_limiter().record_failure(ip);
-            error_response(StatusCode::BAD_REQUEST, err.to_string())
+            tracing::error!(?err, "change-password task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "修改密码失败，请稍后重试",
+            )
         }
     }
 }
@@ -159,21 +189,38 @@ pub(crate) async fn get_config(
 ) -> Response {
     match state.config().settings(cookie_header(&headers)) {
         Ok(settings) => Json(settings).into_response(),
-        Err(_) => unauthorized(),
+        Err(err) => config_error_response(err),
     }
 }
 
+/// `PUT /api/config` — the browser's settings save.
+///
+/// The merge itself is cheap, but the store writes the encrypted file before
+/// returning, so the whole call runs on the blocking pool (a slow disk must not
+/// stall the runtime). A write failure is reported as 500 with its own text —
+/// answering 401 would send the frontend to the login page while the settings
+/// were never saved.
 pub(crate) async fn put_config(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Json(settings): Json<crate::config::SaveSettingsRequest>,
 ) -> Response {
-    match state
-        .config()
-        .save_settings(cookie_header(&headers), settings)
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => unauthorized(),
+    let cookie = cookie_header(&headers).map(str::to_owned);
+    let config = state.config();
+    let result = {
+        let config = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || config.save_settings(cookie.as_deref(), settings)).await
+    };
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(err)) => config_error_response(err),
+        Err(err) => {
+            tracing::warn!(?err, "save-settings task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "保存配置失败，请稍后重试",
+            )
+        }
     }
 }
 
@@ -182,11 +229,22 @@ pub(crate) async fn import_config(
     headers: HeaderMap,
     Json(settings): Json<crate::config::ServerSettings>,
 ) -> Response {
-    match state
-        .config()
-        .import_settings(cookie_header(&headers), settings)
-    {
-        Ok(settings) => Json(settings).into_response(),
-        Err(_) => unauthorized(),
+    let cookie = cookie_header(&headers).map(str::to_owned);
+    let config = state.config();
+    let result = {
+        let config = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || config.import_settings(cookie.as_deref(), settings))
+            .await
+    };
+    match result {
+        Ok(Ok(settings)) => Json(settings).into_response(),
+        Ok(Err(err)) => config_error_response(err),
+        Err(err) => {
+            tracing::warn!(?err, "import-config task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "导入配置失败，请稍后重试",
+            )
+        }
     }
 }

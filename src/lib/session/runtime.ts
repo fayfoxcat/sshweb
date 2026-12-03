@@ -308,6 +308,13 @@ export function createSessionRuntime(env: RuntimeEnv) {
         env.onFileMessage(message);
         return;
       }
+      if (message.sftpRemoveDone) {
+        // Batched multi-select delete: one summary reply (removed / failed).
+        // It must reach the file manager explicitly — it is neither a listing
+        // nor an `error`, so the fall-through below would drop it.
+        env.onFileMessage(message);
+        return;
+      }
       if (message.sftpSuggest) {
         // Path-bar autocomplete reply: same sidebar, same router. It is a
         // *suggestion* reply (never an error), so it must not be mistaken for

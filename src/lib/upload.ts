@@ -1,11 +1,14 @@
 import { get, writable } from "svelte/store";
 
+import { browser } from "$app/environment";
+
 import {
   UPLOAD_ACK_TIMEOUT_MS,
   UPLOAD_CHUNK,
   UPLOAD_MAX_INFLIGHT,
   UPLOAD_MAX_RETRIES,
   UPLOAD_TASKS_KEY,
+  UPLOAD_TASKS_PERSIST_MS,
 } from "./constants";
 import { tr } from "./i18n";
 import { parentOf } from "./path";
@@ -22,6 +25,11 @@ type UploadTask = {
   done: number;
   status: "running" | "done" | "error";
   error?: string;
+  /** True while the task is waiting for a transfer slot (see
+   *  `UPLOAD_MAX_ACTIVE_TASKS`). The panel keeps rendering it as an ordinary
+   *  running task at 0 % — this flag exists so the queue is observable without
+   *  adding a state the panel does not know how to draw. */
+  queued?: boolean;
 };
 
 /** One chunk handed to the socket and not yet acknowledged. */
@@ -93,6 +101,9 @@ type Upload = {
   /** Consecutive watchdog timeouts of the completion message. */
   verifyAttempts: number;
   started: boolean;
+  /** True while this upload waits for a slot in the global queue (see
+   *  `UPLOAD_MAX_ACTIVE_TASKS`); `pump` does nothing until it is admitted. */
+  queued: boolean;
   /** Watchdog timer, armed for the oldest outstanding deadline. */
   watchdog: ReturnType<typeof setTimeout> | null;
   onDone: () => void;
@@ -174,17 +185,118 @@ const uploads = new Map<string, Upload>();
 export const uploadTasks = writable<UploadTask[]>([]);
 let nextTaskId = 1;
 
+/** How many **files** may upload at the same time.
+ *
+ *  Distinct from `UPLOAD_MAX_INFLIGHT` (chunks per file, 3): dropping a
+ *  hundred files on the terminal used to start a hundred concurrent uploads,
+ *  each with three 4 MiB chunks in flight — several hundred requests in the
+ *  server's bounded write FIFO (`WRITE_QUEUE_CAP=64`) and over a gigabyte of
+ *  in-browser buffers. Two files keep the link busy (the server pipelines the
+ *  pieces of each chunk, 坑 77) without pushing the queue to its limit or
+ *  making every file look stalled. Everything beyond that waits in FIFO order.
+ *
+ *  Deliberately a module constant rather than an exported tunable — this is a
+ *  resource ceiling, not a preference. */
+const UPLOAD_MAX_ACTIVE_TASKS = 2;
+
+/** Keys of the uploads currently admitted by the queue (at most
+ *  `UPLOAD_MAX_ACTIVE_TASKS`). */
+const activeKeys = new Set<string>();
+
+/** Uploads waiting for a slot, oldest first. An entry can go stale (the
+ *  upload was superseded/cancelled/failed while queued); admissions check the
+ *  identity in `uploads` so a stale entry is skipped instead of revived. */
+const waiting: Upload[] = [];
+
+/** Try to promote queued uploads into free slots. Called after a task is
+ *  created, finished, failed or cancelled — **every** exit path must pump, or
+ *  the queue stalls for the rest of the page's life (a cancelled first file
+ *  would otherwise block every file behind it forever). */
+function pumpQueue() {
+  while (activeKeys.size < UPLOAD_MAX_ACTIVE_TASKS && waiting.length > 0) {
+    const next = waiting.shift()!;
+    const key = uploadKey(next.targetShell, next.targetPath);
+    // Superseded / cancelled / failed while waiting: nothing to admit.
+    if (uploads.get(key) !== next) continue;
+    next.queued = false;
+    activeKeys.add(key);
+    updateTask(next.taskId, { queued: false });
+    pump(next);
+  }
+}
+
+/** Free the slot held by `upload` (if any) and admit the next queued file. */
+function releaseSlot(upload: Upload) {
+  const key = uploadKey(upload.targetShell, upload.targetPath);
+  const wasActive = activeKeys.delete(key);
+  // A queued task never held a slot: drop it from the waiting list so a later
+  // admission attempt cannot revive it.
+  if (upload.queued) {
+    const at = waiting.indexOf(upload);
+    if (at !== -1) waiting.splice(at, 1);
+  }
+  if (wasActive) pumpQueue();
+}
+
 /** Composite key binding an upload to its destination shell AND path, so
  *  parallel uploads to the same path on different servers never collide. */
 function uploadKey(shell: number, path: string): string {
   return `${shell}:${path}`;
 }
 
+/** The task list is newer than `sessionStorage` (a coalesced write is pending). */
+let tasksDirty = false;
+let tasksFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let tasksPersistedAt = 0;
+
 /** Persist the task list (sessionStorage survives a browser refresh) so the
  *  transfer panel button and finished/interrupted records stay visible until
- *  the user clears them. */
+ *  the user clears them.
+ *
+ *  **Coalesced**: a chunk ack updates one task's `done` (and the store is
+ *  updated immediately — the panel must stay live), but a 4 GiB upload acks
+ *  1024 times, and serializing the whole list per ack is pure waste. The write
+ *  is therefore at most one per `UPLOAD_TASKS_PERSIST_MS`; every *exit* path
+ *  (done / error / cancel / clear) and page unload call `flushTasks` so the
+ *  persisted state never lags a status change. */
 function persistTasks() {
   storageSet(UPLOAD_TASKS_KEY, get(uploadTasks));
+}
+
+/** Write the task list to sessionStorage now, committing a pending coalesced
+ *  write immediately. */
+function flushTasks() {
+  if (tasksFlushTimer !== null) {
+    clearTimeout(tasksFlushTimer);
+    tasksFlushTimer = null;
+  }
+  if (!tasksDirty) return;
+  tasksDirty = false;
+  tasksPersistedAt = Date.now();
+  persistTasks();
+}
+
+/** Request a coalesced persist: at most one write per
+ *  `UPLOAD_TASKS_PERSIST_MS`, and never a lost status change when the tab
+ *  unloads in between (both unload events flush synchronously). */
+function scheduleTasksPersist() {
+  tasksDirty = true;
+  if (tasksFlushTimer !== null) return;
+  const wait = Math.max(
+    0,
+    UPLOAD_TASKS_PERSIST_MS - (Date.now() - tasksPersistedAt),
+  );
+  tasksFlushTimer = setTimeout(() => {
+    tasksFlushTimer = null;
+    flushTasks();
+  }, wait);
+}
+
+if (browser) {
+  // Registered at module scope, not per task: the upload list is page-wide, and
+  // the timers above must not be the only thing that ever writes it.
+  window.addEventListener("beforeunload", flushTasks);
+  window.addEventListener("pagehide", flushTasks);
 }
 
 /** Restore tasks persisted before the page unloaded. Running tasks cannot be
@@ -199,8 +311,14 @@ function restoreTasks() {
   if (saved.length === 0) return;
   const restored = saved.map((t) =>
     t.status === "running"
-      ? { ...t, status: "error" as const, error: tr("file.taskInterrupted") }
-      : t,
+      ? {
+          ...t,
+          status: "error" as const,
+          error: tr("file.taskInterrupted"),
+          // Nothing is queued after a reload: the File objects are gone.
+          queued: false,
+        }
+      : { ...t, queued: false },
   );
   for (const t of restored) {
     nextTaskId = Math.max(nextTaskId, t.id + 1);
@@ -217,7 +335,10 @@ function addTask(init: Omit<UploadTask, "id" | "done" | "status">): UploadTask {
     status: "running",
   };
   uploadTasks.update((tasks) => [...tasks, task]);
-  persistTasks();
+  // New task: visible in the panel at once, and its record must survive an
+  // immediate refresh, so this write is not coalesced.
+  tasksDirty = true;
+  flushTasks();
   return task;
 }
 
@@ -225,7 +346,14 @@ function updateTask(id: number, patch: Partial<UploadTask>) {
   uploadTasks.update((tasks) =>
     tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)),
   );
-  persistTasks();
+  // Progress-only patches are the hot path (one per acked chunk) and are
+  // coalesced; a status change is a task boundary and must hit storage now.
+  if (patch.status === undefined) {
+    scheduleTasksPersist();
+  } else {
+    tasksDirty = true;
+    flushTasks();
+  }
 }
 
 /** Ask the server to delete a partial upload, but only once at least one chunk
@@ -250,7 +378,10 @@ function failTask(upload: Upload, error: string, abort = true) {
   uploads.delete(uploadKey(upload.targetShell, upload.targetPath));
   clearWatchdog(upload);
   if (abort) sendAbort(upload);
-  updateTask(upload.taskId, { status: "error", error });
+  updateTask(upload.taskId, { status: "error", error, queued: false });
+  // Frees the transfer slot (or leaves the waiting list). Without this a
+  // failed file would keep its slot and the queue behind it would never move.
+  releaseSlot(upload);
 }
 
 /** Cancel an in-flight upload: stop sending further chunks and ask the server
@@ -268,16 +399,23 @@ export function cancelUploadTask(id: number) {
     // per-session write FIFO with the chunks, so it cannot be overtaken by a
     // chunk that is still in flight (which would recreate the file).
     sendAbort(running);
+    // Cancelling the *running* file must let the next queued one start;
+    // cancelling a queued one just removes it from the queue.
+    releaseSlot(running);
   }
   uploadTasks.update((tasks) => tasks.filter((t) => t.id !== id));
-  persistTasks();
+  // Removing a task is a boundary: commit it now (a queued cancellation in
+  // particular must not be resurrected by a stale coalesced write).
+  tasksDirty = true;
+  flushTasks();
 }
 
 /** Clear finished/error task records from the transfer panel, keeping any
  *  still-running uploads. */
 export function clearUploadTasks() {
   uploadTasks.update((tasks) => tasks.filter((t) => t.status === "running"));
-  persistTasks();
+  tasksDirty = true;
+  flushTasks();
 }
 
 /** Re-arm the upload's watchdog for the **oldest** outstanding deadline.
@@ -383,6 +521,10 @@ function chunkCount(upload: Upload): number {
 function pump(upload: Upload) {
   if (uploads.get(uploadKey(upload.targetShell, upload.targetPath)) !== upload)
     return;
+  // Waiting for a transfer slot: `pumpQueue` calls back in once admitted, so a
+  // queued file must not read or send anything yet (see
+  // `UPLOAD_MAX_ACTIVE_TASKS`).
+  if (upload.queued) return;
   if (upload.verifying) return; // awaiting the completion check
 
   const total = chunkCount(upload);
@@ -541,6 +683,9 @@ export function startUpload(opts: {
   const task = addTask({
     name: targetName ? `${targetName} · ${displayName}` : displayName,
     total: file.size,
+    // Observable in the task store as "waiting for a transfer slot" while the
+    // panel keeps drawing it like any other running task (no new state).
+    queued: true,
   });
   const uploadState: Upload = {
     taskId: task.id,
@@ -561,11 +706,15 @@ export function startUpload(opts: {
     verifyingSince: 0,
     verifyAttempts: 0,
     started: false,
+    queued: true,
     watchdog: null,
     onDone,
   };
   uploads.set(key, uploadState);
-  pump(uploadState);
+  // Every new upload enters the global queue; `pumpQueue` starts it at once
+  // when a transfer slot is free (最多 UPLOAD_MAX_ACTIVE_TASKS 个文件同时传).
+  waiting.push(uploadState);
+  pumpQueue();
 }
 
 /** Handle an upload acknowledgement. The server echoes the written byte
@@ -621,7 +770,9 @@ export function onUploadVerified(
   }
   uploads.delete(uploadKey(savedShell, savedPath));
   clearWatchdog(up);
-  updateTask(up.taskId, { status: "done", done: up.total });
+  updateTask(up.taskId, { status: "done", done: up.total, queued: false });
+  // Release the transfer slot so the next queued file starts immediately.
+  releaseSlot(up);
   // Report each completed upload once, by its display name and the target
   // directory — so a terminal drop that went to the shell's pwd (not the
   // file manager's folder) is immediately visible.
@@ -652,5 +803,5 @@ export function onUploadError(message: string): void {
     failTask(up, message);
     matched = true;
   }
-  if (matched) persistTasks();
+  if (matched) flushTasks();
 }

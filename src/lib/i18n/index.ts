@@ -3,9 +3,12 @@ import { get, writable } from "svelte/store";
 
 import { STORAGE_KEY_LANGUAGE } from "../constants";
 import { en } from "./en";
-import { zh } from "./zh";
+import { zh, type MessageKey } from "./zh";
 
 export type Lang = "zh-CN" | "en";
+
+/** A key that exists in the dictionaries (`zh` defines the set, `en` mirrors it). */
+export type { MessageKey };
 
 /** Stored preference wins; otherwise follow the browser UI language. */
 function detect(): Lang {
@@ -31,14 +34,18 @@ export function setLang(next: Lang) {
 /** Translate `key` for an explicitly given language. */
 export function t(
   l: Lang,
-  key: string,
+  key: MessageKey,
   vars?: Record<string, string | number>,
 ): string {
-  const dict: Record<string, string> = l === "en" ? en : zh;
+  const dict: Record<MessageKey, string> = l === "en" ? en : zh;
   let s = dict[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
-      s = s.replaceAll(`{${k}}`, String(v));
+      // A function replacer: the value is inserted literally. With a string
+      // replacement, `$&` / `` $` `` / `$'` / `$1` in a value (a file named
+      // `$&.txt`, a password, a command snippet) would be expanded as a
+      // replacement pattern instead of being placed as-is.
+      s = s.replaceAll(`{${k}}`, () => String(v));
     }
   }
   return s;
@@ -46,7 +53,7 @@ export function t(
 
 /** Translate `key` with the currently selected language. */
 export function tr(
-  key: string,
+  key: MessageKey,
   vars?: Record<string, string | number>,
 ): string {
   return t(get(lang), key, vars);

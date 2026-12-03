@@ -34,20 +34,15 @@ async function postPassword(
   });
 }
 
-/** Mark the user authenticated and load the protected server configuration. */
-async function finalizeAuth(): Promise<void> {
-  authStatus.set({
-    setup: true,
-    authenticated: true,
-    pendingChange: false,
-    loading: false,
-    error: null,
-  });
-  await loadServers();
-  await loadKeys();
-}
-
-/** Refresh setup/authentication state from the server. */
+/** Refresh setup/authentication state from the server.
+ *
+ *  **The one place that loads the protected configuration** (`loadServers` +
+ *  `loadKeys`): on first paint, after login, after a password change and after
+ *  a reconnect probe. It used to be duplicated by a `finalizeAuth()` helper in
+ *  `login`/`changeAccessPassword`, which fetched `/api/config` and `/api/keys`
+ *  a second time per login — and `loadServers` is a serial queue, so the
+ *  duplicates also queued behind each other. Callers must not repeat the load:
+ *  just `await fetchAuthStatus()`, which already sets the store. */
 export async function fetchAuthStatus(): Promise<AuthStatus> {
   const result = await request<{
     setup: boolean;
@@ -73,10 +68,9 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
  *  one-time setup key (the server then forces a password change). */
 export async function login(password: string): Promise<void> {
   await postPassword("/api/auth/login", password);
-  const status = await fetchAuthStatus();
-  if (status.authenticated && !status.pendingChange) {
-    await finalizeAuth();
-  }
+  // Sets the store **and** loads servers/keys when the new session needs no
+  // forced password change (see `fetchAuthStatus`).
+  await fetchAuthStatus();
 }
 
 /** Change the page access password. For a setup-key session this sets the
@@ -90,10 +84,7 @@ export async function changeAccessPassword(
   await postPassword("/api/auth/password", newPassword, confirmation, {
     oldPassword,
   });
-  const status = await fetchAuthStatus();
-  if (status.authenticated && !status.pendingChange) {
-    await finalizeAuth();
-  }
+  await fetchAuthStatus();
 }
 
 /** Revoke the current session cookie. */
