@@ -44,7 +44,10 @@
 </script>
 
 {#if $uploadTasks.length > 0}
-  <div class="fixed bottom-4 right-4 z-[85] flex flex-col items-end gap-2">
+  <div
+    class="fixed bottom-4 right-4 z-[85] flex flex-col items-end gap-2"
+    transition:fly={{ y: 8, duration: 150, easing: cubicOut }}
+  >
     {#if panelOpen}
       <div
         class="w-96 rounded-lg border border-zinc-700 bg-zinc-900/95 shadow-xl backdrop-blur"
@@ -74,7 +77,7 @@
             </button>
           </div>
         </div>
-        <div class="max-h-72 overflow-y-auto p-2">
+        <div class="no-scrollbar max-h-72 overflow-y-auto p-2">
           {#each $uploadTasks as task (task.id)}
             <div
               class="mb-1 rounded-md px-2 py-1.5 transition-colors hover:bg-zinc-800/60"

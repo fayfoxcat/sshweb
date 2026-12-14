@@ -432,22 +432,21 @@ async fn connect_via_jumps(
     server: &ServerConfig,
     hosts: &[JumpHost],
 ) -> Result<Box<dyn ByteStream>> {
-    let mut iter = hosts.iter();
-    let first = iter
-        .next()
-        .ok_or_else(|| anyhow!("empty jump host chain"))?;
-
-    let mut handle = ssh_connect_host(first, None).await?;
-    let mut stream: Box<dyn ByteStream> =
-        Box::new(open_target(&mut handle, &server.host, server.port).await?);
-
-    // Remaining jump hosts, if any.
-    for host in iter {
-        handle = ssh_connect_host(host, Some(stream)).await?;
-        stream = Box::new(open_target(&mut handle, &server.host, server.port).await?);
+    if hosts.is_empty() {
+        bail!("empty jump host chain");
     }
 
-    Ok(stream)
+    let mut transport: Option<Box<dyn ByteStream>> = None;
+    for (i, hop) in hosts.iter().enumerate() {
+        let handle = ssh_connect_host(hop, transport).await?;
+        let (next_host, next_port) = match hosts.get(i + 1) {
+            Some(next) => (next.host.as_str(), next.port),
+            None => (server.host.as_str(), server.port),
+        };
+        transport = Some(Box::new(open_target(&handle, next_host, next_port).await?));
+    }
+
+    transport.ok_or_else(|| anyhow!("empty jump host chain"))
 }
 
 async fn ssh_connect_host(
@@ -514,6 +513,13 @@ async fn http_connect(
 ) -> Result<Box<dyn ByteStream>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
+        bail!("invalid target host for HTTP proxy CONNECT");
+    }
     let target = format!("{host}:{port}");
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if !proxy.username.is_empty() {
@@ -544,15 +550,10 @@ async fn socks5_connect(
 ) -> Result<Box<dyn ByteStream>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Greeting: version 5, number of methods, method 0 (no auth) / 2
-    // (user/pass).
+    // Greeting: version 5, NMETHODS = 1, method 0x00 (no auth) or 0x02 (user/pass).
     let has_auth = !proxy.username.is_empty();
     stream
-        .write_all(&[
-            0x05,
-            if has_auth { 2 } else { 1 },
-            if has_auth { 0x02 } else { 0x00 },
-        ])
+        .write_all(&[0x05, 1, if has_auth { 0x02 } else { 0x00 }])
         .await?;
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await?;
@@ -563,6 +564,9 @@ async fn socks5_connect(
         if resp[1] == 0x02 {
             let user = proxy.username.as_bytes();
             let pass = proxy.password.as_bytes();
+            if user.len() > u8::MAX as usize || pass.len() > u8::MAX as usize {
+                bail!("SOCKS5 credentials exceed 255 bytes");
+            }
             let mut auth = vec![0x01, user.len() as u8];
             auth.extend_from_slice(user);
             auth.push(pass.len() as u8);
@@ -592,6 +596,9 @@ async fn socks5_connect(
         req.push(0x01);
         req.extend_from_slice(&ip.octets());
     } else {
+        if host.len() > u8::MAX as usize {
+            bail!("SOCKS5 target hostname exceeds 255 bytes");
+        }
         req.push(0x03);
         req.push(host.len() as u8);
         req.extend_from_slice(host.as_bytes());

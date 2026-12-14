@@ -441,12 +441,17 @@ async fn install_authorized_key(
     // Read until the channel closes. `Eof` may precede `ExitStatus`, so keep
     // reading through it (the classifier reports `Eof` separately from
     // `Closed`; matching russh-extra's command loop).
+    const MAX_INSTALL_OUTPUT: usize = 64 * 1024;
     let mut status: Option<u32> = None;
     let mut output = Vec::new();
     loop {
         match crate::ssh::channel_event(channel.wait().await) {
-            crate::ssh::ChannelEvent::Data(data) => output.extend_from_slice(&data),
-            crate::ssh::ChannelEvent::Extended(data) => output.extend_from_slice(&data),
+            crate::ssh::ChannelEvent::Data(data) | crate::ssh::ChannelEvent::Extended(data) => {
+                let room = MAX_INSTALL_OUTPUT.saturating_sub(output.len());
+                if room > 0 {
+                    output.extend_from_slice(&data[..data.len().min(room)]);
+                }
+            }
             crate::ssh::ChannelEvent::ExitStatus(code) => status = Some(code),
             // `Eof` falls through (`_`): keep reading for the exit status.
             crate::ssh::ChannelEvent::Closed => break,

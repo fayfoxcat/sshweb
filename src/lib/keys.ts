@@ -17,6 +17,11 @@ const keysStore = writable<SshKey[]>([]);
 /** Saved SSH keys (public parts only). */
 export const keys = keysStore;
 
+/** Clear in-memory key list (called on logout / auth loss). */
+export function resetKeys(): void {
+  keysStore.set([]);
+}
+
 /** Load the saved key list from the server. */
 export async function loadKeys(): Promise<void> {
   const list = await request<SshKey[]>("/api/keys");

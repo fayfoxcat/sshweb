@@ -235,10 +235,13 @@ export function droppable(
     event.stopPropagation();
     opts.onDrop(event);
   };
+  // Wrap `dragleave` in a stable closure so `update()` doesn't strand the
+  // initial listener on unmount or invoke a stale callback.
+  const onDragLeave = () => opts.onDragLeave();
   node.addEventListener("dragenter", onDragEnter);
   node.addEventListener("dragover", onDragOver);
   node.addEventListener("drop", onDrop);
-  node.addEventListener("dragleave", opts.onDragLeave);
+  node.addEventListener("dragleave", onDragLeave);
   return {
     update(next: typeof opts) {
       opts = next;
@@ -247,7 +250,7 @@ export function droppable(
       node.removeEventListener("dragenter", onDragEnter);
       node.removeEventListener("dragover", onDragOver);
       node.removeEventListener("drop", onDrop);
-      node.removeEventListener("dragleave", opts.onDragLeave);
+      node.removeEventListener("dragleave", onDragLeave);
     },
   };
 }

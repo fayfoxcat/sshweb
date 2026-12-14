@@ -21,6 +21,11 @@ const proxyStore = writable<ProxyStatus[]>([]);
 /** 当前运行中的 SOCKS5 代理（serverKey → 状态）。 */
 export const proxies = proxyStore;
 
+/** 清空内存中的代理列表（退出登录/鉴权失效时调用）。 */
+export function resetProxies(): void {
+  proxyStore.set([]);
+}
+
 /** 刷新代理列表（服务器面板打开 / 登录后调用）。 */
 export async function loadProxies(): Promise<void> {
   const list = await request<ProxyStatus[]>("/api/proxies");

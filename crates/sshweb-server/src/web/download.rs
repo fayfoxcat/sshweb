@@ -9,11 +9,15 @@ use axum::http::header;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures_util::stream::{self, Stream};
+use futures_util::stream::{self, Stream, StreamExt};
 
 use super::auth_session;
 use crate::sftp;
 use crate::ServerState;
+
+/// Hard cap on `?path=` parameters accepted by a single streaming archive
+/// request.
+const MAX_ARCHIVE_PATHS: usize = 5000;
 
 /// Handler for an SFTP file download with HTTP Range support.
 ///
@@ -35,6 +39,13 @@ pub(crate) async fn get_sftp_download(
     let path = match params.get("path") {
         Some(path) if !path.is_empty() => path.clone(),
         _ => return (StatusCode::BAD_REQUEST, "missing path").into_response(),
+    };
+    let Ok(permit) = session.downloads.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent downloads",
+        )
+            .into_response();
     };
 
     let size = match session.download_size(sid, &path).await {
@@ -104,7 +115,7 @@ pub(crate) async fn get_sftp_download(
         builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
     }
     builder
-        .body(Body::from_stream(download_stream(reader, length)))
+        .body(Body::from_stream(download_stream(reader, length, permit)))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -129,13 +140,27 @@ pub(crate) async fn get_sftp_archive(
     if paths.is_empty() {
         return (StatusCode::BAD_REQUEST, "missing path").into_response();
     }
+    if paths.len() > MAX_ARCHIVE_PATHS {
+        return (StatusCode::BAD_REQUEST, "too many paths").into_response();
+    }
+    let Ok(permit) = session.downloads.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent downloads",
+        )
+            .into_response();
+    };
     let stream = match session.sftp_archive_stream(sshweb_core::Sid(sid), paths, flat) {
         Ok(stream) => stream,
         Err(err) => {
             tracing::warn!(%sid, ?err, "archive stream setup failed");
-            return (StatusCode::BAD_REQUEST, "cannot archive").into_response();
+            return (StatusCode::NOT_FOUND, "cannot archive").into_response();
         }
     };
+    // Keep the semaphore permit alive for the lifetime of the streamed body.
+    let guarded = stream::unfold((Box::pin(stream), permit), |(mut s, permit)| async move {
+        s.next().await.map(|item| (item, (s, permit)))
+    });
     // The frontend supplies the desired archive name (folder.zip or a
     // `a、b等N个文件.zip` label); default to archive.zip when absent. Using the
     // Content-Disposition here (not just the <a download> hint) makes the name
@@ -149,7 +174,7 @@ pub(crate) async fn get_sftp_archive(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{safe}\""),
         )
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(guarded))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -159,7 +184,7 @@ pub(crate) async fn get_sftp_archive(
 fn sanitize_disposition_name(filename: &str) -> String {
     filename
         .chars()
-        .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\\'))
         .collect()
 }
 
@@ -260,37 +285,41 @@ fn parse_range(range: Option<&str>, size: u64) -> Option<(u64, u64)> {
 fn download_stream(
     reader: sftp::DownloadReader,
     length: u64,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
     // Each chunk is one already-buffered piece: the remote reader keeps several
     // 256 KiB SFTP reads in flight, so pulling one piece per chunk drains that
     // queue without ever waiting on a round trip (已知坑 77's download twin).
     const CHUNK: u64 = 256 * 1024;
-    stream::unfold((reader, length), |(mut reader, mut remaining)| async move {
-        if remaining == 0 {
-            return None;
-        }
-        let want = remaining.min(CHUNK) as usize;
-        // Allocate exactly `want` and let the reader fill it: handing the whole
-        // `Bytes` to the body (after truncating to the bytes actually read)
-        // means one buffer per chunk instead of a `Vec` plus a copy of it.
-        let mut buf = vec![0u8; want];
-        let n = match reader.read(&mut buf).await {
-            Ok(n) => n,
-            Err(err) => {
-                tracing::warn!(?err, "download read failed");
-                return Some((
-                    Err(std::io::Error::other("download read failed")),
-                    (reader, 0),
-                ));
+    stream::unfold(
+        (reader, length, permit),
+        |(mut reader, mut remaining, permit)| async move {
+            if remaining == 0 {
+                return None;
             }
-        };
-        if n == 0 {
-            return None;
-        }
-        remaining -= n as u64;
-        // A short read (EOF before the requested range) would otherwise send
-        // the untouched tail of the buffer as file content.
-        buf.truncate(n);
-        Some((Ok(Bytes::from(buf)), (reader, remaining)))
-    })
+            let want = remaining.min(CHUNK) as usize;
+            // Allocate exactly `want` and let the reader fill it: handing the whole
+            // `Bytes` to the body (after truncating to the bytes actually read)
+            // means one buffer per chunk instead of a `Vec` plus a copy of it.
+            let mut buf = vec![0u8; want];
+            let n = match reader.read(&mut buf).await {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::warn!(?err, "download read failed");
+                    return Some((
+                        Err(std::io::Error::other("download read failed")),
+                        (reader, 0, permit),
+                    ));
+                }
+            };
+            if n == 0 {
+                return None;
+            }
+            remaining -= n as u64;
+            // A short read (EOF before the requested range) would otherwise send
+            // the untouched tail of the buffer as file content.
+            buf.truncate(n);
+            Some((Ok(Bytes::from(buf)), (reader, remaining, permit)))
+        },
+    )
 }

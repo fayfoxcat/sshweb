@@ -351,6 +351,12 @@ impl StreamZip {
     }
 
     fn add_dir(&mut self, name: &str, dos_time: u16, dos_date: u16) -> Result<()> {
+        if self.entries.len() >= u16::MAX as usize {
+            bail!("打包条目过多（超过 65535），流式 ZIP 暂不支持（无 zip64）");
+        }
+        if name.is_empty() {
+            return Ok(());
+        }
         // ZIP spec requires directory entries to end with `/` — Windows'
         // built-in extractor relies on it to tell directories apart (a bare
         // name like `.config` is treated as a 0-byte file and extraction
@@ -379,6 +385,9 @@ impl StreamZip {
 
     /// Begin a file entry; returns the state to feed raw chunks into.
     fn begin_file(&mut self, name: String, dos_time: u16, dos_date: u16) -> Result<CurrentFile> {
+        if self.entries.len() >= u16::MAX as usize {
+            bail!("打包条目过多（超过 65535），流式 ZIP 暂不支持（无 zip64）");
+        }
         self.emit_local_header(&name, METHOD_DEFLATE, dos_time, dos_date, true)?;
         let offset = (self.pos as u32).saturating_sub(30 + name.len() as u32);
         Ok(CurrentFile {
@@ -558,21 +567,21 @@ fn dos_datetime(secs: Option<u64>) -> (u16, u16) {
     (dos_time, dos_date)
 }
 
-/// The ZIP entry name for a node: the relative path under the archive root,
-/// prefixed with the root's own base name (empty-base handling matches the
-/// pre-shared-walker behaviour). Both sides are normalized so a root path that
-/// ends in `/` (or a rel that starts with one) never produces a `//` in the
-/// entry name — some extractors (Windows, busybox unzip) reject those.
+/// The ZIP entry name for a node: sanitized relative path under the archive
+/// root, prefixed with the root's own base name. Strips leading `/`,
+/// backslashes, empty segments, `.` and `..` components so crafted paths or
+/// remote filenames can never produce Zip Slip (`../`) or absolute entry paths.
 fn zip_name(base: &str, rel: &str) -> String {
-    let base = base.trim_end_matches('/');
-    let rel = rel.trim_start_matches('/');
-    if rel.is_empty() {
-        base.to_string()
-    } else if base.is_empty() {
-        rel.to_string()
-    } else {
-        format!("{base}/{rel}")
+    let mut parts = Vec::new();
+    for raw in [base, rel] {
+        for seg in raw.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') {
+                continue;
+            }
+            parts.push(seg);
+        }
     }
+    parts.join("/")
 }
 
 /// Days since 1970-01-01 -> (year, month, day) (Howard Hinnant's algorithm).
@@ -632,10 +641,13 @@ pub fn archive_local_stream(
                 return Ok(());
             }
             let entry_name = zip_name(&base, &rel_str);
+            if entry_name.is_empty() {
+                return Ok(());
+            }
             let (dos_time, dos_date) = dos_datetime(unix_secs(meta.modified().ok()));
             if meta.is_dir() {
                 zip.add_dir(&entry_name, dos_time, dos_date)?;
-            } else {
+            } else if meta.is_file() {
                 let mut file =
                     std::fs::File::open(fs_path).with_context(|| format!("open {fs_path:?}"))?;
                 let mut entry = zip.begin_file(entry_name.to_string(), dos_time, dos_date)?;
@@ -704,6 +716,9 @@ pub async fn archive_remote_stream(
             let is_dir = node.is_dir;
             let size = node.size;
             Box::pin(async move {
+                if entry_name.is_empty() {
+                    return Ok(());
+                }
                 if is_dir {
                     if !(self.flat && is_root) {
                         self.zip.add_dir(&entry_name, dos_time, dos_date)?;

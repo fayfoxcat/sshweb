@@ -14,6 +14,7 @@
 
 mod history;
 mod sftp_ops;
+mod upload;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,10 +23,11 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
-use sftp_ops::{RemoteUploadManager, WriteOp, MAX_UPLOAD_WINDOW_PIECES};
+use sftp_ops::WriteOp;
 use sshweb_core::{IdCounter, Sid};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+use upload::{RemoteUploadManager, MAX_UPLOAD_WINDOW_PIECES};
 
 use crate::config::ConfigStore;
 use crate::runner::{shell_task, ssh_task, ShellData};
@@ -201,6 +203,23 @@ fn redact_credentials(server: &ServerConfig) -> ServerConfig {
     s
 }
 
+/// Maximum number of headless SFTP shells allowed inside a single session
+/// (keeps headless shells from exhausting the visible terminal slots).
+const MAX_HEADLESS_SHELLS: usize = 32;
+
+/// Maximum concurrent HTTP file downloads / streaming ZIP archives per session.
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+
+/// Target filesystem for a shell: local host or remote SSH server.
+///
+/// Kept distinct from `Option::None` (shell does not exist / was closed) so a
+/// racing or invalid `Sid` can never silently fall back to operating on the
+/// local host filesystem.
+pub(crate) enum ShellTarget {
+    Local,
+    Remote(ServerConfig, SftpPool),
+}
+
 /// Which server the nav bar stats for a shell should come from.
 pub enum ShellStats {
     /// Plain `/api/stats` (the machine running sshweb-server): local shells.
@@ -252,6 +271,10 @@ pub struct Session {
     /// loop, but nothing else limits them, and an authenticated client can
     /// send them faster than they complete.
     pub(crate) ops: Arc<tokio::sync::Semaphore>,
+
+    /// Bounds concurrent HTTP downloads and streaming ZIP archives per session
+    /// without starving interactive SFTP operations in `ops`.
+    pub(crate) downloads: Arc<tokio::sync::Semaphore>,
 
     /// The active (visible) shell tab, replayed on attach so a refresh restores
     /// it.
@@ -371,10 +394,10 @@ impl Session {
     /// write lock so a concurrent `sftpConnect` cannot create a second headless
     /// shell (two SSH/SFTP connections) for the same host (已知坑 24/65).
     ///
-    /// Returns only the sid: a headless shell has no runner task, so its input
-    /// receiver is dropped immediately (the channel then rejects input, which
-    /// is exactly the documented behavior).
-    fn insert_headless_shell_checked(&self, server: ServerConfig) -> Sid {
+    /// Enforces both `MAX_HEADLESS_SHELLS` and `MAX_SHELLS_PER_SESSION` so
+    /// headless SFTP targets cannot grow unboundedly or crowd out terminal
+    /// tabs.
+    fn insert_headless_shell_checked(&self, server: ServerConfig) -> Result<Sid> {
         let mut shells = self.shells.write();
         if let Some((id, _)) = shells.iter().find(|(_, shell)| {
             shell.hidden
@@ -383,11 +406,15 @@ impl Session {
                     .as_ref()
                     .is_some_and(|cfg| same_target(cfg, &server))
         }) {
-            return *id;
+            return Ok(*id);
+        }
+        let headless_count = shells.iter().filter(|(_, s)| s.hidden).count();
+        if headless_count >= MAX_HEADLESS_SHELLS || shells.len() >= MAX_SHELLS_PER_SESSION {
+            bail!("SFTP 连接数量已达上限（{MAX_HEADLESS_SHELLS}）");
         }
         let (id, _input_rx) =
             self.push_shell_locked(&mut shells, Some(server), true, None, String::new());
-        id
+        Ok(id)
     }
 
     /// Register a shell entry without any cap / dedupe check.
@@ -429,6 +456,7 @@ impl Session {
             ops: Arc::new(tokio::sync::Semaphore::new(
                 crate::web::socket::MAX_CONCURRENT_OPS,
             )),
+            downloads: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             active: RwLock::new(None),
             write_queue: write_tx,
             shutdown: Shutdown::new(),
@@ -467,7 +495,9 @@ impl Session {
                             break;
                         }
                         outcome = remote_uploads.poll_front(), if has_pending => {
-                            remote_uploads.complete_front(&worker, outcome).await;
+                            if let Some(failed_key) = remote_uploads.complete_front(&worker, outcome).await {
+                                uploading.remove(&failed_key);
+                            }
                         }
                         op = write_rx.recv(), if can_accept => {
                             let Some(op) = op else {
@@ -507,20 +537,28 @@ impl Session {
                             match op {
                                 WriteOp::WriteAt(id, path, offset, data) => {
                                     match worker.shell_target(id) {
-                                        Some((server, pool)) => {
-                                            remote_uploads
+                                        Some(ShellTarget::Remote(server, pool)) => {
+                                            if !remote_uploads
                                                 .submit_write_at(
                                                     &worker, id, path, offset, data, server, pool,
                                                 )
-                                                .await;
+                                                .await
+                                            {
+                                                uploading.remove(&key);
+                                            }
                                         }
-                                        None => {
+                                        Some(ShellTarget::Local) => {
                                             if let Err(err) = worker
                                                 .sftp_write_at_local_impl(id, path.clone(), offset, data)
                                                 .await
                                             {
+                                                uploading.remove(&key);
                                                 worker.error(format!("写入失败（{path}）：{err:#}"));
                                             }
+                                        }
+                                        None => {
+                                            uploading.remove(&key);
+                                            worker.error(format!("写入失败（{path}）：终端不存在"));
                                         }
                                     }
                                 }
@@ -557,7 +595,10 @@ impl Session {
                             }
                         }
                         _ = idle_tick.tick() => {
-                            remote_uploads.evict_idle().await;
+                            for evicted in remote_uploads.evict_idle().await {
+                                uploading.remove(&evicted);
+                            }
+                            uploading.retain(|(sid, _)| worker.has_shell(*sid));
                         }
                     }
                 }
@@ -919,10 +960,10 @@ impl Session {
     /// for the same target must not produce two headless shells — that would
     /// mean two SSH/SFTP connections and two file-manager identities for one
     /// server (已知坑 24/65).
-    pub fn connect_sftp_shell(&self, server: ServerConfig) -> Sid {
-        let id = self.insert_headless_shell_checked(server);
+    pub fn connect_sftp_shell(&self, server: ServerConfig) -> Result<Sid> {
+        let id = self.insert_headless_shell_checked(server)?;
         self.send(WsServer::SftpShell(id));
-        id
+        Ok(id)
     }
 
     /// Remove a shell from the session.
@@ -1035,43 +1076,35 @@ impl Session {
     /// `runner.rs::feed_prompt_cwd`) — zero injection, no terminal noise — and
     /// replies via [`Self::report_pwd`] with the *real* directory the user is
     /// `cd`'d into.
-    pub fn pwd_request(self: &Arc<Self>, id: Sid) {
-        let server = self.with_shell(id, |shell| shell.server.clone()).flatten();
-        if server.is_some() {
+    pub async fn pwd_request(self: &Arc<Self>, id: Sid) {
+        let Some(target) = self.shell_target(id) else {
+            self.send(WsServer::Pwd(id, String::new()));
+            return;
+        };
+        if matches!(target, ShellTarget::Remote(..)) {
             // Remote shell: ask the runner to reply with the prompt-parsed cwd.
             self.with_shell(id, |shell| {
                 shell.input_tx.try_send(ShellData::PwdRequest).ok();
             });
             return;
         }
-        // Local shell: read /proc/<pid>/cwd for the live directory.
-        //
-        // The read is a filesystem access and must not run on the caller's
-        // thread: `pwd_request` is invoked straight from the per-connection
-        // WebSocket message loop (已知坑 11/12 — a blocked message loop stalls
-        // every other message of that socket). The reply is therefore
-        // published from a detached task, and **always** sent — an empty path
-        // is the documented "could not determine" answer the frontend turns
-        // into `file.toastLocatedFail`, whereas a missing reply would leave the
-        // waiters (drag-drop upload, locate button) waiting for their timeout.
+        // Local shell: read /proc/<pid>/cwd for the live directory (runs inside
+        // `spawn_op`, off the WebSocket message loop).
         let pid = self.with_shell(id, |shell| shell.pid).flatten();
-        let session = Arc::clone(self);
-        tokio::spawn(async move {
-            let path = match pid {
-                Some(pid) => {
-                    let target = format!("/proc/{pid}/cwd");
-                    match tokio::fs::read_link(&target).await {
-                        Ok(path) => path.to_string_lossy().into_owned(),
-                        Err(err) => {
-                            tracing::debug!(%id, pid, %err, "cannot read the shell's cwd");
-                            String::new()
-                        }
+        let path = match pid {
+            Some(pid) => {
+                let target = format!("/proc/{pid}/cwd");
+                match tokio::fs::read_link(&target).await {
+                    Ok(path) => path.to_string_lossy().into_owned(),
+                    Err(err) => {
+                        tracing::debug!(%id, pid, %err, "cannot read the shell's cwd");
+                        String::new()
                     }
                 }
-                None => String::new(),
-            };
-            session.send(WsServer::Pwd(id, path));
-        });
+            }
+            None => String::new(),
+        };
+        self.send(WsServer::Pwd(id, path));
     }
 
     /// Announce a shell's current working directory (parsed from the prompt by
@@ -1086,12 +1119,13 @@ impl Session {
         let session = Arc::clone(self);
         tokio::spawn(async move {
             let home = match session.shell_target(id) {
-                Some((server, pool)) => pool
-                    .client_probe(&server)
-                    .await
-                    .map(|(_, home, _)| home)
-                    .unwrap_or_default(),
-                None => String::new(),
+                Some(ShellTarget::Remote(server, pool)) => {
+                    Self::remote_timeout(&pool, pool.client_probe(&server))
+                        .await
+                        .map(|(_, home, _)| home)
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
             };
             let resolved = if home.is_empty() {
                 String::new()
@@ -1141,12 +1175,13 @@ impl Session {
         self.shutdown.wait().await
     }
 
-    /// Look up the server config (and SFTP pool) for a shell, if any.
-    fn shell_target(&self, id: Sid) -> Option<(ServerConfig, SftpPool)> {
-        self.with_shell(id, |shell| {
-            shell.server.clone().map(|s| (s, shell.sftp.clone()))
+    /// Look up the filesystem target for a shell: `None` means the shell does
+    /// not exist (closed or invalid `Sid`), distinct from `Some(Local)`.
+    pub(crate) fn shell_target(&self, id: Sid) -> Option<ShellTarget> {
+        self.with_shell(id, |shell| match shell.server.clone() {
+            Some(server) => ShellTarget::Remote(server, shell.sftp.clone()),
+            None => ShellTarget::Local,
         })
-        .flatten()
     }
 
     /// Whether a shell with this id is still registered.
@@ -1442,21 +1477,26 @@ mod tests {
     #[tokio::test]
     async fn headless_shells_are_deduplicated_atomically() {
         let session = test_session();
-        let first = session.insert_headless_shell_checked(remote_config());
+        let first = session
+            .insert_headless_shell_checked(remote_config())
+            .unwrap();
         // A concurrent second call (same host/port/user) reuses it — even with
         // different display details.
         let mut same_target = remote_config();
         same_target.name = "renamed".into();
-        let second = session.insert_headless_shell_checked(same_target);
+        let second = session.insert_headless_shell_checked(same_target).unwrap();
         assert_eq!(first, second, "same target must reuse the headless shell");
         assert_eq!(session.shells.read().len(), 1);
 
         // A different target gets its own headless shell.
         let mut other = remote_config();
         other.port = 2222;
-        let third = session.insert_headless_shell_checked(other);
+        let third = session.insert_headless_shell_checked(other).unwrap();
         assert_ne!(first, third);
         assert_eq!(session.shells.read().len(), 2);
+
+        // Unknown sid must return None, never silently fall back to Local.
+        assert!(session.shell_target(Sid(9999)).is_none());
     }
 
     /// Drain every message currently queued on a subscriber channel.

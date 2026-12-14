@@ -261,7 +261,9 @@ export function createSessionRuntime(env: RuntimeEnv) {
         return;
       }
       if (message.headlessShells) {
-        // Reconnect replay: restore the headless SFTP targets.
+        // Reconnect replay: replace the headless SFTP table so closed/stale
+        // entries (and their cached credentials) are not retained across sessions.
+        state.update((s) => ({ ...s, headlessShells: {} }));
         for (const [sid, cfg] of message.headlessShells) {
           registerHeadlessShell(sid, mergeReplayConfig(cfg));
         }
@@ -420,11 +422,23 @@ export function createSessionRuntime(env: RuntimeEnv) {
           shellServers[shellId] = server;
           if (server) pendingConnects.set(shellId, server.name);
         }
+        // Prune closed shells so tab metadata and plaintext server credentials
+        // are released as soon as a terminal closes.
+        const keepIds = new Set(newIds);
+        for (const key of Object.keys(baseTitles)) {
+          if (!keepIds.has(Number(key))) delete baseTitles[Number(key)];
+        }
+        for (const key of Object.keys(numbers)) {
+          if (!keepIds.has(Number(key))) delete numbers[Number(key)];
+        }
+        for (const key of Object.keys(shellServers)) {
+          if (!keepIds.has(Number(key))) delete shellServers[Number(key)];
+        }
         // A pending server connection whose shell vanished before producing
         // any output failed — the server's `error` message reports it, so just
         // forget the success toast.
         for (const sid of [...pendingConnects.keys()]) {
-          if (!newIds.includes(sid)) pendingConnects.delete(sid);
+          if (!keepIds.has(sid)) pendingConnects.delete(sid);
         }
         let activeId = s.activeId;
         if (added.length > 0) {

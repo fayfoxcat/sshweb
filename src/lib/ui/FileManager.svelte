@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { createEventDispatcher, onMount } from "svelte";
+  import { createEventDispatcher, onDestroy, onMount } from "svelte";
+  import { cubicOut } from "svelte/easing";
+  import { fly, slide } from "svelte/transition";
   import {
     FolderIcon,
     LocateIcon,
@@ -164,6 +166,7 @@
 
   function applyBrowse(key: string, sid: number, targetPath: string) {
     const serverChanged = currentKey !== key;
+    navDir = "fade";
     viewShellId = sid;
     currentKey = key;
     path = targetPath;
@@ -372,6 +375,15 @@
     requestPwd();
   }
 
+  /** Direction of the latest directory transition ("in" = deeper/forward,
+   *  "out" = parent/back, "fade" = jump/locate/server switch). */
+  let navDir = $state<"in" | "out" | "fade">("fade");
+  /** Incremented only when `applyListing` delivers a *different* shell/path
+   *  than what is currently rendered, so in-place refreshes after rename/delete
+   *  do not replay the slide animation or reset scroll position. */
+  let listEpoch = $state(0);
+  let renderedLocation = "";
+
   function refresh() {
     if (!srocket || viewShellId === null) return;
     loading = true;
@@ -379,31 +391,43 @@
     srocket.send({ sftpList: [viewShellId, path] });
   }
 
-  function navigateTo(newPath: string, pushTo: "history" | "forward") {
-    if (pushTo === "history") history.push(path);
-    else forward.push(path);
+  const MAX_NAV_HISTORY = 200;
+
+  function navigateTo(
+    newPath: string,
+    pushTo: "history" | "forward",
+    dir: "in" | "out" | "fade" = "fade",
+  ) {
+    if (pushTo === "history") {
+      history.push(path);
+      if (history.length > MAX_NAV_HISTORY) history.shift();
+    } else {
+      forward.push(path);
+      if (forward.length > MAX_NAV_HISTORY) forward.shift();
+    }
+    navDir = dir;
     path = newPath;
     clearViewState();
     refresh();
   }
 
   function enterDir(name: string) {
-    navigateTo(join(path, name), "history");
+    navigateTo(join(path, name), "history", "in");
   }
 
   function goUp() {
     if (path === "/") return;
-    navigateTo(parentOf(path), "history");
+    navigateTo(parentOf(path), "history", "out");
   }
 
   function goBack() {
     if (history.length === 0) return;
-    navigateTo(history.pop()!, "forward");
+    navigateTo(history.pop()!, "forward", "out");
   }
 
   function goForward() {
     if (forward.length === 0) return;
-    navigateTo(forward.pop()!, "history");
+    navigateTo(forward.pop()!, "history", "in");
   }
 
   function onMouseNav(event: MouseEvent) {
@@ -1143,10 +1167,17 @@
     truncated: boolean,
     listPath: string,
   ) {
+    const loc = `${viewShellId ?? -1}:${listPath}`;
+    const moved = renderedLocation !== "" && renderedLocation !== loc;
+    renderedLocation = loc;
     entries = sortEntries(list);
     listTruncated = truncated;
     loading = false;
     focusIndex = -1;
+    if (moved) {
+      listEpoch += 1;
+      if (listEl) listEl.scrollTop = 0;
+    }
     if (pendingList && pendingList.path === listPath) {
       resolvePendingList(list);
     }
@@ -1326,6 +1357,12 @@
     hoverEntry = null;
   }
 
+  onDestroy(() => {
+    clearLocateTimer();
+    hideHover();
+    resolvePendingList();
+  });
+
   function onSidebarDragEnter(event: DragEvent) {
     if (event.dataTransfer?.types?.includes("Files")) {
       event.preventDefault();
@@ -1363,14 +1400,16 @@
   <FilePathBar
     bind:this={pathBar}
     {path}
+    {loading}
     onRefresh={refresh}
-    onNavigate={(target) => navigateTo(target, "history")}
+    onNavigate={(target) => navigateTo(target, "history", "fade")}
     onRequestSuggest={sendSuggestRequest}
   />
 
   {#if moveCopyBatch?.kind === "copy" && copyBytesTotal > 0}
     <div
       class="flex h-6 items-center gap-2 border-b border-indigo-900/40 bg-indigo-900/10 px-3 text-[11px] text-indigo-300"
+      transition:slide={{ duration: 150, easing: cubicOut }}
     >
       <span>{t($lang, "file.copyProgressLabel")}</span>
       <span class="ml-auto font-mono">{formatSize(copyBytesTotal)}</span>
@@ -1427,6 +1466,7 @@
     <div
       class="border-b border-amber-900/40 bg-amber-900/20 px-3 py-1 text-[10px] text-amber-300"
       title={t($lang, "file.truncated")}
+      transition:slide={{ duration: 150, easing: cubicOut }}
     >
       {t($lang, "file.truncated")}
     </div>
@@ -1458,6 +1498,7 @@
       <div class="pointer-events-none sticky top-0 z-20 h-0">
         <div
           class="mx-2 mt-1 rounded-md border-2 border-dashed border-indigo-400/80 bg-indigo-500/15 px-3 py-1.5 text-center text-xs text-indigo-200 backdrop-blur-sm"
+          transition:fly={{ y: -6, duration: 140, easing: cubicOut }}
         >
           {t($lang, "file.titleUploadMenu")}
         </div>
@@ -1469,115 +1510,122 @@
         {t($lang, "file.loading")}
       </div>
     {/if}
-    {#if path !== "/"}
-      <div
-        class="flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm text-zinc-400 transition-colors hover:bg-zinc-800 {dropUpActive
-          ? 'bg-indigo-600/40 shadow-[inset_3px_0_0_0_#818cf8]'
-          : ''}"
-        role="button"
-        tabindex="-1"
-        ondblclick={goUp}
-        onkeydown={noop}
-        use:droppable={{
-          onDragOver: onUpRowDragOver,
-          onDrop: onUpRowDrop,
-          onDragLeave: onUpRowDragLeave,
-        }}
-        title={t($lang, "file.upDir")}
-      >
-        <FolderIcon size="16" class="shrink-0 text-amber-400" />
-        <span class="flex-1 truncate font-mono">...</span>
-      </div>
-    {/if}
-
-    {#each visibleEntries as entry, idx (entry.name)}
-      {@const type = fileType(entry.name)}
-      {@const isDragged = dragSourceNames.includes(entry.name)}
-      <div
-        data-idx={idx}
-        role="option"
-        tabindex="-1"
-        aria-selected={selected.has(entry.name)}
-        draggable="true"
-        class="group flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm transition-all duration-150 {selected.has(
-          entry.name,
-        )
-          ? 'bg-[#2A4371] text-zinc-100 shadow-[inset_3px_0_0_0_#60a5fa]'
-          : 'text-zinc-300 hover:bg-zinc-800'} {dropTargetName === entry.name
-          ? 'bg-sky-600/40 shadow-[inset_3px_0_0_0_#7dd3fc]'
-          : ''} {isDragged ? 'opacity-40' : ''}"
-        onkeydown={noop}
-        use:draggable={{
-          key: entry.name,
-          onStart: onEntryDragStart,
-          onEnd: onEntryDragEnd,
-        }}
-        use:droppable={{
-          onDragOver: (event) => onDropTargetDragOver(entry, event),
-          onDrop: (event) => onDropTargetDrop(entry, event),
-          onDragLeave: onDropTargetDragLeave,
-        }}
-        onclick={(event) => {
-          if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
-          else if (event.shiftKey) rangeSelect(entry.name);
-          else selectOnly(entry.name);
-        }}
-        oncontextmenu={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
-          else if (event.shiftKey) rangeSelect(entry.name);
-          else if (!isSelected(entry.name)) selectOnly(entry.name);
-          ctxEntry = entry;
-          openCtxMenu(event);
-        }}
-        ondblclick={() => {
-          if (entry.isDir) enterDir(entry.name);
-          else openEditor(entry);
-        }}
-        onmousemove={(e) => showHover(e, entry)}
-        onmouseleave={hideHover}
-      >
-        {#if entry.isDir}
-          <FolderIcon size="16" class="shrink-0 text-amber-400" />
-        {:else}
-          {@const Icon = type.icon}
-          <Icon size="16" class={`shrink-0 ${type.color}`} />
-        {/if}
-
-        {#if renamingName === entry.name}
-          <input
-            bind:this={renameInput}
-            bind:value={renameValue}
-            class="flex-1 rounded border border-indigo-500 bg-zinc-900 px-1 py-0.5 text-sm text-zinc-100 outline-none"
-            use:enterEscape={{
-              onEnter: commitRename,
-              onEscape: cancelRename,
-              stopPropagation: true,
+    {#key listEpoch}
+      <div class="fm-dir-{navDir}">
+        {#if path !== "/"}
+          <div
+            class="flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm text-zinc-400 transition-colors hover:bg-zinc-800 {dropUpActive
+              ? 'bg-indigo-600/40 shadow-[inset_3px_0_0_0_#818cf8]'
+              : ''}"
+            role="button"
+            tabindex="-1"
+            ondblclick={goUp}
+            onkeydown={noop}
+            use:droppable={{
+              onDragOver: onUpRowDragOver,
+              onDrop: onUpRowDrop,
+              onDragLeave: onUpRowDragLeave,
             }}
-            onclick={(event) => event.stopPropagation()}
-            onblur={commitRename}
-          />
-        {:else}
-          <span
-            class="min-w-0 flex-1 truncate"
-            class:text-sky-300={entry.isLink}
+            title={t($lang, "file.upDir")}
           >
-            {entry.name}
-          </span>
+            <FolderIcon size="16" class="shrink-0 text-amber-400" />
+            <span class="flex-1 truncate font-mono">...</span>
+          </div>
         {/if}
 
-        <span
-          class="fm-mode w-16 shrink-0 ml-1.5 font-mono text-[10px] text-zinc-600"
-        >
-          {formatMode(entry.mode)}
-        </span>
+        {#each visibleEntries as entry, idx (entry.name)}
+          {@const type = fileType(entry.name)}
+          {@const isDragged = dragSourceNames.includes(entry.name)}
+          <div
+            data-idx={idx}
+            role="option"
+            tabindex="-1"
+            aria-selected={selected.has(entry.name)}
+            draggable="true"
+            class="group flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm transition-all duration-150 {selected.has(
+              entry.name,
+            )
+              ? 'bg-[#2A4371] text-zinc-100 shadow-[inset_3px_0_0_0_#60a5fa]'
+              : 'text-zinc-300 hover:bg-zinc-800'} {dropTargetName ===
+            entry.name
+              ? 'bg-sky-600/40 shadow-[inset_3px_0_0_0_#7dd3fc]'
+              : ''} {isDragged ? 'opacity-40' : ''}"
+            onkeydown={noop}
+            use:draggable={{
+              key: entry.name,
+              onStart: onEntryDragStart,
+              onEnd: onEntryDragEnd,
+            }}
+            use:droppable={{
+              onDragOver: (event) => onDropTargetDragOver(entry, event),
+              onDrop: (event) => onDropTargetDrop(entry, event),
+              onDragLeave: onDropTargetDragLeave,
+            }}
+            onclick={(event) => {
+              if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
+              else if (event.shiftKey) rangeSelect(entry.name);
+              else selectOnly(entry.name);
+            }}
+            oncontextmenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
+              else if (event.shiftKey) rangeSelect(entry.name);
+              else if (!isSelected(entry.name)) selectOnly(entry.name);
+              ctxEntry = entry;
+              openCtxMenu(event);
+            }}
+            ondblclick={() => {
+              if (entry.isDir) enterDir(entry.name);
+              else openEditor(entry);
+            }}
+            onmousemove={(e) => showHover(e, entry)}
+            onmouseleave={hideHover}
+          >
+            {#if entry.isDir}
+              <FolderIcon size="16" class="shrink-0 text-amber-400" />
+            {:else}
+              {@const Icon = type.icon}
+              <Icon size="16" class={`shrink-0 ${type.color}`} />
+            {/if}
 
-        <span class="fm-size w-20 shrink-0 text-right text-xs text-zinc-500">
-          {entry.isDir ? "" : formatSize(entry.size)}
-        </span>
+            {#if renamingName === entry.name}
+              <input
+                bind:this={renameInput}
+                bind:value={renameValue}
+                class="flex-1 rounded border border-indigo-500 bg-zinc-900 px-1 py-0.5 text-sm text-zinc-100 outline-none"
+                use:enterEscape={{
+                  onEnter: commitRename,
+                  onEscape: cancelRename,
+                  stopPropagation: true,
+                }}
+                onclick={(event) => event.stopPropagation()}
+                onblur={commitRename}
+              />
+            {:else}
+              <span
+                class="min-w-0 flex-1 truncate"
+                class:text-sky-300={entry.isLink}
+              >
+                {entry.name}
+              </span>
+            {/if}
+
+            <span
+              class="fm-mode w-16 shrink-0 ml-1.5 font-mono text-[10px] text-zinc-600"
+            >
+              {formatMode(entry.mode)}
+            </span>
+
+            <span
+              class="fm-size w-20 shrink-0 text-right text-xs text-zinc-500"
+            >
+              {entry.isDir ? "" : formatSize(entry.size)}
+            </span>
+          </div>
+        {/each}
       </div>
-    {/each}
+    {/key}
   </div>
 
   {#if hoverEntry}
@@ -1696,5 +1744,50 @@
     .fm-size {
       display: none;
     }
+  }
+
+  @keyframes fm-dir-in {
+    from {
+      opacity: 0;
+      transform: translateX(14px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes fm-dir-out {
+    from {
+      opacity: 0;
+      transform: translateX(-14px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes fm-dir-fade {
+    from {
+      opacity: 0;
+      transform: translateY(5px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  .fm-dir-in {
+    animation: fm-dir-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .fm-dir-out {
+    animation: fm-dir-out 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .fm-dir-fade {
+    animation: fm-dir-fade 150ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 </style>

@@ -4,8 +4,10 @@
 
 - **多标签页终端**(可拖拽排序,刷新/断网重连同 key 回到同一会话)
 - 连接**远程 SSH 服务器**(密码 / 密钥认证,支持 HTTP/SOCKS5 代理与跳板机链)
-- 内置**文件管理**(SFTP / 服务端本地),带语法高亮编辑器(编码转换 / 行 diff)、拖放上传下载
-- 顶部**服务器状态栏**(CPU / 内存 / 上/下行速率 / 时间)
+- 内置**文件管理**(SFTP / 服务端本地),带语法高亮编辑器(编码转换 / 行 diff)、路径补全、拖放/粘贴上传下载
+- **命令片段与历史命令**侧栏(加密持久化常用命令,可搜索并一键键入当前终端)
+- **36 套终端配色**(经典深色 / 现代深色 / 浅色)、可调字号与命令时间戳叠层
+- 顶部**服务器状态栏**(CPU / 内存 / 上/下行速率 / 连接质量灯 / 时间)
 - 可选 **SOCKS5 入站隧道**(把远程内网服务映射到本机端口)
 - 前后端打进**单个可执行文件**(`rust-embed` 内嵌前端),运行时无额外依赖
 
@@ -17,7 +19,7 @@
 
 ## 构建
 
-要求:[Rust 1.97+](https://rust-lang.org/)(`rustfmt` 需 nightly)、[Node v22](https://nodejs.org/)。
+要求:[Rust](https://rust-lang.org/)(stable;`rustfmt` 与可选极简静态构建需 nightly)、[Node v22](https://nodejs.org/)。
 
 ```bash
 # 1. 构建前端(产出 build/,编译时嵌入二进制)
@@ -34,6 +36,12 @@ cargo build --release --bin sshweb
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl --bin sshweb
 # 产出全静态二进制,无任何 glibc 依赖,可拷到任意 Linux
+
+# 极简体积版(可选,CI 发布默认使用):nightly -Z build-std 裁剪标准库与 .eh_frame,配合 UPX 可压至 ~2 MiB
+RUSTFLAGS="-Z unstable-options -C panic=immediate-abort -C force-unwind-tables=no" \
+  cargo +nightly-2026-08-18 build --release --target x86_64-unknown-linux-musl \
+  -Z build-std=std,panic_abort --bin sshweb
+upx --best --lzma target/x86_64-unknown-linux-musl/release/sshweb
 ```
 
 ## 运行
@@ -85,8 +93,8 @@ npm run dev        # http://localhost:5173
 校验:
 
 ```bash
-cargo +nightly fmt --check && cargo check --workspace && cargo test --workspace
-npm run check && npm run lint && npm run build
+cargo +nightly-2026-08-18 fmt --check && cargo check --workspace && cargo test --workspace
+npm run check && npx prettier --check --end-of-line auto . && npm run build
 ```
 
 ## 部署

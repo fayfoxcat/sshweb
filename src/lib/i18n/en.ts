@@ -41,6 +41,9 @@ const en = {
   "settings.languageHint": "UI language; applies immediately.",
   "settings.theme": "Color scheme",
   "settings.themeHint": "Text color theme of the terminal.",
+  "settings.themeGroupClassic": "Classic Dark",
+  "settings.themeGroupModern": "Modern Dark",
+  "settings.themeGroupLight": "Light",
   "settings.scrollback": "Scrollback lines",
   "settings.scrollbackHint":
     "Lines of previous text shown in the terminal window.",

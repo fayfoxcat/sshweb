@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { cubicOut } from "svelte/easing";
+  import { fly } from "svelte/transition";
   import {
     ChevronRightIcon,
     ClipboardIcon,
@@ -117,6 +119,7 @@
 <div
   class="fixed z-[90] w-52 rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
   class:invisible={!placed}
+  class:ctx-pop={Boolean(placed)}
   bind:this={el}
   style:left={`${placed?.left ?? x}px`}
   style:top={`${placed?.top ?? y}px`}
@@ -146,6 +149,11 @@
         class="absolute top-0 z-[95] w-44 rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl {flipFlyout
           ? 'right-full'
           : 'left-full'}"
+        transition:fly={{
+          x: flipFlyout ? 4 : -4,
+          duration: 110,
+          easing: cubicOut,
+        }}
         onmouseleave={() => (newSubmenuOpen = false)}
       >
         <button
@@ -192,6 +200,11 @@
         class="absolute top-0 z-[95] w-48 rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl {flipFlyout
           ? 'right-full'
           : 'left-full'}"
+        transition:fly={{
+          x: flipFlyout ? 4 : -4,
+          duration: 110,
+          easing: cubicOut,
+        }}
         onmouseleave={() => (uploadSubmenuOpen = false)}
       >
         <button
@@ -293,3 +306,20 @@
     <span>{t($lang, "file.menuSshInDir")}</span>
   </button>
 </div>
+
+<style>
+  @keyframes ctx-pop {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  .ctx-pop {
+    transform-origin: top left;
+    animation: ctx-pop 110ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+</style>

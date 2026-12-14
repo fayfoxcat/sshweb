@@ -49,7 +49,13 @@
   import { uuid } from "./uuid";
   import themes from "./ui/themes";
   import { applyPreviewOrder, createReorderDnd, droppable } from "./ui/dnd";
-  import { collectDropFiles, startUpload, type DropPayload } from "./upload";
+  import {
+    abortAllUploads,
+    abortUploadsForShell,
+    collectDropFiles,
+    startUpload,
+    type DropPayload,
+  } from "./upload";
   import Tab from "./ui/Tab.svelte";
   import XTerm from "./ui/XTerm.svelte";
   import Editor from "./ui/Editor.svelte";
@@ -369,20 +375,23 @@
   $effect(() => {
     const open = new Set(shells.map(([sid]) => sid));
     for (const sid of Object.keys(recordedShells)) {
-      if (!open.has(Number(sid))) {
-        clearSessionCommands(Number(sid));
-        decoders.release(Number(sid));
-        linkQuality.forget(Number(sid));
-        delete recordedShells[Number(sid)];
-        delete termRefs[Number(sid)];
+      const closedSid = Number(sid);
+      if (!open.has(closedSid)) {
+        clearSessionCommands(closedSid);
+        snippetPanel?.forgetShell(closedSid);
+        abortUploadsForShell(closedSid);
+        decoders.release(closedSid);
+        linkQuality.forget(closedSid);
+        delete recordedShells[closedSid];
+        delete termRefs[closedSid];
         // The bound writer closure keeps the (disposed) xterm alive, and the
         // lock only exists to serialize writes into that terminal. A chunk that
         // arrives for this sid afterwards is dropped by `onChunks`.
-        delete writers[Number(sid)];
-        delete locks[Number(sid)];
+        delete writers[closedSid];
+        delete locks[closedSid];
         // Requests that can no longer be answered: a drop-upload waiting for
         // the shell's `pwd`, and editor reads whose `sftpData` will never come.
-        pendingPwdUploads.delete(Number(sid));
+        pendingPwdUploads.delete(closedSid);
         for (const key of [...pendingReads]) {
           if (key.startsWith(`${sid}:`)) pendingReads.delete(key);
         }
@@ -421,7 +430,7 @@
 
   onMount(() => {
     let sessionKey = sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (!sessionKey) {
+    if (!sessionKey || !/^[A-Za-z0-9_-]{8,128}$/.test(sessionKey)) {
       sessionKey = uuid();
       sessionStorage.setItem(SESSION_STORAGE_KEY, sessionKey);
     }
@@ -429,42 +438,46 @@
     // browser's scheduling, not the link — the probe skips them (see
     // `latency.ts`) until the tab is visible again.
     document.addEventListener("visibilitychange", onVisibilityChange);
-    srocket = new Srocket<WsServer, WsClient>(`/api/s/${sessionKey}`, {
-      onMessage(message) {
-        rt.dispatch(message);
-      },
-      onConnect() {
-        connected = true;
-      },
-      onDisconnect() {
-        connected = false;
-        replaySettled = false;
-        probeAuthAfterDisconnect();
-        // Every shell's stream is interrupted: flush and drop its decoder so
-        // the next connection starts on a fresh byte boundary instead of
-        // finishing a character that belongs to the old stream.
-        decoders.releaseAll();
-        for (const write of Object.values(writers)) {
-          if (write) write("\x1b[2J\x1b[3J\x1b[H");
-        }
-        pendingReads.clear();
-        statsPolling.stop();
-      },
-      onClose(event) {
-        if (event.code === 4404) {
-          exitReason = t($lang, "session.connFailed") + event.reason;
-          // 4404/4500 end the session: no reconnect is attempted (see
-          // `srocket.ts`), so the sockets' decoders will never be needed again.
+    srocket = new Srocket<WsServer, WsClient>(
+      `/api/s/${encodeURIComponent(sessionKey)}`,
+      {
+        onMessage(message) {
+          rt.dispatch(message);
+        },
+        onConnect() {
+          connected = true;
+        },
+        onDisconnect() {
+          connected = false;
+          replaySettled = false;
+          probeAuthAfterDisconnect();
+          // Every shell's stream is interrupted: flush and drop its decoder so
+          // the next connection starts on a fresh byte boundary instead of
+          // finishing a character that belongs to the old stream.
           decoders.releaseAll();
-        } else if (event.code === 4500) {
-          exitReason = t($lang, "session.serverError") + event.reason;
-          decoders.releaseAll();
-        }
+          for (const write of Object.values(writers)) {
+            if (write) write("\x1b[2J\x1b[3J\x1b[H");
+          }
+          pendingReads.clear();
+          statsPolling.stop();
+        },
+        onClose(event) {
+          if (event.code === 4404) {
+            exitReason = t($lang, "session.connFailed") + event.reason;
+            // 4404/4500 end the session: no reconnect is attempted (see
+            // `srocket.ts`), so the sockets' decoders will never be needed again.
+            decoders.releaseAll();
+          } else if (event.code === 4500) {
+            exitReason = t($lang, "session.serverError") + event.reason;
+            decoders.releaseAll();
+          }
+        },
       },
-    });
+    );
   });
 
   onDestroy(() => {
+    abortAllUploads();
     srocket?.dispose();
     statsPolling.stop();
     linkQuality.stop();
@@ -754,10 +767,10 @@
 <main class="flex h-screen flex-col overflow-hidden" style:background={themeBg}>
   <!-- Tab bar -->
   <header
-    class="flex items-center gap-1 border-b border-zinc-800 bg-zinc-900 px-2 py-1.5"
+    class="flex items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-2 py-[0.32rem]"
   >
     <button
-      class="rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       class:bg-zinc-800={serversOpen}
       class:text-zinc-200={serversOpen}
       onclick={() => {
@@ -768,7 +781,7 @@
       <ServerIcon size="18" />
     </button>
     <button
-      class="rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       class:bg-zinc-800={fileManagerOpen}
       class:text-zinc-200={fileManagerOpen}
       onclick={toggleFileManager}
@@ -777,7 +790,7 @@
       <FolderIcon size="18" />
     </button>
     <button
-      class="rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       class:bg-zinc-800={snippetsOpen}
       class:text-zinc-200={snippetsOpen}
       onclick={toggleSnippetPanel}
@@ -786,7 +799,7 @@
       <ScrollTextIcon size="18" />
     </button>
     <button
-      class="rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       onclick={() => (settingsOpen = true)}
       title={t($lang, "session.titleSettings")}
     >
@@ -835,7 +848,7 @@
         </div>
       {/each}
       <button
-        class="shrink-0 rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
+        class="shrink-0 rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
         onclick={handleCreateFollowingActive}
         disabled={!connected}
         title={t($lang, "session.titleNewTerminal")}

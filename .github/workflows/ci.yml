@@ -65,23 +65,38 @@ jobs:
       - name: Build frontend (embedded into binary at compile time)
         run: npm run build
 
-      - name: Install musl static toolchain
+      - name: Install musl static toolchain & UPX
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools upx-ucl
 
+      # Pinned nightly with `rust-src` for `-Z build-std` + `panic=immediate-abort`
+      # + `force-unwind-tables=no` (strips ~630 KiB of `.eh_frame` and builds
+      # `std` under `opt-level="z"` + LTO).
       - uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: stable
+          toolchain: nightly-2026-08-18
           targets: x86_64-unknown-linux-musl
+          components: rust-src
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
 
       # Static musl build — deployable to old-glibc machines (documented path).
       - name: Build static musl binary
-        run:
-          cargo build --release --target x86_64-unknown-linux-musl --bin sshweb
+        env:
+          RUSTFLAGS:
+            "-Z unstable-options -C panic=immediate-abort -C
+            force-unwind-tables=no"
+        run: >-
+          cargo build --release --target x86_64-unknown-linux-musl -Z
+          build-std=std,panic_abort --bin sshweb
+
+      - name: Compress static binary with UPX
+        run: |
+          ls -lh target/x86_64-unknown-linux-musl/release/sshweb
+          upx --best --lzma target/x86_64-unknown-linux-musl/release/sshweb
+          ls -lh target/x86_64-unknown-linux-musl/release/sshweb
 
       - name: Stage release artifacts
         run: |
@@ -91,7 +106,9 @@ jobs:
           ls -l dist/
 
       - name: Smoke test static binary
-        run: ./dist/sshweb-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl version
+        run: |
+          ./dist/sshweb-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl version
+          ./dist/sshweb-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl --help
 
       # The release notes are the annotated tag's message (see 开发记录文档 §三
       # 「发布流程」), so what a release says lives in the tag, not in this file.

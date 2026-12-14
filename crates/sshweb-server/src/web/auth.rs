@@ -52,10 +52,11 @@ fn auth_cookie(token: &str, secure: bool) -> String {
     )
 }
 
-fn cleared_auth_cookie() -> String {
+fn cleared_auth_cookie(secure: bool) -> String {
     format!(
-        "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-        crate::config::cookie_name()
+        "{}=; Path=/; HttpOnly; SameSite=Lax; {}Max-Age=0",
+        crate::config::cookie_name(),
+        if secure { "Secure; " } else { "" },
     )
 }
 
@@ -175,10 +176,11 @@ pub(crate) async fn post_auth_logout(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> Response {
+    let secure = state.config().secure_cookies();
     state.config().logout(cookie_header(&headers));
     Response::builder()
         .status(StatusCode::NO_CONTENT)
-        .header(header::SET_COOKIE, cleared_auth_cookie())
+        .header(header::SET_COOKIE, cleared_auth_cookie(secure))
         .body(Body::empty())
         .expect("valid logout response")
 }
@@ -188,7 +190,7 @@ pub(crate) async fn get_config(
     headers: HeaderMap,
 ) -> Response {
     match state.config().settings(cookie_header(&headers)) {
-        Ok(settings) => Json(settings).into_response(),
+        Ok(settings) => Json(crate::config::PublicSettings::from(&settings)).into_response(),
         Err(err) => config_error_response(err),
     }
 }
@@ -237,7 +239,7 @@ pub(crate) async fn import_config(
             .await
     };
     match result {
-        Ok(Ok(settings)) => Json(settings).into_response(),
+        Ok(Ok(settings)) => Json(crate::config::PublicSettings::from(&settings)).into_response(),
         Ok(Err(err)) => config_error_response(err),
         Err(err) => {
             tracing::warn!(?err, "import-config task failed");

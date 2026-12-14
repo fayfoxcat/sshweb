@@ -63,6 +63,11 @@ pub struct LineBuffer {
     buf: Vec<u8>,
 }
 
+/// Hard cap on an incomplete (no-newline) line buffered in [`LineBuffer`].
+/// Prevents unbounded memory growth and O(N²) re-scanning on `\r`-only
+/// progress bars or hostile non-newline streams.
+const MAX_LINE_BYTES: usize = 8192;
+
 impl LineBuffer {
     /// Construct an empty line buffer.
     pub fn new() -> Self {
@@ -70,13 +75,25 @@ impl LineBuffer {
     }
 
     /// Feed bytes, invoking `on_line` with each complete line *including* its
-    /// trailing newline, in order. A partial final line is kept for the next
-    /// call.
+    /// trailing newline, in order. A partial final line is kept (bounded to
+    /// [`MAX_LINE_BYTES`]) for the next call.
     pub fn feed(&mut self, data: &[u8], mut on_line: impl FnMut(&[u8])) {
         self.buf.extend_from_slice(data);
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
             on_line(&line);
+        }
+        if self.buf.len() > MAX_LINE_BYTES {
+            // Prefer keeping bytes after the last carriage return (fresh
+            // prompt/progress redraw), otherwise retain the trailing window.
+            let keep_from = self
+                .buf
+                .iter()
+                .rposition(|&b| b == b'\r')
+                .map(|p| p + 1)
+                .filter(|&p| self.buf.len() - p <= MAX_LINE_BYTES)
+                .unwrap_or(self.buf.len() - MAX_LINE_BYTES);
+            self.buf.drain(..keep_from);
         }
     }
 

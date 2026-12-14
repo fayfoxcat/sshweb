@@ -433,25 +433,44 @@ pub fn parse_probe(text: &str) -> SystemInfo {
 /// answers with empty output still yields a [`SystemInfo`] (fallback icon, no
 /// arch). Only **stdout** is collected: a shell profile's banner goes to
 /// stderr on some hosts and would otherwise be parsed as data.
+/// Hard cap on stdout collected from [`PROBE_CMD`] (64 KiB) and wall-clock
+/// timeout so a hanging or noisy remote host cannot pin the task or exhaust
+/// memory.
+const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 pub async fn probe_remote(
     handle: &russh::client::Handle<crate::ssh::SshHandler>,
 ) -> Option<SystemInfo> {
     use crate::ssh::ChannelEvent;
 
-    let mut channel = handle.channel_open_session().await.ok()?;
-    channel.exec(true, PROBE_CMD).await.ok()?;
-    let mut output = Vec::new();
-    loop {
-        match channel.wait().await {
-            Some(msg) => match crate::ssh::channel_event(Some(msg)) {
-                ChannelEvent::Data(data) => output.extend_from_slice(&data),
-                ChannelEvent::Closed => break,
-                _ => {}
-            },
-            None => break,
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let mut channel = handle.channel_open_session().await.ok()?;
+        channel.exec(true, PROBE_CMD).await.ok()?;
+        let mut output = Vec::new();
+        loop {
+            match channel.wait().await {
+                Some(msg) => match crate::ssh::channel_event(Some(msg)) {
+                    ChannelEvent::Data(data) => {
+                        let room = MAX_PROBE_OUTPUT_BYTES.saturating_sub(output.len());
+                        if room > 0 {
+                            output.extend_from_slice(&data[..data.len().min(room)]);
+                        }
+                        if output.len() >= MAX_PROBE_OUTPUT_BYTES {
+                            break;
+                        }
+                    }
+                    ChannelEvent::Closed => break,
+                    _ => {}
+                },
+                None => break,
+            }
         }
-    }
-    Some(parse_probe(&String::from_utf8_lossy(&output)))
+        Some(parse_probe(&String::from_utf8_lossy(&output)))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Legacy release files, probed in order. Only the ones that exist are read;

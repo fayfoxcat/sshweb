@@ -117,6 +117,7 @@ export class Srocket<T, U> {
 
   /** Queue a message to send to the server, with "at-most-once" semantics. */
   send(message: U) {
+    if (this.#disposed) return;
     // Dropped before encoding: buffering then throwing the bytes away would
     // only cost CPU (see `isDisposableWhileOffline`).
     if (!this.#connected && isDisposableWhileOffline(message)) return;
@@ -138,11 +139,18 @@ export class Srocket<T, U> {
     this.#stateChange(false);
     this.#disposed = true;
     this.#halted = true;
+    this.#buffer = [];
     if (this.#retryTimer !== null) {
       clearTimeout(this.#retryTimer);
       this.#retryTimer = null;
     }
-    this.#ws?.close();
+    if (this.#ws) {
+      this.#ws.onopen = null;
+      this.#ws.onclose = null;
+      this.#ws.onmessage = null;
+      this.#ws.close();
+      this.#ws = null;
+    }
   }
 
   #reconnect() {

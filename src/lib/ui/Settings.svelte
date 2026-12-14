@@ -1,5 +1,8 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
+  import { flip } from "svelte/animate";
+  import { cubicOut } from "svelte/easing";
+  import { slide } from "svelte/transition";
 
   import { changeAccessPassword } from "$lib/auth";
   import { FONT_SIZE_MAX, FONT_SIZE_MIN } from "$lib/constants";
@@ -8,8 +11,15 @@
   import { makeToast, toastError } from "$lib/toast";
   import { enterEscape } from "./shortcuts";
   import OverlayMenu from "./OverlayMenu.svelte";
-  import themes, { type ThemeName } from "./themes";
-  import { EditIcon, PlusIcon, TrashIcon } from "$lib/icons";
+  import ThemeSelect from "./ThemeSelect.svelte";
+  import type { ThemeName } from "./themes";
+  import {
+    CheckIcon,
+    EditIcon,
+    KeyIcon,
+    PlusIcon,
+    TrashIcon,
+  } from "$lib/icons";
   import {
     createKey,
     deleteKey,
@@ -195,17 +205,14 @@
         <p class="item-title">{t($lang, "settings.theme")}</p>
         <p class="item-subtitle">{t($lang, "settings.themeHint")}</p>
       </div>
-      <div class="relative">
-        <select
-          class="input-base w-52"
-          bind:value={inputTheme}
-          onchange={() => updateSettings({ theme: inputTheme })}
-        >
-          {#each Object.keys(themes) as themeName (themeName)}
-            <option value={themeName}>{themeName}</option>
-          {/each}
-        </select>
-      </div>
+      <ThemeSelect
+        value={inputTheme}
+        parentOpen={open}
+        onChange={(name) => {
+          inputTheme = name;
+          updateSettings({ theme: name });
+        }}
+      />
     </div>
     <div class="item">
       <div>
@@ -258,13 +265,21 @@
         <p class="item-title">{t($lang, "settings.commandTime")}</p>
         <p class="item-subtitle">{t($lang, "settings.commandTimeHint")}</p>
       </div>
-      <div>
-        <input
-          type="checkbox"
-          class="accent-indigo-500"
-          bind:checked={inputCommandTime}
-          onchange={() => updateSettings({ commandTime: inputCommandTime })}
-        />
+      <div class="flex w-full shrink-0 items-center sm:w-52 sm:justify-end">
+        <label class="relative inline-flex cursor-pointer items-center">
+          <input
+            type="checkbox"
+            class="peer sr-only"
+            bind:checked={inputCommandTime}
+            onchange={() => updateSettings({ commandTime: inputCommandTime })}
+          />
+          <span
+            class="h-5 w-9 rounded-full border border-zinc-700 bg-zinc-800 transition-colors duration-150 peer-checked:border-indigo-500/80 peer-checked:bg-indigo-600 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-500/50"
+          ></span>
+          <span
+            class="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-zinc-300 shadow transition-transform duration-150 peer-checked:translate-x-4 peer-checked:bg-white"
+          ></span>
+        </label>
       </div>
     </div>
     <div class="item">
@@ -273,7 +288,7 @@
         <p class="item-subtitle">{t($lang, "settings.chgPwdHint")}</p>
       </div>
       <form
-        class="flex w-full flex-col gap-2 sm:w-64"
+        class="flex w-full shrink-0 flex-col gap-2 sm:w-52"
         onsubmit={(event) => {
           event.preventDefault();
           void submitPasswordChange();
@@ -281,7 +296,7 @@
       >
         <input
           type="password"
-          class="input-base w-52"
+          class="input-base"
           placeholder={t($lang, "settings.curPwd")}
           autocomplete="current-password"
           bind:value={curPassword}
@@ -292,7 +307,7 @@
         />
         <input
           type="password"
-          class="input-base w-52"
+          class="input-base"
           placeholder={t($lang, "settings.newPwd")}
           autocomplete="new-password"
           bind:value={newPassword}
@@ -303,7 +318,7 @@
         />
         <input
           type="password"
-          class="input-base w-52"
+          class="input-base"
           placeholder={t($lang, "settings.newPwdConfirm")}
           autocomplete="new-password"
           bind:value={confirmNewPassword}
@@ -313,10 +328,15 @@
           }}
         />
         {#if changeError}
-          <p class="text-xs text-red-400">{changeError}</p>
+          <p
+            class="text-xs text-red-400"
+            transition:slide={{ duration: 140, easing: cubicOut }}
+          >
+            {changeError}
+          </p>
         {/if}
         <button
-          class="pw-btn"
+          class="btn-primary w-full py-2"
           type="submit"
           disabled={changeBusy}
           title={t($lang, "settings.chgPwd")}
@@ -327,99 +347,124 @@
         </button>
       </form>
     </div>
-    <div class="item">
-      <div>
-        <p class="item-title">{t($lang, "settings.keys")}</p>
-        <p class="item-subtitle">{t($lang, "settings.keysHint")}</p>
-      </div>
-      <div class="flex w-full flex-col gap-2 sm:w-96">
-        {#each $keys as key (key.id)}
-          <div
-            class="flex items-center gap-2 rounded-md border border-zinc-700 bg-zinc-800/50 px-2 py-1.5"
-          >
-            {#if renameKeyId === key.id}
-              <input
-                class="input-base min-w-0 flex-1 font-mono text-xs"
-                bind:value={renameDraft}
-                use:enterEscape={{
-                  onEnter: () => submitRename(key),
-                  onEscape: cancelRename,
-                  preventDefault: true,
-                }}
-                onblur={() => {
-                  if (renameKeyId === key.id) submitRename(key);
-                }}
-              />
-              <button
-                class="icon-btn shrink-0"
-                title={t($lang, "common.ok")}
-                onmousedown={(e) => e.stopPropagation()}
-                onclick={() => submitRename(key)}
+    <div class="item-stack">
+      <div class="flex items-start justify-between gap-4">
+        <div class="min-w-0 flex-1">
+          <div class="mb-1 flex items-center gap-2">
+            <p class="font-medium text-zinc-200">{t($lang, "settings.keys")}</p>
+            {#if $keys.length > 0}
+              <span
+                class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
               >
-                <EditIcon size="14" />
-              </button>
-            {:else}
-              <div class="min-w-0 flex-1">
-                <p class="truncate text-sm text-zinc-200" title={key.name}>
-                  {key.name}
-                </p>
-                <p class="truncate font-mono text-[10px] text-zinc-500">
-                  {key.fingerprint}
-                </p>
-              </div>
-            {/if}
-            {#if deleteArmedId === key.id}
-              <button
-                class="shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-900/50"
-                onclick={() => confirmDelete(key)}
-              >
-                {t($lang, "settings.confirmDeleteKey")}
-              </button>
-              <button
-                class="shrink-0 rounded px-1.5 py-0.5 text-xs text-zinc-400 transition-colors hover:bg-zinc-700"
-                onclick={() => (deleteArmedId = null)}
-              >
-                {t($lang, "common.cancel")}
-              </button>
-            {:else if renameKeyId !== key.id}
-              <button
-                class="icon-btn shrink-0"
-                title={t($lang, "settings.renameKey")}
-                onclick={() => startRename(key)}
-              >
-                <EditIcon size="14" />
-              </button>
-              <button
-                class="icon-btn shrink-0 hover:!text-red-400"
-                title={t($lang, "settings.deleteKey")}
-                onclick={() => armDelete(key)}
-              >
-                <TrashIcon size="14" />
-              </button>
+                {$keys.length}
+              </span>
             {/if}
           </div>
-        {:else}
-          <p class="text-xs text-zinc-500">{t($lang, "settings.noKeys")}</p>
-        {/each}
-        <div class="flex items-center gap-2">
-          <input
-            class="input-base min-w-0 flex-1 font-mono text-xs"
-            placeholder={t($lang, "settings.newKeyPlaceholder")}
-            bind:value={newKeyName}
-            use:enterEscape={{
-              onEnter: generateKey,
-              preventDefault: true,
-            }}
-          />
-          <button
-            class="shrink-0 rounded-md bg-indigo-700 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
-            onclick={generateKey}
-            disabled={keysBusy}
-          >
-            <PlusIcon size="13" class="inline -mt-0.5" />
-            {t($lang, "settings.genKey")}
-          </button>
+          <p class="item-subtitle">{t($lang, "settings.keysHint")}</p>
         </div>
+      </div>
+      {#if $keys.length > 0}
+        <div
+          class="divide-y divide-zinc-800/80 overflow-hidden rounded-md border border-zinc-800/90 bg-zinc-900/45"
+        >
+          {#each $keys as key (key.id)}
+            <div
+              class="flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-zinc-800/40"
+              animate:flip={{ duration: 180, easing: cubicOut }}
+              transition:slide={{ duration: 150, easing: cubicOut }}
+            >
+              <KeyIcon size="14" class="shrink-0 text-zinc-500" />
+              {#if renameKeyId === key.id}
+                <input
+                  class="input-base min-w-0 flex-1 py-1 font-mono text-xs"
+                  bind:value={renameDraft}
+                  use:enterEscape={{
+                    onEnter: () => submitRename(key),
+                    onEscape: cancelRename,
+                    preventDefault: true,
+                  }}
+                  onblur={() => {
+                    if (renameKeyId === key.id) submitRename(key);
+                  }}
+                />
+                <button
+                  class="icon-btn shrink-0"
+                  title={t($lang, "common.ok")}
+                  onmousedown={(e) => e.stopPropagation()}
+                  onclick={() => submitRename(key)}
+                >
+                  <CheckIcon size="14" />
+                </button>
+              {:else}
+                <div class="min-w-0 flex-1">
+                  <p class="truncate text-sm text-zinc-200" title={key.name}>
+                    {key.name}
+                  </p>
+                  <p
+                    class="truncate font-mono text-[11px] text-zinc-500"
+                    title={key.fingerprint}
+                  >
+                    {key.fingerprint}
+                  </p>
+                </div>
+              {/if}
+              {#if deleteArmedId === key.id}
+                <button
+                  class="shrink-0 rounded-md border border-red-800/60 bg-red-950/60 px-2 py-1 text-xs font-medium text-red-300 transition-colors hover:bg-red-900/60"
+                  onclick={() => confirmDelete(key)}
+                >
+                  {t($lang, "settings.confirmDeleteKey")}
+                </button>
+                <button
+                  class="shrink-0 rounded-md px-2 py-1 text-xs text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200"
+                  onclick={() => (deleteArmedId = null)}
+                >
+                  {t($lang, "common.cancel")}
+                </button>
+              {:else if renameKeyId !== key.id}
+                <button
+                  class="icon-btn shrink-0"
+                  title={t($lang, "settings.renameKey")}
+                  onclick={() => startRename(key)}
+                >
+                  <EditIcon size="14" />
+                </button>
+                <button
+                  class="icon-btn shrink-0 hover:!text-red-400"
+                  title={t($lang, "settings.deleteKey")}
+                  onclick={() => armDelete(key)}
+                >
+                  <TrashIcon size="14" />
+                </button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {:else}
+        <p
+          class="rounded-md border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-500"
+        >
+          {t($lang, "settings.noKeys")}
+        </p>
+      {/if}
+      <div class="flex items-center gap-2">
+        <input
+          class="input-base min-w-0 flex-1 font-mono text-xs"
+          placeholder={t($lang, "settings.newKeyPlaceholder")}
+          bind:value={newKeyName}
+          use:enterEscape={{
+            onEnter: generateKey,
+            preventDefault: true,
+          }}
+        />
+        <button
+          class="btn-primary shrink-0 px-3 py-2 text-xs"
+          onclick={generateKey}
+          disabled={keysBusy}
+        >
+          <PlusIcon size="13" />
+          <span>{t($lang, "settings.genKey")}</span>
+        </button>
       </div>
     </div>
   </div>
@@ -438,6 +483,10 @@
     @apply bg-zinc-800/25 rounded-lg p-4 flex gap-4 flex-col sm:flex-row items-start;
   }
 
+  .item-stack {
+    @apply bg-zinc-800/25 rounded-lg p-4 flex flex-col gap-3;
+  }
+
   .item > div:first-child {
     @apply flex-1;
   }
@@ -448,10 +497,6 @@
 
   .item-subtitle {
     @apply text-sm text-zinc-400;
-  }
-
-  .pw-btn {
-    @apply w-full rounded-md bg-indigo-700 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   :global(select option) {

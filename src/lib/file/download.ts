@@ -7,7 +7,7 @@ import { tr } from "$lib/i18n";
 
 /** HTTP prefix for a session + shell's SFTP endpoints. */
 export function sftpHttpPath(sessionName: string, shell: number): string {
-  return `/api/s/${sessionName}/sftp/${shell}`;
+  return `/api/s/${encodeURIComponent(sessionName)}/sftp/${shell}`;
 }
 
 /** Trigger a native browser download of `url` as `name`. */

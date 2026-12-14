@@ -16,10 +16,20 @@ use parking_lot::Mutex;
 pub const AUTH_MAX_FAILURES: usize = 10;
 /// The sliding window for auth failures (15 minutes).
 pub const AUTH_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Hard cap on distinct source IPs tracked concurrently (prevents IPv6 /64
+/// memory exhaustion under unauthenticated floods).
+const MAX_TRACKED_IPS: usize = 10_000;
+/// Minimum interval between full-map sweeps when below `MAX_TRACKED_IPS`.
+const FULL_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+struct LimiterState {
+    entries: HashMap<IpAddr, Vec<Instant>>,
+    last_sweep: Instant,
+}
 
 /// A sliding-window failure counter keyed by client IP.
 pub struct RateLimiter {
-    inner: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    inner: Mutex<LimiterState>,
     max_failures: usize,
     window: Duration,
 }
@@ -34,7 +44,10 @@ impl RateLimiter {
     /// Create a limiter with an explicit budget (the tests use a tiny window).
     pub fn new(max_failures: usize, window: Duration) -> Self {
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(LimiterState {
+                entries: HashMap::new(),
+                last_sweep: Instant::now(),
+            }),
             max_failures,
             window,
         }
@@ -44,12 +57,15 @@ impl RateLimiter {
     ///
     /// Read-only observation, used by the tests: the authentication handlers
     /// must go through [`Self::try_acquire`], because a check separate from the
-    /// recording lets concurrent requests all pass (安全审查 M1).
+    /// recording lets concurrent requests all pass.
     #[cfg(test)]
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
-        let mut map = self.inner.lock();
-        prune(&mut map, self.window);
-        map.get(&ip)
+        let mut state = self.inner.lock();
+        let now = Instant::now();
+        prune_ip(&mut state.entries, ip, now, self.window);
+        state
+            .entries
+            .get(&ip)
             .map(|failures| failures.len() >= self.max_failures)
             .unwrap_or(false)
     }
@@ -57,44 +73,79 @@ impl RateLimiter {
     /// Claim one attempt slot for `ip`, returning `false` when the budget is
     /// already exhausted.
     ///
-    /// This is the atomic form of "check [`Self::is_blocked`], then
-    /// [`Self::record_failure`]": the check and the recording happen under the
-    /// same lock, so N concurrent requests cannot all observe "under budget"
-    /// and pass (the previous split protocol let a burst through — the 10
-    /// attempts / 15 minutes budget only stopped *sequential* guessing).
-    ///
-    /// The attempt is charged up front, exactly once per request; the caller
-    /// must **not** record a failure again when the password is wrong.
+    /// The check and recording happen atomically under the same lock, so N
+    /// concurrent requests cannot all observe "under budget" and pass. The
+    /// attempt is charged up front, once per request; a successful login hands
+    /// the budget back via [`Self::clear`].
     pub fn try_acquire(&self, ip: IpAddr) -> bool {
-        let mut map = self.inner.lock();
-        prune(&mut map, self.window);
-        let failures = map.entry(ip).or_default();
+        let mut state = self.inner.lock();
+        let now = Instant::now();
+        if state.entries.len() >= MAX_TRACKED_IPS
+            || now.saturating_duration_since(state.last_sweep) >= FULL_SWEEP_INTERVAL
+        {
+            prune_all(&mut state.entries, now, self.window);
+            state.last_sweep = now;
+        } else {
+            prune_ip(&mut state.entries, ip, now, self.window);
+        }
+
+        if !state.entries.contains_key(&ip) && state.entries.len() >= MAX_TRACKED_IPS {
+            // Still full after pruning expired entries: evict the stalest bucket
+            // so the table stays strictly bounded.
+            if let Some(evict) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, ts)| ts.last().copied())
+                .map(|(k, _)| *k)
+            {
+                state.entries.remove(&evict);
+            }
+        }
+
+        let failures = state.entries.entry(ip).or_default();
         if failures.len() >= self.max_failures {
             return false;
         }
-        failures.push(Instant::now());
+        failures.push(now);
         true
     }
 
-    /// Number of attempts currently charged to `ip` inside the window (tests
-    /// and diagnostics; the auth handlers only use
-    /// [`Self::try_acquire`] / [`Self::clear`]).
+    /// Number of attempts currently charged to `ip` inside the window.
     #[cfg(test)]
     fn attempts(&self, ip: IpAddr) -> usize {
-        let mut map = self.inner.lock();
-        prune(&mut map, self.window);
-        map.get(&ip).map(|f| f.len()).unwrap_or(0)
+        let mut state = self.inner.lock();
+        let now = Instant::now();
+        prune_ip(&mut state.entries, ip, now, self.window);
+        state.entries.get(&ip).map(|f| f.len()).unwrap_or(0)
     }
 
     /// Clear the IP's failure history (on a successful login).
     pub fn clear(&self, ip: IpAddr) {
-        self.inner.lock().remove(&ip);
+        self.inner.lock().entries.remove(&ip);
     }
 }
 
-/// Drop entries older than the window, and empty buckets.
-fn prune(map: &mut HashMap<IpAddr, Vec<Instant>>, window: Duration) {
-    let cutoff = Instant::now() - window;
+/// Drop expired timestamps for a single IP (O(1) fast path).
+///
+/// Uses `checked_sub` so freshly booted Linux/WSL hosts with uptime shorter
+/// than `window` (e.g. < 15 minutes) never panic on `Instant` underflow.
+fn prune_ip(map: &mut HashMap<IpAddr, Vec<Instant>>, ip: IpAddr, now: Instant, window: Duration) {
+    let Some(cutoff) = now.checked_sub(window) else {
+        return;
+    };
+    if let Some(failures) = map.get_mut(&ip) {
+        failures.retain(|t| *t > cutoff);
+        if failures.is_empty() {
+            map.remove(&ip);
+        }
+    }
+}
+
+/// Drop entries older than the window, and empty buckets across the whole map.
+fn prune_all(map: &mut HashMap<IpAddr, Vec<Instant>>, now: Instant, window: Duration) {
+    let Some(cutoff) = now.checked_sub(window) else {
+        return;
+    };
     map.retain(|_, failures| {
         failures.retain(|t| *t > cutoff);
         !failures.is_empty()
@@ -174,5 +225,13 @@ mod tests {
         assert!(limiter.try_acquire(ip(4)));
         assert!(!limiter.try_acquire(ip(4)));
         assert!(limiter.try_acquire(ip(5)));
+    }
+
+    #[test]
+    fn huge_window_never_panics_on_low_uptime() {
+        let limiter = RateLimiter::new(2, Duration::from_secs(u64::MAX / 2));
+        assert!(limiter.try_acquire(ip(9)));
+        assert!(limiter.try_acquire(ip(9)));
+        assert!(!limiter.try_acquire(ip(9)));
     }
 }

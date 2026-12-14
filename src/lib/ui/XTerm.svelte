@@ -52,7 +52,7 @@
   import type { IBuffer, IDecoration, IMarker, Terminal } from "sshx-xterm";
   import type { FitAddon } from "@xterm/addon-fit";
 
-  import themes from "./themes";
+  import themes, { isLightTheme } from "./themes";
   import { settings } from "$lib/settings";
   import { copyText, readClipboard } from "$lib/clipboard";
   import { readDropPayload, type DropPayload } from "$lib/upload";
@@ -95,22 +95,35 @@
   /** Used to determine Cmd versus Ctrl keyboard shortcuts. */
   const isMac = browser && navigator.platform.startsWith("Mac");
 
-  /** Minimal trailing debounce — replaces `lodash-es` `debounce`, the app's
-   *  only lodash use, so the vulnerable lodash-es bundle is never shipped. */
+  /** Minimal trailing debounce with `.cancel()` so unmount never invokes a
+   *  callback on a disposed terminal. */
   function debounce<A extends unknown[]>(
     fn: (...args: A) => void,
     wait: number,
   ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    return (...args: A): void => {
+    const wrapped = (...args: A): void => {
       clearTimeout(timer);
-      timer = setTimeout(() => fn(...args), wait);
+      timer = setTimeout(() => {
+        timer = undefined;
+        fn(...args);
+      }, wait);
     };
+    wrapped.cancel = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    return wrapped;
   }
 
   let element = $state<HTMLDivElement>();
   let term: Terminal | null = null;
   let fitAddon: FitAddon | null = null;
+  let destroyed = false;
+  let focusTimer: ReturnType<typeof setTimeout> | null = null;
+  const pendingSubmits = new Set<() => void>();
 
   /** Whether `term` has been created. `term` itself is a plain `let`, so it is
    *  invisible to `$effect` — this flag is the reactive signal that says "the
@@ -122,6 +135,7 @@
   let ready = $state(false);
 
   let theme = $derived(themes[$settings.theme]);
+  let lightTheme = $derived(isLightTheme($settings.theme));
   let loaded = $state(false);
   let fileDragOver = $state(false);
   let fileDragDepth = 0;
@@ -182,7 +196,10 @@
   // second case: a tab opened as active is mounted with `active === true`
   // before `term` exists, so the `active` edge alone would never fire.
   function claimFocus() {
-    setTimeout(() => {
+    if (focusTimer !== null) clearTimeout(focusTimer);
+    focusTimer = setTimeout(() => {
+      focusTimer = null;
+      if (destroyed) return;
       fit();
       term?.focus();
     }, 0);
@@ -217,12 +234,28 @@
     const observer = new ResizeObserver(onResize);
     observer.observe(element!);
     return () => {
+      onResize.cancel();
       window.removeEventListener("resize", onResize);
       observer.disconnect();
     };
   });
 
-  onDestroy(() => term?.dispose());
+  onDestroy(() => {
+    destroyed = true;
+    ready = false;
+    if (focusTimer !== null) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+    for (const cancel of [...pendingSubmits]) cancel();
+    pendingSubmits.clear();
+    clearStamps();
+    term?.dispose();
+    term = null;
+    fitAddon = null;
+    preloadBuffer.length = 0;
+    imagePending.length = 0;
+  });
 
   const preloadBuffer: string[] = [];
   /** Inline image escape sequences (Sixel DCS `\x1bP`, iTerm2 `\x1b]1337;File=`).
@@ -233,12 +266,12 @@
   const imagePending: string[] = [];
 
   function ensureImageAddon() {
-    if (imageAddonState !== "idle" || !term) return;
+    if (destroyed || imageAddonState !== "idle" || !term) return;
     imageAddonState = "loading";
     const target = term;
     void import("@xterm/addon-image")
       .then(({ ImageAddon }) => {
-        if (term === target) {
+        if (!destroyed && term === target) {
           target.loadAddon(new ImageAddon({ enableSizeReports: false }));
         }
       })
@@ -246,7 +279,7 @@
       .finally(() => {
         imageAddonState = "loaded";
         for (const chunk of imagePending.splice(0)) {
-          if (term === target) target.write(chunk);
+          if (!destroyed && term === target) target.write(chunk);
         }
       });
   }
@@ -477,15 +510,23 @@
    *  2. When `$settings.commandTime` is enabled and the settled line is a shell
    *     command, render the end-of-line timestamp decoration. */
   function settleSubmit(at: Date) {
-    if (!term) return;
+    if (destroyed || !term) return;
     const buf = term.buffer.active;
     const anchor = term.registerMarker(0);
     if (!anchor) return;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let subscription: { dispose(): void } | null = null;
-    const finalize = (force: boolean) => {
+    const cancel = () => {
       if (settled) return;
+      settled = true;
+      pendingSubmits.delete(cancel);
+      subscription?.dispose();
+      if (timer !== null) clearTimeout(timer);
+      anchor.dispose();
+    };
+    const finalize = (force: boolean) => {
+      if (settled || destroyed) return;
       // Still on the command line of the same buffer: the echo has not landed.
       if (
         !force &&
@@ -496,6 +537,7 @@
         return;
       }
       settled = true;
+      pendingSubmits.delete(cancel);
       subscription?.dispose();
       if (timer !== null) clearTimeout(timer);
       if (!term || buf.type !== "normal" || anchor.line < 0) {
@@ -511,6 +553,7 @@
       }
       renderStamp(buf, anchor, at);
     };
+    pendingSubmits.add(cancel);
     subscription = term.onWriteParsed(() => finalize(false));
     timer = setTimeout(() => finalize(true), 400);
   }
@@ -548,6 +591,7 @@
     ]);
 
     await waitForFonts($settings.fontSize);
+    if (destroyed || !element) return;
 
     term = new Terminal({
       // `registerDecoration` (the command-time stamp, 已知坑 99) is a proposed
@@ -656,7 +700,18 @@
       return true;
     });
 
-    term.loadAddon(new WebLinksAddon());
+    term.loadAddon(
+      new WebLinksAddon((_event, uri) => {
+        try {
+          const parsed = new URL(uri);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            window.open(parsed.href, "_blank", "noopener,noreferrer");
+          }
+        } catch {
+          // ignore malformed URLs printed in terminal output
+        }
+      }),
+    );
 
     fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -724,6 +779,7 @@
 <div
   class="relative h-full w-full"
   bind:this={element}
+  data-theme-tone={lightTheme ? "light" : "dark"}
   style:background={theme.background}
   style:opacity={loaded ? 1.0 : 0.0}
   ondragenter={(event) => {
@@ -783,5 +839,9 @@
     white-space: nowrap;
     pointer-events: none;
     user-select: none;
+  }
+
+  :global([data-theme-tone="light"] .xterm .xterm-decoration.cmd-time) {
+    color: rgba(60, 64, 72, 0.42);
   }
 </style>

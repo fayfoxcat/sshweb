@@ -32,6 +32,22 @@
   let draftFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let draftFlushedAt = 0;
 
+  /** Wipe the in-memory draft cache and remove persisted drafts from
+   *  sessionStorage (called on logout / auth revocation). */
+  export function clearEditorDraftCache(): void {
+    if (draftFlushTimer !== null) {
+      clearTimeout(draftFlushTimer);
+      draftFlushTimer = null;
+    }
+    draftCache = null;
+    draftDirty = false;
+    try {
+      sessionStorage.removeItem(EDITOR_DRAFTS_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   /** Write the cache to sessionStorage now, cancelling a pending coalesced
    *  write. No-op when nothing changed. */
   function flushDrafts(): void {
@@ -253,6 +269,10 @@
     return editorKey(shellId ?? -1, filePath);
   }
   function saveDraft() {
+    // Only persist genuinely edited, already-loaded buffers: unedited remote
+    // files (e.g. `.env`, keys, configs) must never be dumped to sessionStorage
+    // on pagehide/beforeunload, nor may an unloaded buffer save `""`.
+    if (!edited || pendingBytes === null) return;
     const text = editor?.getDoc() ?? "";
     if (text.length > EDITOR_DRAFT_MAX_BYTES) return; // skip huge files
     const drafts = { ...readDrafts() };
@@ -491,10 +511,12 @@
   export function markSaved() {
     if (!savePending) return;
     savePending = false;
+    const saved = saveText;
+    saveText = "";
     const text = editor?.getDoc() ?? "";
-    editor?.setBaseline(saveText);
-    setEdited(text !== saveText);
-    if (text === saveText) clearDraft();
+    editor?.setBaseline(saved);
+    setEdited(text !== saved);
+    if (text === saved) clearDraft();
     makeToast({ kind: "success", message: t($lang, "editor.saved") });
   }
 

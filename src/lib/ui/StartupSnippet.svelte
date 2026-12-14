@@ -17,8 +17,10 @@
   let expanded = $state(false);
   let host = $state<HTMLDivElement>();
   let view: { destroy: () => void } | null = null;
+  let mountSeq = 0;
 
   async function mountEditor() {
+    const seq = ++mountSeq;
     const { EditorState } = await import("@codemirror/state");
     const { EditorView, keymap } = await import("@codemirror/view");
     const { indentOnInput } = await import("@codemirror/language");
@@ -26,6 +28,8 @@
     const shellLang = await (
       await import("$lib/editor/languages")
     ).shellLanguage();
+
+    if (seq !== mountSeq || !expanded || !host) return;
 
     const theme = EditorView.theme({
       "&": {
@@ -52,6 +56,7 @@
       },
     });
 
+    view?.destroy();
     view = new EditorView({
       parent: host,
       state: EditorState.create({
@@ -77,10 +82,13 @@
   });
 
   onDestroy(() => {
+    mountSeq += 1;
     view?.destroy();
+    view = null;
   });
 
   function toggleExpanded() {
+    mountSeq += 1;
     expanded = !expanded;
     // Remount the editor for the new state.
     view?.destroy();

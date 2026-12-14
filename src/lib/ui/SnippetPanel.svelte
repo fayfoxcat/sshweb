@@ -117,6 +117,19 @@
     if (notice) makeToast({ kind: "error", message: notice });
   }
 
+  /** Drop cached file history for a closed terminal tab. */
+  export function forgetShell(sid: number) {
+    if (historyPending === sid) {
+      historyPending = null;
+      historyLoading = false;
+    }
+    if (sid in fileHistory) {
+      const next = { ...fileHistory };
+      delete next[sid];
+      fileHistory = next;
+    }
+  }
+
   /** Entering history mode reads the file; leaving it does not touch anything
    *  (the entries stay cached for the next switch). The search box is cleared
    *  because a filter for one list rarely describes the other. */
@@ -310,125 +323,129 @@
 
   <!-- List -->
   <div class="no-scrollbar flex-1 overflow-y-auto p-2">
-    {#if mode === "snippets"}
-      <div class="flex flex-col gap-2">
-        {#each visibleSnippets as snippet (snippet.id)}
-          <!-- A card, not a flat row — the chrome lives in `CARD_CLASS` so this
+    {#key mode}
+      <div class={mode === "history" ? "sn-in" : "sn-out"}>
+        {#if mode === "snippets"}
+          <div class="flex flex-col gap-2">
+            {#each visibleSnippets as snippet (snippet.id)}
+              <!-- A card, not a flat row — the chrome lives in `CARD_CLASS` so this
                list and the history list cannot drift apart. `svelte-ignore`
                mirrors `Servers.svelte`, which also puts a dblclick on a plain
                card div. -->
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div
-            class={CARD_CLASS}
-            title={t($lang, "snippet.editHint")}
-            ondblclick={(event) => {
-              // A double-click on 键入/删除 is that button's business (the
-              // second click is a no-op there); opening the editor for a card
-              // whose delete just fired would be a lie.
-              if (
-                event.target instanceof Element &&
-                event.target.closest("button")
-              )
-                return;
-              openEditDialog(snippet);
-            }}
-          >
-            <div class="flex items-start gap-1.5">
-              <!-- The command wraps inside the sidebar; `whitespace-pre-wrap`
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class={CARD_CLASS}
+                title={t($lang, "snippet.editHint")}
+                ondblclick={(event) => {
+                  // A double-click on 键入/删除 is that button's business (the
+                  // second click is a no-op there); opening the editor for a card
+                  // whose delete just fired would be a lie.
+                  if (
+                    event.target instanceof Element &&
+                    event.target.closest("button")
+                  )
+                    return;
+                  openEditDialog(snippet);
+                }}
+              >
+                <div class="flex items-start gap-1.5">
+                  <!-- The command wraps inside the sidebar; `whitespace-pre-wrap`
                    keeps the author's line breaks visible while `break-words`
                    (overflow-wrap) lets an unbroken long token wrap too. -->
-              <p
-                class="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-zinc-200"
-              >
-                {snippet.command}
-              </p>
-              <!-- Actions stack vertically (键入 on top, delete below): the row
+                  <p
+                    class="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-zinc-200"
+                  >
+                    {snippet.command}
+                  </p>
+                  <!-- Actions stack vertically (键入 on top, delete below): the row
                    of two icons next to a wrapped command reads as one block and
                    keeps the card's text column as wide as possible. -->
-              <div class="flex shrink-0 flex-col items-center gap-0.5">
-                <button
-                  class="icon-btn-sm text-sky-400 hover:bg-sky-900/40"
-                  onclick={() => typeInto(snippet.command)}
-                  title={t($lang, "snippet.typeHint")}
-                  aria-label={t($lang, "snippet.typeHint")}
-                >
-                  <TextCursorInputIcon size="14" />
-                </button>
-                <button
-                  class="icon-btn-sm text-red-400 hover:bg-red-900/40"
-                  onclick={() => void deleteCard(snippet)}
-                  title={t($lang, "snippet.deleteHint")}
-                  aria-label={t($lang, "snippet.deleteHint")}
-                >
-                  <TrashIcon size="14" />
-                </button>
-              </div>
-            </div>
-          </div>
-        {:else}
-          <p class="px-2 py-6 text-center text-xs text-zinc-500">
-            {snippets.length === 0
-              ? t($lang, "snippet.empty")
-              : t($lang, "snippet.noMatch")}
-          </p>
-        {/each}
-      </div>
-    {:else}
-      <div class="flex flex-col gap-2">
-        {#if historyLoading || (shellId !== null && fileHistory[shellId] === undefined)}
-          <p
-            class="flex items-center justify-center gap-2 px-2 py-6 text-xs text-zinc-500"
-          >
-            <RefreshCwIcon size="12" class="animate-spin" />
-            {t($lang, "snippet.historyLoading")}
-          </p>
-        {:else if visibleHistory.length === 0}
-          <p class="px-2 py-6 text-center text-xs text-zinc-500">
-            {historyRows.length === 0
-              ? historyNotice
-                ? t($lang, "snippet.historyFail")
-                : t($lang, "snippet.historyEmpty")
-              : t($lang, "snippet.noMatch")}
-          </p>
-        {:else}
-          {#each visibleHistory as command (command)}
-            <!-- Same card chrome as the saved snippets (`CARD_CLASS`): the two
-                 modes are one list with a different data source, so the
-                 elevation and the SFTP-style hover must not diverge. -->
-            <div class={CARD_CLASS}>
-              <div class="flex items-start gap-1.5">
-                <p
-                  class="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-zinc-200"
-                >
-                  {command}
-                </p>
-                <!-- History rows keep the same vertical button stack, with 键入 on
-                   top and 添加 below (the same two-slot shape as a snippet card,
-                   so the button columns line up across both modes). -->
-                <div class="flex shrink-0 flex-col items-center gap-0.5">
-                  <button
-                    class="icon-btn-sm text-sky-400 hover:bg-sky-900/40"
-                    onclick={() => typeInto(command)}
-                    title={t($lang, "snippet.typeHint")}
-                    aria-label={t($lang, "snippet.typeHint")}
-                  >
-                    <TextCursorInputIcon size="14" />
-                  </button>
-                  <button
-                    class="icon-btn-sm text-amber-400 hover:bg-amber-900/40"
-                    onclick={() => addFromHistory(command)}
-                    title={t($lang, "snippet.addFromHistory")}
-                    aria-label={t($lang, "snippet.addFromHistory")}
-                  >
-                    <PlusIcon size="14" />
-                  </button>
+                  <div class="flex shrink-0 flex-col items-center gap-0.5">
+                    <button
+                      class="icon-btn-sm text-sky-400 hover:bg-sky-900/40"
+                      onclick={() => typeInto(snippet.command)}
+                      title={t($lang, "snippet.typeHint")}
+                      aria-label={t($lang, "snippet.typeHint")}
+                    >
+                      <TextCursorInputIcon size="14" />
+                    </button>
+                    <button
+                      class="icon-btn-sm text-red-400 hover:bg-red-900/40"
+                      onclick={() => void deleteCard(snippet)}
+                      title={t($lang, "snippet.deleteHint")}
+                      aria-label={t($lang, "snippet.deleteHint")}
+                    >
+                      <TrashIcon size="14" />
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          {/each}
+            {:else}
+              <p class="px-2 py-6 text-center text-xs text-zinc-500">
+                {snippets.length === 0
+                  ? t($lang, "snippet.empty")
+                  : t($lang, "snippet.noMatch")}
+              </p>
+            {/each}
+          </div>
+        {:else}
+          <div class="flex flex-col gap-2">
+            {#if historyLoading || (shellId !== null && fileHistory[shellId] === undefined)}
+              <p
+                class="flex items-center justify-center gap-2 px-2 py-6 text-xs text-zinc-500"
+              >
+                <RefreshCwIcon size="12" class="animate-spin" />
+                {t($lang, "snippet.historyLoading")}
+              </p>
+            {:else if visibleHistory.length === 0}
+              <p class="px-2 py-6 text-center text-xs text-zinc-500">
+                {historyRows.length === 0
+                  ? historyNotice
+                    ? t($lang, "snippet.historyFail")
+                    : t($lang, "snippet.historyEmpty")
+                  : t($lang, "snippet.noMatch")}
+              </p>
+            {:else}
+              {#each visibleHistory as command (command)}
+                <!-- Same card chrome as the saved snippets (`CARD_CLASS`): the two
+                 modes are one list with a different data source, so the
+                 elevation and the SFTP-style hover must not diverge. -->
+                <div class={CARD_CLASS}>
+                  <div class="flex items-start gap-1.5">
+                    <p
+                      class="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-zinc-200"
+                    >
+                      {command}
+                    </p>
+                    <!-- History rows keep the same vertical button stack, with 键入 on
+                   top and 添加 below (the same two-slot shape as a snippet card,
+                   so the button columns line up across both modes). -->
+                    <div class="flex shrink-0 flex-col items-center gap-0.5">
+                      <button
+                        class="icon-btn-sm text-sky-400 hover:bg-sky-900/40"
+                        onclick={() => typeInto(command)}
+                        title={t($lang, "snippet.typeHint")}
+                        aria-label={t($lang, "snippet.typeHint")}
+                      >
+                        <TextCursorInputIcon size="14" />
+                      </button>
+                      <button
+                        class="icon-btn-sm text-amber-400 hover:bg-amber-900/40"
+                        onclick={() => addFromHistory(command)}
+                        title={t($lang, "snippet.addFromHistory")}
+                        aria-label={t($lang, "snippet.addFromHistory")}
+                      >
+                        <PlusIcon size="14" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              {/each}
+            {/if}
+          </div>
         {/if}
       </div>
-    {/if}
+    {/key}
   </div>
 </Sidebar>
 
@@ -441,3 +458,32 @@
     editing = null;
   }}
 />
+
+<style>
+  @keyframes sn-in {
+    from {
+      opacity: 0;
+      transform: translateX(10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+  @keyframes sn-out {
+    from {
+      opacity: 0;
+      transform: translateX(-10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+  .sn-in {
+    animation: sn-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .sn-out {
+    animation: sn-out 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+</style>

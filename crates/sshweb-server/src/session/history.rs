@@ -18,10 +18,10 @@
 //!   set; zsh uses `: <ts>:<dur>;cmd` with `\`-continued lines, which is
 //!   unwrapped here.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use sshweb_core::Sid;
 
-use super::Session;
+use super::{Session, ShellTarget};
 use crate::web::protocol::WsServer;
 
 /// Only this much of the end of a history file is parsed. History files grow
@@ -54,9 +54,8 @@ impl Session {
     /// Locate and parse the first history file that exists for this shell.
     async fn history_files(&self, id: Sid) -> Result<(Vec<String>, Option<String>)> {
         match self.shell_target(id) {
-            Some((server, pool)) => {
-                let (client, home, _user) = pool
-                    .client_probe(&server)
+            Some(ShellTarget::Remote(server, pool)) => {
+                let (client, home, _user) = Self::remote_timeout(&pool, pool.client_probe(&server))
                     .await
                     .map_err(|err| err.into_error())?;
                 for name in HISTORY_FILES {
@@ -74,7 +73,7 @@ impl Session {
                 }
                 Ok((Vec::new(), None))
             }
-            None => {
+            Some(ShellTarget::Local) => {
                 let Some(home) = crate::utils::local_home() else {
                     return Ok((Vec::new(), None));
                 };
@@ -100,6 +99,7 @@ impl Session {
                     None => (Vec::new(), None),
                 })
             }
+            None => bail!("终端不存在"),
         }
     }
 }
@@ -125,7 +125,7 @@ fn read_tail_local(path: &str) -> Result<String> {
         file.seek(SeekFrom::Start(skipped))?;
     }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+    file.take(MAX_HISTORY_BYTES).read_to_end(&mut buf)?;
     Ok(drop_partial_first_line(&buf, skipped > 0))
 }
 

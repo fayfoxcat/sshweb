@@ -42,6 +42,13 @@ pub async fn get_session_ws(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> Response {
+    // Block Cross-Site WebSocket Hijacking (CSWSH) from other localhost ports,
+    // sibling subdomains, or cross-site pages before checking cookies or
+    // touching the session table.
+    if let Some(resp) = super::verify_same_origin(&headers, state.config().secure_cookies()) {
+        return resp;
+    }
+
     // The browser sends the same-origin HttpOnly cookie during the WebSocket
     // upgrade. Reject unauthenticated upgrades before creating a session.
     if let Some(resp) = super::require_auth(&state, &headers) {
@@ -125,12 +132,10 @@ async fn recv(
             Some(Message::Binary(msg)) => match ciborium::de::from_reader::<WsClient, _>(&*msg) {
                 Ok(client) => break Some(client),
                 Err(err) => {
-                    // Truncated for the log: a rejected 4 MiB upload chunk
-                    // would otherwise dump megabytes of binary into the log
-                    // line.
+                    // Never log raw frame bytes: malformed auth/server frames
+                    // could carry credentials near the start of the payload.
                     warn!(
                         len = msg.len(),
-                        head = %String::from_utf8_lossy(&msg[..msg.len().min(64)]),
                         %err,
                         "dropping undecodable client message"
                     );
@@ -264,7 +269,13 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
                 session.error(e.to_string());
                 return;
             }
-            let sid = session.connect_sftp_shell(server);
+            let sid = match session.connect_sftp_shell(server) {
+                Ok(sid) => sid,
+                Err(err) => {
+                    session.error(err.to_string());
+                    return;
+                }
+            };
             // Probe the initial directory and effective user off the socket
             // loop. The probe runs on the same SSH connection the SFTP pool
             // will reuse, so the first listing needs no second handshake.
@@ -302,7 +313,10 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
             session.send_input(id, data.to_vec());
         }
         WsClient::PwdRequest(id) => {
-            session.pwd_request(id);
+            spawn_op(session, "获取工作目录失败", move |s| async move {
+                s.pwd_request(id).await;
+                Ok(())
+            });
         }
         WsClient::CommandHistoryRequest(id) => {
             // Reads the shell's history file (local: `std::fs` off-thread;

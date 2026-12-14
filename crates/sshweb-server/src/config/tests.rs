@@ -79,7 +79,6 @@ fn saved_settings_are_immediately_visible_and_newest_wins() {
         };
         let request = SaveSettingsRequest {
             servers: Vec::new(),
-            keys: Vec::new(),
             local: Some(local),
             snippets: None,
         };
@@ -305,7 +304,6 @@ fn save_settings_merges_snippets_like_a_local_section() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: None,
                 snippets: None,
             },
@@ -319,7 +317,6 @@ fn save_settings_merges_snippets_like_a_local_section() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: None,
                 snippets: Some(vec![
                     CommandSnippet {
@@ -350,7 +347,6 @@ fn save_settings_merges_snippets_like_a_local_section() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: None,
                 snippets: Some(Vec::new()),
             },
@@ -382,7 +378,6 @@ fn snippets_survive_a_restart() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: None,
                 snippets: Some(vec![CommandSnippet {
                     id: "x".into(),
@@ -430,7 +425,6 @@ fn save_settings_keeps_sections_the_payload_omits() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: Some(LocalSettings {
                     startup: "export FOO=bar".into(),
                     encoding: "gbk".into(),
@@ -450,7 +444,6 @@ fn save_settings_keeps_sections_the_payload_omits() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: None,
                 snippets: None,
             },
@@ -466,7 +459,6 @@ fn save_settings_keeps_sections_the_payload_omits() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: Some(LocalSettings::default()),
                 snippets: None,
             },
@@ -482,7 +474,6 @@ fn save_settings_keeps_sections_the_payload_omits() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
-                keys: Vec::new(),
                 local: None,
                 snippets: None,
             },
@@ -554,7 +545,6 @@ fn save_settings_keeps_a_servers_probed_system_info() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: vec![row(None)],
-                keys: Vec::new(),
                 local: None,
                 snippets: None,
             },
@@ -570,7 +560,6 @@ fn save_settings_keeps_a_servers_probed_system_info() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: vec![row(None)],
-                keys: Vec::new(),
                 local: None,
                 snippets: None,
             },
@@ -588,7 +577,6 @@ fn save_settings_keeps_a_servers_probed_system_info() {
             Some(&cookie),
             SaveSettingsRequest {
                 servers: vec![row(Some(other.clone()))],
-                keys: Vec::new(),
                 local: None,
                 snippets: None,
             },
@@ -619,4 +607,26 @@ fn save_settings_keeps_a_servers_probed_system_info() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn public_settings_never_exposes_private_keys_and_logout_clears_pending() {
+    let scratch = Scratch::new("public-settings");
+    let store = ConfigStore::new(scratch.path()).unwrap();
+    let setup_key = store.setup_key().unwrap();
+    let setup_token = store.login(&setup_key).unwrap();
+    assert!(store.is_pending_change(&setup_token));
+    store.logout(Some(&format!("{COOKIE_NAME}={setup_token}")));
+    assert!(!store.is_pending_change(&setup_token));
+
+    let token = store.setup("123456", "123456").unwrap();
+    let cookie = format!("{COOKIE_NAME}={token}");
+    store.create_key(Some(&cookie), "prod".into()).unwrap();
+    let full = store.settings(Some(&cookie)).unwrap();
+    assert_eq!(full.keys.len(), 1);
+    let json = serde_json::to_string(&PublicSettings::from(&full)).unwrap();
+    assert!(
+        !json.contains("PRIVATE KEY") && !json.contains("\"keys\""),
+        "PublicSettings must never serialize stored SSH private keys"
+    );
 }

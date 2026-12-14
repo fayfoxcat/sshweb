@@ -208,13 +208,27 @@ pub async fn ssh_task(
         }
     }
 
+    /// Aborts auxiliary per-shell SSH tasks (stats, latency, sysinfo probe)
+    /// when `ssh_task` exits so none can outlive the shell or pin `Session`.
+    struct HelperTasks(Vec<tokio::task::JoinHandle<()>>);
+    impl Drop for HelperTasks {
+        fn drop(&mut self) {
+            for handle in &self.0 {
+                handle.abort();
+            }
+        }
+    }
+    let mut _helpers = HelperTasks(Vec::with_capacity(3));
+
     // Second channel on the same connection: sample the remote host's
-    // CPU / memory / network / time once per second (nav bar stats). Read in a
-    // dedicated task so the shell's I/O loop is never blocked by it; it dies
-    // with the connection when the shell task (and handle) is dropped.
+    // CPU / memory / network / time once per second (nav bar stats).
     match crate::stats::stats_channel(&handle).await {
         Ok(channel) => {
-            tokio::spawn(read_remote_stats(id, channel, Arc::clone(&session)));
+            _helpers.0.push(tokio::spawn(read_remote_stats(
+                id,
+                channel,
+                Arc::clone(&session),
+            )));
         }
         Err(err) => {
             debug!(%id, ?err, "remote stats channel unavailable");
@@ -222,25 +236,21 @@ pub async fn ssh_task(
     }
 
     // Latency probe for the nav bar's link light: one keepalive ping per second
-    // on this connection, timing the pong. `handle` is `Sync`, so the task can
-    // hold it while the shell loop below keeps using channels off the same
-    // connection (the two never interleave packets by hand — russh serializes).
+    // on this connection, timing the pong.
     let handle = Arc::new(handle);
-    tokio::spawn(probe_remote_latency(
+    _helpers.0.push(tokio::spawn(probe_remote_latency(
         id,
         Arc::clone(&handle),
         Arc::clone(&session),
-    ));
+    )));
 
     // Architecture + distribution for the server list's arch chip and distro
-    // icon (坑 109). Runs as its own exec channel on the connection we just
-    // opened, so decorating the list costs no extra SSH handshake and the
-    // shell's I/O loop is never blocked by it.
-    tokio::spawn(probe_server_info(
+    // icon (坑 109).
+    _helpers.0.push(tokio::spawn(probe_server_info(
         id,
         Arc::clone(&handle),
         Arc::clone(&session),
-    ));
+    )));
 
     let (mut read_half, write_half) = channel.split();
 
@@ -609,12 +619,12 @@ async fn read_remote_stats(
     loop {
         match crate::ssh::channel_event(read_half.wait().await) {
             crate::ssh::ChannelEvent::Data(data) => {
+                if !session.has_shell(id) {
+                    debug!(%id, "remote stats stopped: shell removed");
+                    break;
+                }
                 if decoder.decode(&data) {
                     session.set_remote_stats(id, decoder.latest().clone());
-                    if !session.has_shell(id) {
-                        debug!(%id, "remote stats stopped: shell removed");
-                        break;
-                    }
                 }
             }
             crate::ssh::ChannelEvent::Eof | crate::ssh::ChannelEvent::Closed => {

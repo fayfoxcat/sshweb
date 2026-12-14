@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use argon2::Argon2;
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use parking_lot::Mutex;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use russh::keys::ssh_key;
 use serde::{Deserialize, Serialize};
 
@@ -148,7 +148,7 @@ pub(super) fn derive_key(password: &str, salt: &[u8; SALT_BYTES]) -> Result<[u8;
 
 pub(super) fn random_array<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
-    OsRng.fill_bytes(&mut bytes);
+    SysRng.try_fill_bytes(&mut bytes).expect("OS RNG failed");
     bytes
 }
 
@@ -156,8 +156,7 @@ pub(super) fn random_array<const N: usize>() -> [u8; N] {
 /// as an OpenSSH-format private key with a `sshweb-<id>` comment.
 pub(super) fn generate_key(name: String) -> Result<StoredKey> {
     let id = sshweb_core::rand_alphanumeric(16);
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
+    let seed = random_array::<32>();
     let keypair = ssh_key::private::Ed25519Keypair::from_seed(&seed);
     let comment = format!("sshweb-{id}");
     let private_key =

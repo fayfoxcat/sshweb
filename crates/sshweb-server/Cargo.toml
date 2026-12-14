@@ -26,13 +26,13 @@ aes-gcm.workspace = true
 # with ALPN support.
 axum = { version = "0.8.1", features = ["ws"] }
 argon2.workspace = true
-base64 = "0.21.4"
+base64 = "0.22"
 bytes = { version = "1.5.0", features = ["serde"] }
 cfg-if = "1.0.0"
 crc32fast = "1.4"
 flate2 = "1.0"
 ciborium = "0.2.1"
-clap.workspace = true
+lexopt.workspace = true
 dashmap = "5.5.3"
 encoding_rs = "0.8.31"
 futures-util = { version = "0.3.28", features = ["sink"] }

@@ -365,10 +365,19 @@ async fn probe_dir_user(
     channel
         .exec(true, "pwd; printf '\\nUSER=%s\\n' \"$(id -un)\"")
         .await?;
+    const MAX_PROBE_BYTES: usize = 64 * 1024;
     let mut output = Vec::new();
     loop {
         match crate::ssh::channel_event(channel.wait().await) {
-            ChannelEvent::Data(data) => output.extend_from_slice(&data),
+            ChannelEvent::Data(data) => {
+                let room = MAX_PROBE_BYTES.saturating_sub(output.len());
+                if room > 0 {
+                    output.extend_from_slice(&data[..data.len().min(room)]);
+                }
+                if output.len() >= MAX_PROBE_BYTES {
+                    break;
+                }
+            }
             ChannelEvent::Closed => break,
             _ => {}
         }

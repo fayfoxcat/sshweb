@@ -26,6 +26,10 @@ use crate::web::protocol::{ServerConfig, Socks5Tunnel};
 
 /// 自动分配端口的起始值(配置页未指定端口时从这里起探测空闲端口)。
 const PROXY_PORT_START: u16 = 10801;
+/// 单个 sshweb 实例允许同时运行的 SOCKS5 代理上限。
+const MAX_PROXIES: usize = 64;
+/// 单条 SOCKS5 代理允许的最大并发转发连接数。
+const MAX_PROXY_CONNS: usize = 256;
 /// 建立 SSH 连接的超时(与 SFTP 池共用 `ssh::SSH_CONNECT_TIMEOUT`)。
 const CONNECT_TIMEOUT: Duration = crate::ssh::SSH_CONNECT_TIMEOUT;
 /// SOCKS5 握手(版本协商 + CONNECT 请求)超时:防慢客户端长期占用连接任务。
@@ -223,12 +227,18 @@ impl ProxyRegistry {
     ) -> Result<ProxyStatus> {
         let _gate = self.start_gate.lock().await;
 
-        if let Some(existing) = self.inner.lock().await.get(&key) {
-            return Ok(ProxyStatus {
-                server_key: key,
-                name: existing.name.clone(),
-                port: existing.port,
-            });
+        {
+            let guard = self.inner.lock().await;
+            if let Some(existing) = guard.get(&key) {
+                return Ok(ProxyStatus {
+                    server_key: key,
+                    name: existing.name.clone(),
+                    port: existing.port,
+                });
+            }
+            if guard.len() >= MAX_PROXIES {
+                bail!("SOCKS5 代理数量已达上限（{MAX_PROXIES}）");
+            }
         }
 
         // Eagerly establish and verify the SSH connection for remote tunnels
@@ -268,7 +278,11 @@ impl ProxyRegistry {
             .insert(key.clone(), Arc::clone(&proxy));
 
         let task_proxy = Arc::clone(&proxy);
-        tokio::spawn(async move { run_listener(listener, task_proxy).await });
+        let registry_inner = Arc::clone(&self.inner);
+        let task_key = key.clone();
+        tokio::spawn(async move {
+            run_listener(listener, task_proxy, registry_inner, task_key).await;
+        });
         debug!(%key, port = %actual_port, "socks5 proxy started");
         Ok(ProxyStatus {
             server_key: key,
@@ -343,27 +357,60 @@ impl ProxyRegistry {
 }
 
 /// 运行一个服务器的 SOCKS5 监听循环:接受本地连接,每连接独立任务转发。
-async fn run_listener(listener: TcpListener, proxy: Arc<Socks5Proxy>) {
+async fn run_listener(
+    listener: TcpListener,
+    proxy: Arc<Socks5Proxy>,
+    registry: Arc<Mutex<HashMap<String, Arc<Socks5Proxy>>>>,
+    key: String,
+) {
+    let conns = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNS));
     loop {
         tokio::select! {
             _ = proxy.shutdown.wait() => break,
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&conns).try_acquire_owned() else {
+                            debug!(port = %proxy.port, "socks5 connection limit reached");
+                            continue;
+                        };
                         let task = Arc::clone(&proxy);
                         tokio::spawn(async move {
-                            if let Err(err) = handle_connection(&task, stream).await {
-                                debug!(port = %task.port, ?err, "socks5 connection closed");
+                            let _permit = permit;
+                            tokio::select! {
+                                _ = task.shutdown.wait() => {}
+                                res = handle_connection(&task, stream) => {
+                                    if let Err(err) = res {
+                                        debug!(port = %task.port, ?err, "socks5 connection closed");
+                                    }
+                                }
                             }
                         });
                     }
                     Err(err) => {
-                        warn!(port = %proxy.port, ?err, "socks5 listener error, stopping");
-                        break;
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                        ) {
+                            continue;
+                        }
+                        warn!(port = %proxy.port, ?err, "socks5 listener accept error, backing off");
+                        tokio::select! {
+                            _ = proxy.shutdown.wait() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                        }
                     }
                 }
             }
         }
+    }
+    // Remove stale entry if this listener exited unexpectedly while still
+    // registered.
+    let mut guard = registry.lock().await;
+    if guard.get(&key).is_some_and(|p| Arc::ptr_eq(p, &proxy)) {
+        guard.remove(&key);
     }
 }
 
@@ -435,6 +482,15 @@ async fn open_ssh_target_once(proxy: &Socks5Proxy, host: &str, port: u16) -> Res
     Ok(Box::new(ssh::open_target(&*handle, host, port).await?))
 }
 
+/// Constant-time byte-slice comparison for SOCKS5 username/password checks.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
 /// 完成 SOCKS5 版本协商(no-auth 或 RFC 1929 用户名/密码)与 CONNECT 请求解析;
 /// 目标任意 host:port。`auth = Some((user, pass))` 时要求认证,`None` 时
 /// no-auth。
@@ -474,7 +530,9 @@ async fn socks5_handshake(
             stream.read_exact(&mut plen).await?;
             let mut pwd = vec![0u8; plen[0] as usize];
             stream.read_exact(&mut pwd).await?;
-            if uname.as_slice() == username.as_bytes() && pwd.as_slice() == password.as_bytes() {
+            let user_ok = ct_eq(&uname, username.as_bytes());
+            let pass_ok = ct_eq(&pwd, password.as_bytes());
+            if user_ok & pass_ok {
                 stream.write_all(&[0x01, 0x00]).await?;
             } else {
                 stream.write_all(&[0x01, 0x01]).await?;

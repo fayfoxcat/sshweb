@@ -46,6 +46,7 @@ export function createStatsPolling() {
   let timer: ReturnType<typeof setInterval> | null = null;
   /** When the single in-flight request was started, or `null` when idle. */
   let inflightAt: number | null = null;
+  let inflightCtrl: AbortController | null = null;
   let visible = true;
 
   async function pollOnce(params: StatsParams, force = false) {
@@ -60,9 +61,12 @@ export function createStatsPolling() {
     // window) does not stay blank until a `visibilitychange` arrives.
     if (!visible && !force) return;
     // One request at a time (see the doc comment). A request older than
-    // `STALE_STATS_MS` released its slot even if its promise never settled.
+    // `STALE_STATS_MS` is aborted before starting its replacement.
     const now = performance.now();
     if (inflightAt !== null && now - inflightAt < STALE_STATS_MS) return;
+    inflightCtrl?.abort();
+    const ctrl = new AbortController();
+    inflightCtrl = ctrl;
     const sessionName = params.sessionName();
     const shellServers = params.shellServers();
     const url =
@@ -73,9 +77,10 @@ export function createStatsPolling() {
         : "/api/stats";
     inflightAt = now;
     try {
-      const res = await fetch(url);
-      if (res.status !== 200) return;
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (ctrl.signal.aborted || res.status !== 200) return;
       const data = await res.json();
+      if (ctrl.signal.aborted) return;
       // Stored under the id the request was made for, which is the shell the
       // numbers belong to — switching tabs while it was in flight does not
       // misattribute them.
@@ -90,12 +95,15 @@ export function createStatsPolling() {
         },
       }));
     } catch {
-      // Ignore transient failures; keep the previous values.
+      // Ignore transient/aborted failures; keep the previous values.
     } finally {
       // Only release the slot if it is still this request's: a request that
       // outlived `STALE_STATS_MS` may already have been superseded, and
       // clearing the newer marker would allow a second one in flight.
-      if (inflightAt === now) inflightAt = null;
+      if (inflightAt === now) {
+        inflightAt = null;
+        inflightCtrl = null;
+      }
     }
   }
 
@@ -120,6 +128,8 @@ export function createStatsPolling() {
       clearInterval(timer);
       timer = null;
     }
+    inflightCtrl?.abort();
+    inflightCtrl = null;
     inflightAt = null;
   }
 

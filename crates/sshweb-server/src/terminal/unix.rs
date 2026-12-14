@@ -12,7 +12,7 @@ use nix::libc::{login_tty, TIOCSWINSZ};
 use nix::pty::{self, Winsize};
 use nix::sys::signal::{kill, Signal::SIGKILL};
 use nix::sys::wait::waitpid;
-use nix::unistd::{execvp, fork, ForkResult, Pid};
+use nix::unistd::{execvpe, fork, ForkResult, Pid};
 use pin_project::{pin_project, pinned_drop};
 use tokio::fs::File;
 use tokio::io::{self, AsyncRead, AsyncWrite};
@@ -49,15 +49,14 @@ impl Terminal {
             tracing::debug!(%name, %value, "forcing a UTF-8 locale for the local shell");
         }
 
-        // The slave file descriptor was created by openpty() and is forked here.
-        let child = Self::fork_child(shell, cwd, result.slave.as_raw_fd(), locale)?;
-
-        // We need to clone the file object to prevent livelocks in Tokio, when multiple
-        // reads and writes happen concurrently on the same file descriptor. This is a
-        // current limitation of how the `tokio::fs::File` struct is implemented, due to
-        // its blocking I/O on a separate thread.
+        // Clone the master fd BEFORE `fork` so a `try_clone` failure can never
+        // leak an already-forked child shell process (the child closes all fds
+        // >= 3 via `closefrom(3)` right after `login_tty`).
         let master_read = File::from(std::fs::File::from(result.master));
         let master_write = master_read.try_clone().await?;
+
+        // The slave file descriptor was created by openpty() and is forked here.
+        let child = Self::fork_child(shell, cwd, result.slave.as_raw_fd(), locale)?;
 
         trace!(%child, "creating new terminal");
 
@@ -82,74 +81,69 @@ impl Terminal {
         slave_port: RawFd,
         locale: Option<(&'static str, &str)>,
     ) -> Result<Pid> {
+        // Pre-allocate every CString and the full child `envp` in the parent
+        // BEFORE `fork()` so the child performs zero heap allocations and never
+        // acquires std's global environment lock in a multi-threaded process.
         let shell = CString::new(shell.to_owned())?;
+        let cwd = match cwd {
+            Some(dir) if !dir.is_empty() => Some(CString::new(dir)?),
+            _ => None,
+        };
+        let mut env_map: Vec<(String, String)> = env::vars()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "TERM" | "COLORTERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION"
+                ) && locale.is_none_or(|(lk, _)| k != lk)
+            })
+            .collect();
+        env_map.push(("TERM".into(), "xterm-256color".into()));
+        env_map.push(("COLORTERM".into(), "truecolor".into()));
+        env_map.push(("TERM_PROGRAM".into(), "sshweb".into()));
+        if let Some((name, value)) = locale {
+            env_map.push((name.into(), value.into()));
+        }
+        let env_cstrings: Vec<CString> = env_map
+            .into_iter()
+            .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
+            .collect();
+        let env_refs: Vec<&CStr> = env_cstrings.iter().map(CString::as_c_str).collect();
 
-        // Safety: This does not use any async-signal-unsafe operations in the child
-        // branch, such as memory allocation.
+        // Safety: child branch only calls async-signal-safe syscalls
+        // (`login_tty`, `closefrom`, `chdir`, `execvpe`, `_exit`).
         match unsafe { fork() }? {
             ForkResult::Parent { child } => Ok(child),
-            ForkResult::Child => match Self::execv_child(&shell, cwd, slave_port, locale) {
-                Ok(infallible) => match infallible {},
-                Err(_) => std::process::exit(1),
-            },
+            ForkResult::Child => {
+                match Self::execv_child(&shell, cwd.as_deref(), slave_port, &env_refs) {
+                    Ok(infallible) => match infallible {},
+                    Err(_) => unsafe { nix::libc::_exit(1) },
+                }
+            }
         }
     }
 
     fn execv_child(
         shell: &CStr,
-        cwd: Option<&str>,
+        cwd: Option<&CStr>,
         slave_port: RawFd,
-        locale: Option<(&'static str, &str)>,
+        envp: &[&CStr],
     ) -> Result<Infallible, Errno> {
         // Safety: The slave file descriptor was created by openpty().
         Errno::result(unsafe { login_tty(slave_port) })?;
-        // Safety: This is called immediately before an execv(), and there are no other
-        // threads in this process to interact with its file descriptor table.
+        // Safety: This is called immediately before an execvpe(), and there are no
+        // other threads in this process to interact with its file descriptor
+        // table.
         unsafe { CloseFdsBuilder::new().closefrom(3) };
 
         // Change to the requested working directory before starting the shell.
         if let Some(cwd) = cwd {
-            if !cwd.is_empty() {
-                let cwd = std::ffi::CString::new(cwd).map_err(|_| Errno::EINVAL)?;
-                Errno::result(unsafe { nix::libc::chdir(cwd.as_ptr()) })?;
-            }
+            Errno::result(unsafe { nix::libc::chdir(cwd.as_ptr()) })?;
         }
 
-        // Set terminal environment variables appropriately. Note that these
-        // `set_var` calls allocate and take std's environment lock inside a
-        // forked child of a multi-threaded process; that is only tolerable
-        // because the child `execvp`s immediately and never touches the
-        // environment again. The textbook alternative (build the whole envp in
-        // the parent and call `execvpe`) is a separate change and is not needed
-        // for correctness here.
-        env::set_var("TERM", "xterm-256color");
-        env::set_var("COLORTERM", "truecolor");
-        env::set_var("TERM_PROGRAM", "sshweb");
-        env::remove_var("TERM_PROGRAM_VERSION");
-
-        // 已知坑 97: a local shell is the only shell in this product that does
-        // not come from a login program — `ssh`/`su`/a desktop session get
-        // their locale from PAM's `pam_env`, while this bare `execvp` inherits
-        // sshweb's own environment. On a server started from an init script
-        // that means `LANG=C` (or nothing at all = glibc's C locale), and
-        // coreutils then escapes every non-ASCII filename as
-        // `''$'\345\205\254\345\205\261'` instead of printing 中文. The value
-        // is resolved by the parent before the fork and names the variable it
-        // has to replace (`LC_ALL`/`LC_CTYPE`/`LANG`), because setting `LANG`
-        // alone does nothing when a higher-precedence variable is in effect.
-        if let Some((name, value)) = locale {
-            env::set_var(name, value);
-        }
-
-        // Start the process as a *login* shell, so `/etc/profile` and
-        // `/etc/profile.d/*.sh` are read exactly like `ssh host` does. Without
-        // `-l` the shell only reads its own rc file, and anything injected into
-        // the PATH by profile.d (a database client, a language toolchain) is
-        // missing — the local twin of 已知坑 76. `-l` is understood by
-        // bash/dash/zsh/ksh/fish alike; the dash-prefixed `argv[0]` convention
-        // is equivalent for bash/dash but fish rejects it, so `-l` is what we
-        // pass.
-        execvp(shell, &[shell, c"-l"])
+        // Start the process as a *login* shell (`-l`), so `/etc/profile` and
+        // `/etc/profile.d/*.sh` are read (已知坑 76/78). Locale override (已知坑
+        // 97) and terminal env vars are already baked into `envp`.
+        execvpe(shell, &[shell, c"-l"], envp)
     }
 
     /// Get the window size of the TTY. Only used by unit tests (production
@@ -211,7 +205,9 @@ impl PinnedDrop for Terminal {
         let child = *this.child;
         trace!(%child, "dropping terminal");
 
-        // Kill the child process on closure so that it doesn't keep running.
+        // Kill the child's entire process group (created by `login_tty`) so
+        // grandchildren don't survive as orphans, plus the child PID directly.
+        kill(Pid::from_raw(-child.as_raw()), SIGKILL).ok();
         kill(child, SIGKILL).ok();
 
         // Reap the zombie process in a background thread.

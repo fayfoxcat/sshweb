@@ -52,31 +52,47 @@ const MAX_SNIPPETS: usize = 2000;
 /// 单条片段的字符数上限。命令片段是给人看的短命令,不是脚本仓库。
 const MAX_SNIPPET_CHARS: usize = 8000;
 
+/// Browser-facing configuration snapshot returned by `GET /api/config` and
+/// `POST /api/config/import`. Deliberately excludes `keys` (which hold raw
+/// OpenSSH PEM private keys — keys are served exclusively via `/api/keys` as
+/// [`KeyInfo`]) and `host_keys`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSettings {
+    /// Saved SSH server configurations.
+    pub servers: Vec<StoredServerConfig>,
+    /// Local-machine settings.
+    pub local: LocalSettings,
+    /// Saved command snippets.
+    pub snippets: Vec<CommandSnippet>,
+}
+
+impl From<&ServerSettings> for PublicSettings {
+    fn from(settings: &ServerSettings) -> Self {
+        Self {
+            servers: settings.servers.clone(),
+            local: settings.local.clone(),
+            snippets: settings.snippets.clone(),
+        }
+    }
+}
+
 /// The body of `PUT /api/config`, the browser's only settings write.
 ///
 /// Deliberately narrower than [`ServerSettings`]: the payload carries only the
 /// sections the browser UI owns, and every optional one means "leave the stored
-/// value alone" when absent. `local` must be distinguishable as "absent" from
-/// "explicitly cleared", which is why it is an `Option` here while the stored
-/// field is a plain [`LocalSettings`] — and it is also why an old (stale) tab
-/// that PUTs servers only cannot wipe the local-machine settings (已知坑 81).
+/// value alone" when absent. SSH keys are managed exclusively via `/api/keys`
+/// and are never overwritten through `PUT /api/config`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveSettingsRequest {
     /// Saved SSH server configurations (the whole list; the browser owns it).
     #[serde(default)]
     pub servers: Vec<StoredServerConfig>,
-    /// SSH keys — see [`ConfigStore::save_settings`] for the non-empty rule.
-    #[serde(default)]
-    pub keys: Vec<StoredKey>,
     /// 「本机」设置;`None` = 不改动已存的值。
     #[serde(default)]
     pub local: Option<LocalSettings>,
     /// 命令片段;`None` = 不改动已存的值,`Some(vec![])` = **清空**。
-    ///
-    /// 与 `local` 同一个理由:删掉最后一条片段是合法操作,所以「没提到这一
-    /// 段」与「显式给空」必须能区分,不能用 `keys` 的「非空才合并」(那会把
-    /// 删除吃掉)。
     #[serde(default)]
     pub snippets: Option<Vec<CommandSnippet>>,
 }

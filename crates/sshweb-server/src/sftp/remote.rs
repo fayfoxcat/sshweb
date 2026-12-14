@@ -468,7 +468,8 @@ async fn remove_tree(sftp: &Sftp, path: &Path, depth: u32) -> Result<()> {
     while let Some(item) = rd.next().await {
         let entry = item.map_err(|e| anyhow::anyhow!("{e}"))?;
         let name = entry.filename();
-        if name.to_string_lossy() == "." || name.to_string_lossy() == ".." {
+        let name_lossy = name.to_string_lossy();
+        if !is_safe_child_name(&name_lossy) {
             continue;
         }
         children.push(path.join(&*name));
@@ -513,6 +514,18 @@ pub async fn rename_remote(
         result
     })
     .await
+}
+
+/// Reject directory entry names returned by a remote SFTP server that could
+/// escape the parent directory (`"."`, `".."`, or anything containing path
+/// separators or NUL bytes).
+fn is_safe_child_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 /// Whether `path` is a symbolic link (mode type bits `MODE_LINK`).
@@ -570,7 +583,7 @@ pub(crate) async fn walk_remote(
         while let Some(item) = rd.next().await {
             let entry = item?;
             let name = entry.filename().to_string_lossy().into_owned();
-            if name == "." || name == ".." {
+            if !is_safe_child_name(&name) {
                 continue;
             }
             Box::pin(walk_remote(
@@ -672,7 +685,7 @@ async fn plan_tree(
                 Err(_) => return Err(anyhow::anyhow!("读取目录超时")),
             };
             let name = entry.filename().to_string_lossy().into_owned();
-            if name == "." || name == ".." {
+            if !is_safe_child_name(&name) {
                 continue;
             }
             names.push(name);

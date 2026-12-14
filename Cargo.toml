@@ -13,11 +13,11 @@ keywords = ["ssh", "web", "terminal", "sftp"]
 
 [workspace.dependencies]
 anyhow = "1.0.62"
-aes-gcm = "0.10.3"
-argon2 = "0.5.3"
-clap = { version = "4.5.17", features = ["derive"] }
+aes-gcm = "0.11.1"
+argon2 = "0.6.0"
+lexopt = "0.3"
 openssh-sftp-client = "0.15"
-rand = "0.8.5"
+rand = "0.10.2"
 serde = { version = "1.0.188", features = ["derive"] }
 serde_json = "1.0.106"
 sshweb-core = { version = "0.5.0", path = "crates/sshweb-core" }

@@ -143,60 +143,111 @@ impl Listener for NoDelayListener {
     }
 }
 
+/// Maximum number of concurrent in-flight TLS handshakes. Moving handshakes
+/// out of axum's serial accept loop stops a single stalled TCP peer from
+/// blocking all legitimate HTTPS clients for `TLS_HANDSHAKE_TIMEOUT`.
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 64;
+
 /// A [`Listener`] that wraps each accepted stream in a TLS session. axum 0.8's
 /// [`Listener::accept`] is infallible, so a TLS handshake failure (a plaintext
 /// client hitting the TLS port) simply accepts the next connection.
-pub struct TlsListener<L> {
-    inner: L,
+pub struct TlsListener<L: Listener> {
+    inner: Option<L>,
+    local_addr: Option<L::Addr>,
     acceptor: TlsAcceptor,
+    ready_rx: Option<tokio::sync::mpsc::Receiver<(TlsStream<L::Io>, L::Addr)>>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl<L> TlsListener<L> {
-    /// Wrap a listener with a TLS server configuration.
-    pub fn new(inner: L, config: ServerConfig) -> Self {
-        Self {
-            inner,
-            acceptor: TlsAcceptor::from(Arc::new(config)),
+impl<L: Listener> Drop for TlsListener<L> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.accept_task.take() {
+            handle.abort();
         }
     }
 }
 
-impl<L: Listener> Listener for TlsListener<L> {
+impl<L: Listener> TlsListener<L> {
+    /// Wrap a listener with a TLS server configuration.
+    pub fn new(inner: L, config: ServerConfig) -> Self {
+        let local_addr = inner.local_addr().ok();
+        Self {
+            inner: Some(inner),
+            local_addr,
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            ready_rx: None,
+            accept_task: None,
+        }
+    }
+}
+
+impl<L> Listener for TlsListener<L>
+where
+    L: Listener,
+    L::Addr: Clone,
+{
     type Addr = L::Addr;
     type Io = TlsStream<L::Io>;
 
-    /// Accept the next connection and complete its TLS handshake, dropping the
-    /// connection if the handshake fails or takes longer than
-    /// [`TLS_HANDSHAKE_TIMEOUT`].
+    /// Accept the next connection whose TLS handshake has completed.
     ///
-    /// The timeout is what keeps the listener alive: axum accepts serially, so
-    /// a peer that opens the TCP connection and then says nothing (a port
-    /// scan, `nc -z`, a middlebox that blackholes the ClientHello) held the
-    /// only accept loop forever — the whole HTTPS listener stopped serving new
-    /// connections until that socket timed out on its own, if ever. Failures
-    /// are expected noise on a public port (plaintext probes, scanners), so
-    /// they are logged at debug level and the loop moves on.
+    /// Handshakes run concurrently in bounded background tasks (up to
+    /// [`MAX_CONCURRENT_TLS_HANDSHAKES`]), each capped by
+    /// [`TLS_HANDSHAKE_TIMEOUT`], so a peer that opens TCP and never sends a
+    /// `ClientHello` cannot stall other HTTPS clients.
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (raw, addr) = self.inner.accept().await;
-            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, self.acceptor.accept(raw)).await {
-                Ok(Ok(tls)) => return (tls, addr),
-                Ok(Err(err)) => {
-                    // Handshake failed (plaintext client, bad SNI, aborted
-                    // mid-handshake): drop this connection, keep listening.
-                    tracing::debug!(?err, "TLS handshake failed");
+        if self.ready_rx.is_none() {
+            let mut inner = self
+                .inner
+                .take()
+                .expect("TlsListener inner already started");
+            let acceptor = self.acceptor.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(MAX_CONCURRENT_TLS_HANDSHAKES);
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                        break;
+                    };
+                    let (raw, addr) = inner.accept().await;
+                    let acceptor = acceptor.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(raw))
+                            .await
+                        {
+                            Ok(Ok(tls)) => {
+                                let _ = tx.send((tls, addr)).await;
+                            }
+                            Ok(Err(err)) => {
+                                tracing::debug!(?err, "TLS handshake failed");
+                            }
+                            Err(_) => {
+                                tracing::debug!("TLS handshake timed out");
+                            }
+                        }
+                    });
                 }
-                Err(_) => {
-                    // Handshake stalled: the connection is dropped with the
-                    // future, freeing the accept loop.
-                    tracing::debug!("TLS handshake timed out");
-                }
-            }
+            });
+            self.ready_rx = Some(rx);
+            self.accept_task = Some(handle);
+        }
+
+        let rx = self.ready_rx.as_mut().expect("ready_rx initialized");
+        match rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+        if let Some(inner) = &self.inner {
+            return inner.local_addr();
+        }
+        self.local_addr
+            .clone()
+            .ok_or_else(|| std::io::Error::other("TLS listener local_addr unavailable"))
     }
 }
 

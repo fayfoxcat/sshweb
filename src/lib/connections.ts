@@ -96,6 +96,15 @@ const serverStore = writable<ServerSettings>({
 /** Authenticated server configurations. No SSH secrets are persisted in the browser. */
 export const servers = serverStore;
 
+/** Clear all in-memory server credentials/settings (called on logout / auth loss). */
+export function resetServers(): void {
+  serverStore.set({
+    servers: [],
+    local: defaultLocalSettings(),
+    snippets: [],
+  });
+}
+
 /** Normalize a partial server shape into a full `ServerConfig`. */
 function serverConfig(values: {
   id: string;

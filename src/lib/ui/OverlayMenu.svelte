@@ -39,7 +39,7 @@
 >
   <div
     class="relative bg-[#111] sm:border border-zinc-800 px-6 py-10 sm:py-6
-     h-screen sm:h-auto max-h-screen sm:rounded-lg overflow-y-auto no-bar"
+     h-screen sm:h-auto max-h-screen sm:rounded-lg overflow-y-auto no-scrollbar"
   >
     {#if showCloseButton}
       <button
@@ -61,12 +61,3 @@
     {@render children?.()}
   </div>
 </Dialog>
-
-<style>
-  .no-bar {
-    scrollbar-width: none;
-  }
-  .no-bar::-webkit-scrollbar {
-    display: none;
-  }
-</style>

@@ -116,10 +116,16 @@ impl Server {
 
         // Reap idle sessions (no attached client for the TTL) on a sweep.
         let sweep_state = self.state.clone();
+        let sweep_terminated = self.shutdown.wait();
         tokio::spawn(async move {
+            tokio::pin!(sweep_terminated);
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                sweep_state.reclaim_idle();
+                tokio::select! {
+                    _ = &mut sweep_terminated => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                        sweep_state.reclaim_idle();
+                    }
+                }
             }
         });
 

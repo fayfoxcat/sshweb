@@ -1,95 +1,244 @@
 use std::{
+    ffi::OsString,
     io::{Read, Write},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     process::ExitCode,
 };
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use lexopt::prelude::*;
 use sshweb_server::{Server, ServerOptions};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info};
 
-/// The sshweb server CLI interface.
-#[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None)]
+/// The sshweb server CLI arguments.
+#[derive(Debug, PartialEq, Eq)]
 struct Args {
     /// Subcommand (export/import config, or run the server).
-    #[clap(subcommand)]
     command: Option<Command>,
-
     /// Specify port to listen on.
-    #[clap(long, short = 'p', default_value_t = 2223)]
     port: u16,
-
     /// Which IP address or network interface to listen on. Defaults to `::`
     /// (dual-stack IPv4+IPv6); use `0.0.0.0` for IPv4 only.
-    #[clap(long, value_parser, default_value = "::")]
     listen: IpAddr,
-
     /// Command used to spawn terminal shells.
-    #[clap(long)]
     shell: Option<String>,
-
     /// Path to the encrypted server configuration file.
-    #[clap(long)]
     config: Option<PathBuf>,
-
     /// PEM TLS certificate; both this and `--tls-key` enable HTTPS serving.
-    #[clap(long)]
     tls_cert: Option<PathBuf>,
-
     /// PEM TLS private key; both this and `--tls-cert` enable HTTPS serving.
-    #[clap(long)]
     tls_key: Option<PathBuf>,
-
     /// How long (seconds) an idle session (no connected browser) is kept
     /// alive before its terminal processes are reaped.
-    #[clap(long)]
     session_ttl: Option<u64>,
     /// Run the server in the background, detached from the terminal. Logs are
     /// appended to the `--log` file (default: `sshweb.log` in the working
     /// directory); the launching shell prompt returns immediately.
-    #[clap(long, short = 'd')]
     detach: bool,
-
     /// Log file for a detached (`-d`) server. Only meaningful with `-d`.
-    #[clap(long, requires = "detach")]
     log: Option<PathBuf>,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
-    /// Export the whole encrypted configuration (servers + keys, incl.
-    /// private keys inside the ciphertext) to stdout or a file.
-    Export {
-        /// Output file (defaults to stdout). The bytes are the `config.enc`
-        /// JSON, so `> backup.enc` / `-o backup.enc` both work.
-        #[clap(long, short)]
-        output: Option<PathBuf>,
-    },
-    /// Import a previously-exported encrypted configuration file
-    /// (`config.enc` JSON) and replace the current config.
-    Import {
-        /// The backup file to restore (the `config.enc` JSON exported by
-        /// `export`).
-        input: PathBuf,
-    },
-    /// List the saved SSH keys (public parts only; private keys never leave
-    /// the encrypted config file). Prompts for the access password.
+    /// Export the whole encrypted configuration to stdout or a file.
+    Export { output: Option<PathBuf> },
+    /// Import a previously-exported encrypted configuration file.
+    Import { input: PathBuf },
+    /// List saved SSH keys (public parts only).
     Keys,
-    /// Change the page access password (prompts for the current and new
-    /// password; all settings are preserved and re-encrypted).
+    /// Change the page access password.
     ResetPassword,
-    /// Print the configuration store status (path, server/key counts). Does
-    /// not require a password.
+    /// Print the configuration store status.
     Status,
-    /// List the configured servers (host, username, auth method; never the
-    /// password). Prompts for the access password.
+    /// List configured servers (without passwords).
     Servers,
     /// Print the version of the sshweb server.
     Version,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliOutcome {
+    Run(Args),
+    Help,
+    Version,
+}
+
+const HELP_TEXT: &str = "\
+A browser-based web SSH terminal and remote file manager.
+
+Usage: sshweb [OPTIONS] [COMMAND]
+
+Commands:
+  export [-o <FILE>]   Export the encrypted configuration (defaults to stdout)
+  import <FILE>        Import and replace the encrypted configuration
+  keys                 List saved SSH keys (prompts for access password)
+  reset-password       Reset the access password (re-encrypts all settings)
+  status               Show configuration store status
+  servers              List configured servers (prompts for access password)
+  version              Print version
+
+Options:
+  -p, --port <PORT>          Port to listen on [default: 2223]
+      --listen <IP>          IP address to listen on [default: ::]
+      --shell <CMD>          Command used to spawn local terminal shells
+      --config <PATH>        Path to the encrypted configuration file
+      --tls-cert <PATH>      PEM TLS certificate (requires --tls-key)
+      --tls-key <PATH>       PEM TLS private key (requires --tls-cert)
+      --session-ttl <SECS>   Idle session timeout in seconds [default: 1800]
+  -d, --detach               Run detached in the background
+      --log <PATH>           Log file for -d [default: sshweb.log]
+  -h, --help                 Print help
+  -V, --version              Print version";
+
+fn parse_args_from<I, T>(iter: I) -> std::result::Result<CliOutcome, String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut parser = lexopt::Parser::from_iter(iter);
+    let mut args = Args {
+        command: None,
+        port: 2223,
+        listen: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        shell: None,
+        config: None,
+        tls_cert: None,
+        tls_key: None,
+        session_ttl: None,
+        detach: false,
+        log: None,
+    };
+
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Short('h') | Long("help") => return Ok(CliOutcome::Help),
+            Short('V') | Long("version") => return Ok(CliOutcome::Version),
+            Short('p') | Long("port") => {
+                args.port = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .parse()
+                    .map_err(|e: lexopt::Error| e.to_string())?;
+            }
+            Long("listen") => {
+                args.listen = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .parse()
+                    .map_err(|e: lexopt::Error| e.to_string())?;
+            }
+            Long("shell") => {
+                args.shell = Some(
+                    parser
+                        .value()
+                        .map_err(|e| e.to_string())?
+                        .string()
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            Long("config") => {
+                args.config = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
+            }
+            Long("tls-cert") => {
+                args.tls_cert = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
+            }
+            Long("tls-key") => {
+                args.tls_key = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
+            }
+            Long("session-ttl") => {
+                args.session_ttl = Some(
+                    parser
+                        .value()
+                        .map_err(|e| e.to_string())?
+                        .parse()
+                        .map_err(|e: lexopt::Error| e.to_string())?,
+                );
+            }
+            Short('d') | Long("detach") => {
+                args.detach = true;
+            }
+            Long("log") => {
+                args.log = Some(PathBuf::from(parser.value().map_err(|e| e.to_string())?));
+            }
+            Value(val) => {
+                let sub = val.string().map_err(|e| e.to_string())?;
+                args.command = Some(match sub.as_str() {
+                    "export" => {
+                        let mut output = None;
+                        while let Some(sub_arg) = parser.next().map_err(|e| e.to_string())? {
+                            match sub_arg {
+                                Short('h') | Long("help") => return Ok(CliOutcome::Help),
+                                Short('o') | Long("output") => {
+                                    output = Some(PathBuf::from(
+                                        parser.value().map_err(|e| e.to_string())?,
+                                    ));
+                                }
+                                Long("config") => {
+                                    args.config = Some(PathBuf::from(
+                                        parser.value().map_err(|e| e.to_string())?,
+                                    ));
+                                }
+                                other => return Err(other.unexpected().to_string()),
+                            }
+                        }
+                        Command::Export { output }
+                    }
+                    "import" => {
+                        let mut input = None;
+                        while let Some(sub_arg) = parser.next().map_err(|e| e.to_string())? {
+                            match sub_arg {
+                                Short('h') | Long("help") => return Ok(CliOutcome::Help),
+                                Long("config") => {
+                                    args.config = Some(PathBuf::from(
+                                        parser.value().map_err(|e| e.to_string())?,
+                                    ));
+                                }
+                                Value(v) if input.is_none() => input = Some(PathBuf::from(v)),
+                                other => return Err(other.unexpected().to_string()),
+                            }
+                        }
+                        let Some(input) = input else {
+                            return Err("missing required argument <FILE> for `import`".into());
+                        };
+                        Command::Import { input }
+                    }
+                    "keys" | "reset-password" | "status" | "servers" | "version" => {
+                        while let Some(sub_arg) = parser.next().map_err(|e| e.to_string())? {
+                            match sub_arg {
+                                Short('h') | Long("help") => return Ok(CliOutcome::Help),
+                                Long("config") => {
+                                    args.config = Some(PathBuf::from(
+                                        parser.value().map_err(|e| e.to_string())?,
+                                    ));
+                                }
+                                other => return Err(other.unexpected().to_string()),
+                            }
+                        }
+                        match sub.as_str() {
+                            "keys" => Command::Keys,
+                            "reset-password" => Command::ResetPassword,
+                            "status" => Command::Status,
+                            "servers" => Command::Servers,
+                            "version" => Command::Version,
+                            _ => unreachable!(),
+                        }
+                    }
+                    other => return Err(format!("unrecognized subcommand '{other}'")),
+                });
+                break;
+            }
+            other => return Err(other.unexpected().to_string()),
+        }
+    }
+
+    if args.log.is_some() && !args.detach {
+        return Err("the '--log' option requires '-d' / '--detach'".into());
+    }
+
+    Ok(CliOutcome::Run(args))
 }
 
 #[tokio::main]
@@ -296,10 +445,13 @@ fn daemonize(log: Option<PathBuf>) -> Result<()> {
         }
         ForkResult::Child => {
             setsid().context("setsid 失败")?;
+            use std::os::unix::fs::OpenOptionsExt;
+
             let log_path = log.unwrap_or_else(|| PathBuf::from("sshweb.log"));
             let log_file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .mode(0o600)
                 .open(&log_path)
                 .with_context(|| format!("打开日志文件 {} 失败", log_path.display()))?;
             let devnull = std::fs::File::open("/dev/null").context("打开 /dev/null 失败")?;
@@ -348,7 +500,21 @@ fn init_tracing() {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = match parse_args_from(std::env::args_os()) {
+        Ok(CliOutcome::Run(args)) => args,
+        Ok(CliOutcome::Help) => {
+            println!("{HELP_TEXT}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliOutcome::Version) => {
+            println!("sshweb {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("error: {err}\n\nFor more information, try '--help'.");
+            return ExitCode::from(2);
+        }
+    };
 
     // Config subcommands (export/import/keys/...) run in the foreground and
     // never start the server, so `-d` does not apply to them.
@@ -380,5 +546,92 @@ fn main() -> ExitCode {
             error!("{err:?}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_server_flags_parse() {
+        let CliOutcome::Run(args) = parse_args_from([
+            "sshweb",
+            "--listen",
+            "0.0.0.0",
+            "-p",
+            "40009",
+            "-d",
+            "--log",
+            "/tmp/a.log",
+            "--session-ttl",
+            "600",
+            "--shell",
+            "/bin/bash",
+            "--config",
+            "/tmp/c.enc",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(args.listen, "0.0.0.0".parse::<IpAddr>().unwrap());
+        assert_eq!(args.port, 40009);
+        assert!(args.detach);
+        assert_eq!(args.log, Some(PathBuf::from("/tmp/a.log")));
+        assert_eq!(args.session_ttl, Some(600));
+        assert_eq!(args.shell.as_deref(), Some("/bin/bash"));
+        assert_eq!(args.config, Some(PathBuf::from("/tmp/c.enc")));
+        assert!(args.command.is_none());
+    }
+
+    #[test]
+    fn log_requires_detach() {
+        let err = parse_args_from(["sshweb", "--log", "/tmp/a.log"]).unwrap_err();
+        assert!(err.contains("--detach"), "got: {err}");
+    }
+
+    #[test]
+    fn subcommands_accept_config_before_or_after() {
+        let CliOutcome::Run(args) =
+            parse_args_from(["sshweb", "--config", "/a.enc", "export", "-o", "/b.enc"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(args.config, Some(PathBuf::from("/a.enc")));
+        assert_eq!(
+            args.command,
+            Some(Command::Export {
+                output: Some(PathBuf::from("/b.enc"))
+            })
+        );
+
+        let CliOutcome::Run(args) =
+            parse_args_from(["sshweb", "import", "--config", "/a.enc", "/b.enc"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(args.config, Some(PathBuf::from("/a.enc")));
+        assert_eq!(
+            args.command,
+            Some(Command::Import {
+                input: PathBuf::from("/b.enc")
+            })
+        );
+    }
+
+    #[test]
+    fn help_and_version_flags() {
+        assert_eq!(
+            parse_args_from(["sshweb", "-V"]).unwrap(),
+            CliOutcome::Version
+        );
+        assert_eq!(
+            parse_args_from(["sshweb", "--help"]).unwrap(),
+            CliOutcome::Help
+        );
+        let CliOutcome::Run(args) = parse_args_from(["sshweb", "version"]).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(args.command, Some(Command::Version));
     }
 }

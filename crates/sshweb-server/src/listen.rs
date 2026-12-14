@@ -30,7 +30,7 @@ where
     let svc = web::app()
         .with_state(state.clone())
         .layer(middleware::from_fn(move |req, next| {
-            hsts(req, next, secure)
+            security_headers(req, next, secure)
         }))
         .layer(TraceLayer::new_for_http());
 
@@ -44,12 +44,25 @@ where
     Ok(())
 }
 
-/// Add `Strict-Transport-Security` when serving over HTTPS (安全审查 M2). On
-/// plain HTTP the header is omitted (browsers ignore it over HTTP anyway).
-async fn hsts(req: Request<axum::body::Body>, next: Next, secure: bool) -> Response {
+/// Attach baseline HTTP security headers to every response, plus HSTS when
+/// serving over HTTPS.
+async fn security_headers(req: Request<axum::body::Body>, next: Next, secure: bool) -> Response {
     let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
     if secure {
-        res.headers_mut().insert(
+        headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
             header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );

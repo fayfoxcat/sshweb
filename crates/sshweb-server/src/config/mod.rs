@@ -5,20 +5,20 @@ mod crypto;
 mod tests;
 mod types;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{bail, Context, Result};
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use parking_lot::{Mutex, RwLock};
-use rand::{rngs::OsRng, RngCore};
 pub use types::{
-    CommandSnippet, KeyInfo, SaveSettingsRequest, ServerRow, ServerSettings, Status, StoredKey,
-    StoredServerConfig,
+    CommandSnippet, KeyInfo, PublicSettings, SaveSettingsRequest, ServerRow, ServerSettings,
+    Status, StoredKey, StoredServerConfig,
 };
 
 use self::crypto::{
@@ -32,6 +32,10 @@ use crate::web::protocol::LocalSettings;
 const MIN_PASSWORD_LENGTH: usize = 6;
 const COOKIE_NAME: &str = "sshweb_auth";
 const STALE_AUTH: &str = "认证状态已失效，请重新登录";
+/// Server-side session token lifetime matching the cookie `Max-Age` (30 days).
+const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Hard cap on concurrent in-memory auth sessions to prevent unbounded growth.
+const MAX_AUTH_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone)]
 struct Unlocked {
@@ -47,7 +51,7 @@ pub struct ConfigStore {
     /// it from its own task (see [`PersistTarget`]).
     encrypted: Arc<Mutex<Option<EncryptedFile>>>,
     unlocked: RwLock<Option<Unlocked>>,
-    sessions: Mutex<HashSet<String>>,
+    sessions: Mutex<HashMap<String, Instant>>,
     /// Sessions that logged in with the one-time setup key and MUST change the
     /// access password before any other use (首次启动安装密钥,见 H1).
     pending_change: Mutex<HashSet<String>>,
@@ -81,7 +85,7 @@ impl ConfigStore {
             path,
             encrypted: Arc::new(Mutex::new(encrypted)),
             unlocked: RwLock::new(None),
-            sessions: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(HashMap::new()),
             pending_change: Mutex::new(HashSet::new()),
             setup_key: Mutex::new(None),
             secure_cookies: AtomicBool::new(false),
@@ -135,12 +139,26 @@ impl ConfigStore {
         self.encrypted.lock().is_some()
     }
 
-    /// Check whether a request carries a currently valid authentication cookie.
+    /// Check whether a request carries a currently valid (non-expired)
+    /// authentication cookie.
     pub fn is_authenticated(&self, cookie_header: Option<&str>) -> bool {
         let Some(token) = cookie_value(cookie_header, COOKIE_NAME) else {
             return false;
         };
-        self.sessions.lock().contains(token)
+        self.is_session_valid(token)
+    }
+
+    fn is_session_valid(&self, token: &str) -> bool {
+        let mut sessions = self.sessions.lock();
+        let Some(&created) = sessions.get(token) else {
+            return false;
+        };
+        if Instant::now().saturating_duration_since(created) >= SESSION_TTL {
+            sessions.remove(token);
+            self.pending_change.lock().remove(token);
+            return false;
+        }
+        true
     }
 
     /// Whether the given session logged in with the setup key and still must
@@ -183,18 +201,18 @@ impl ConfigStore {
     pub fn login(&self, password: &str) -> Result<String> {
         if !self.is_setup() {
             // First-boot: the only credential is the one-time setup key printed
-            // at startup. It is consumed on first use and the resulting session
-            // is forced to set a real access password before anything else.
-            let key = self
-                .setup_key
-                .lock()
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("安装密钥已失效，请重启服务查看新密钥"))?;
-            if !constant_time_eq(password.as_bytes(), key.as_bytes()) {
-                bail!("安装密钥错误");
+            // at startup. Hold the lock across verification + consumption so
+            // two concurrent logins cannot both redeem the same key.
+            {
+                let mut guard = self.setup_key.lock();
+                let key = guard
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("安装密钥已失效，请重启服务查看新密钥"))?;
+                if !constant_time_eq(password.as_bytes(), key.as_bytes()) {
+                    bail!("安装密钥错误");
+                }
+                *guard = None;
             }
-            // Consume the key only on a successful login.
-            *self.setup_key.lock() = None;
             let token = self.create_session();
             self.pending_change.lock().insert(token.clone());
             return Ok(token);
@@ -230,7 +248,7 @@ impl ConfigStore {
         let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256 key has fixed size");
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 aes_gcm::aead::Payload {
                     msg: &ciphertext,
                     aad: ASSOCIATED_DATA,
@@ -264,7 +282,7 @@ impl ConfigStore {
     ) -> Result<()> {
         let token =
             cookie_value(cookie_header, COOKIE_NAME).ok_or_else(|| anyhow::anyhow!("需要登录"))?;
-        if !self.sessions.lock().contains(token) {
+        if !self.is_session_valid(token) {
             bail!("需要登录");
         }
         // A setup-key session has no config yet: the only action allowed is
@@ -309,7 +327,8 @@ impl ConfigStore {
         drop(guard);
         // Keep the current session, drop every other one.
         let token = token.to_string();
-        self.sessions.lock().retain(|t| *t == token);
+        self.sessions.lock().retain(|t, _| *t == token);
+        self.pending_change.lock().retain(|t| *t == token);
         Ok(())
     }
 
@@ -337,7 +356,7 @@ impl ConfigStore {
         self.persist_and_commit(&unlocked)?;
         *self.unlocked.write() = Some(unlocked);
         self.pending_change.lock().remove(token);
-        self.sessions.lock().retain(|t| t == token);
+        self.sessions.lock().retain(|t, _| t == token);
         Ok(())
     }
 
@@ -345,6 +364,7 @@ impl ConfigStore {
     pub fn logout(&self, cookie_header: Option<&str>) {
         if let Some(token) = cookie_value(cookie_header, COOKIE_NAME) {
             self.sessions.lock().remove(token);
+            self.pending_change.lock().remove(token);
         }
         if self.sessions.lock().is_empty() {
             *self.unlocked.write() = None;
@@ -388,13 +408,8 @@ impl ConfigStore {
         settings: SaveSettingsRequest,
     ) -> Result<()> {
         self.with_state_mut(cookie_header, |state| {
-            // The browser's `PUT /api/config` manages only servers; SSH keys
-            // are handled by /api/keys. Preserve the stored keys unless the
-            // payload explicitly carries a non-empty list (avoid wiping them on
-            // save).
-            if !settings.keys.is_empty() {
-                state.settings.keys = settings.keys;
-            }
+            // SSH keys are managed exclusively via `/api/keys`; never let
+            // `PUT /api/config` overwrite `state.settings.keys`.
             // The browser owns the server list, but not the **probed** part of
             // it: `system` (arch + distro) is written by the connection probes
             // (`record_system_info`). A tab that loaded the list *before* a
@@ -821,10 +836,29 @@ impl ConfigStore {
     }
 
     fn create_session(&self) -> String {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        let bytes = random_array::<32>();
         let token = BASE64_STANDARD.encode(bytes);
-        self.sessions.lock().insert(token.clone());
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|t, created| {
+            let alive = now.saturating_duration_since(*created) < SESSION_TTL;
+            if !alive {
+                self.pending_change.lock().remove(t);
+            }
+            alive
+        });
+        while sessions.len() >= MAX_AUTH_SESSIONS {
+            let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, created)| *created)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            sessions.remove(&oldest);
+            self.pending_change.lock().remove(&oldest);
+        }
+        sessions.insert(token.clone(), now);
         token
     }
 
@@ -868,7 +902,7 @@ impl ConfigStore {
         let cipher = Aes256Gcm::new_from_slice(&unlocked.key).expect("AES-256 key has fixed size");
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 aes_gcm::aead::Payload {
                     msg: &plaintext,
                     aad: ASSOCIATED_DATA,

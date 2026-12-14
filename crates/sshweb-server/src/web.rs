@@ -60,13 +60,84 @@ struct HostKeyChangedPayload {
 /// at runtime. Unknown non-API routes fall back to the SPA shell.
 pub fn app() -> Router<Arc<ServerState>> {
     Router::new()
-        .nest("/api", backend())
+        .nest(
+            "/api",
+            backend().layer(axum::middleware::from_fn(same_origin_guard)),
+        )
         .fallback(embed_handler)
         // The SPA entry HTML must never be cached: a stale index.html would
         // reference old hashed chunks, so users keep getting the previous
         // frontend after a rebuild. The hashed JS/CSS assets are immutable and
         // can be cached long-term; only the HTML is revalidated.
         .layer(axum::middleware::from_fn(no_cache_html))
+}
+
+/// Reject cross-origin requests on state-changing HTTP methods and WebSocket
+/// upgrades (blocks CSWSH from same-site ports/subdomains and cross-site CSRF).
+///
+/// Browsers always send `Origin` on WebSocket upgrades and cross-origin
+/// `POST`/`PUT`/`DELETE` requests. When `Origin` is present its host[:port]
+/// must match `Host` (and require `https` when TLS is active). When
+/// `Sec-Fetch-Site` is present it must be `same-origin` or `none`.
+pub(crate) fn verify_same_origin(headers: &HeaderMap, secure: bool) -> Option<Response> {
+    if let Some(fetch_site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if !fetch_site.eq_ignore_ascii_case("same-origin")
+            && !fetch_site.eq_ignore_ascii_case("none")
+        {
+            return Some(error_response(
+                StatusCode::FORBIDDEN,
+                "拒绝跨站请求（Sec-Fetch-Site 不匹配）",
+            ));
+        }
+    }
+
+    let Some(origin_raw) = headers.get(axum::http::header::ORIGIN) else {
+        return None;
+    };
+    let Ok(origin) = origin_raw.to_str().map(str::trim) else {
+        return Some(error_response(
+            StatusCode::FORBIDDEN,
+            "无效的 Origin 请求头",
+        ));
+    };
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return Some(error_response(StatusCode::FORBIDDEN, "拒绝跨源请求"));
+    };
+    if secure && !scheme.eq_ignore_ascii_case("https") {
+        return Some(error_response(
+            StatusCode::FORBIDDEN,
+            "拒绝非 HTTPS 跨源请求",
+        ));
+    }
+    let origin_host = rest.split('/').next().unwrap_or("");
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return Some(error_response(StatusCode::FORBIDDEN, "缺少 Host 请求头"));
+    };
+    if !origin_host.eq_ignore_ascii_case(host) {
+        return Some(error_response(StatusCode::FORBIDDEN, "拒绝跨源请求"));
+    }
+    None
+}
+
+async fn same_origin_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method();
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        if let Some(resp) = verify_same_origin(req.headers(), false) {
+            return resp;
+        }
+    }
+    next.run(req).await
 }
 
 /// Serve a non-API request from the embedded frontend assets.
@@ -397,5 +468,44 @@ mod tests {
                 "{method} {path} 应进入 handler(401),拿到 405 说明方法没挂在这个路径上"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cross_origin_mutations_and_ws_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("sshweb-origin-{}", std::process::id()));
+        let options = ServerOptions {
+            config_path: Some(dir.join("config.enc")),
+            ..Default::default()
+        };
+        let router = app().with_state(Arc::new(ServerState::new(options).unwrap()));
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header("host", "127.0.0.1:2223")
+                    .header("origin", "http://127.0.0.1:3000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header("host", "127.0.0.1:2223")
+                    .header("origin", "http://127.0.0.1:2223")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 }

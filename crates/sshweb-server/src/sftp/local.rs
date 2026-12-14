@@ -213,8 +213,9 @@ pub fn copy_local(from: &str, to: &str) -> Result<()> {
         if meta.is_dir() {
             std::fs::create_dir_all(&target)
                 .with_context(|| format!("cannot create dir for copy: {target:?}"))?;
-        } else {
-            // Ensure the destination directory exists before copying a file.
+        } else if meta.is_file() {
+            // Skip FIFOs, sockets, and device nodes so `copy_local` never hangs
+            // a blocking worker thread on a named pipe.
             ensure_parent_dir(&target.to_string_lossy(), "cannot create dir for copy")?;
             std::fs::copy(path, &target)
                 .with_context(|| format!("cannot copy {path:?} to {target:?}"))?;

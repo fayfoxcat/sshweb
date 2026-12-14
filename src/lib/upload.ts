@@ -327,6 +327,24 @@ function restoreTasks() {
 }
 restoreTasks();
 
+const MAX_FINISHED_TASKS = 100;
+
+function trimFinishedTasks(tasks: UploadTask[]): UploadTask[] {
+  let finished = 0;
+  for (const t of tasks) {
+    if (t.status !== "running") finished += 1;
+  }
+  if (finished <= MAX_FINISHED_TASKS) return tasks;
+  let toDrop = finished - MAX_FINISHED_TASKS;
+  return tasks.filter((t) => {
+    if (t.status !== "running" && toDrop > 0) {
+      toDrop -= 1;
+      return false;
+    }
+    return true;
+  });
+}
+
 function addTask(init: Omit<UploadTask, "id" | "done" | "status">): UploadTask {
   const task: UploadTask = {
     ...init,
@@ -334,7 +352,7 @@ function addTask(init: Omit<UploadTask, "id" | "done" | "status">): UploadTask {
     done: 0,
     status: "running",
   };
-  uploadTasks.update((tasks) => [...tasks, task]);
+  uploadTasks.update((tasks) => trimFinishedTasks([...tasks, task]));
   // New task: visible in the panel at once, and its record must survive an
   // immediate refresh, so this write is not coalesced.
   tasksDirty = true;
@@ -416,6 +434,74 @@ export function clearUploadTasks() {
   uploadTasks.update((tasks) => tasks.filter((t) => t.status === "running"));
   tasksDirty = true;
   flushTasks();
+}
+
+/** Abort any running or queued uploads targeting a closed shell so their
+ *  watchdogs and FileReader handles stop immediately and don't buffer 4 MiB
+ *  chunks into a dead shell. */
+export function abortUploadsForShell(shellId: number): void {
+  let changed = false;
+  for (const up of [...uploads.values()]) {
+    if (up.targetShell !== shellId) continue;
+    const key = uploadKey(up.targetShell, up.targetPath);
+    uploads.delete(key);
+    clearWatchdog(up);
+    sendAbort(up);
+    updateTask(up.taskId, {
+      status: "error",
+      error: tr("file.taskInterrupted"),
+      queued: false,
+    });
+    releaseSlot(up);
+    changed = true;
+  }
+  if (changed) flushTasks();
+}
+
+/** Abort every running and queued upload (called when `<Session />` unmounts).
+ *  Clears watchdogs and releases File/Srocket references without sending frames
+ *  on a disposed socket. */
+export function abortAllUploads(): void {
+  const hadActive = uploads.size > 0 || waiting.length > 0;
+  for (const up of uploads.values()) {
+    clearWatchdog(up);
+  }
+  uploads.clear();
+  activeKeys.clear();
+  waiting.length = 0;
+  if (hadActive) {
+    uploadTasks.update((tasks) =>
+      tasks.map((t) =>
+        t.status === "running"
+          ? {
+              ...t,
+              status: "error" as const,
+              error: tr("file.taskInterrupted"),
+              queued: false,
+            }
+          : t,
+      ),
+    );
+    tasksDirty = true;
+    flushTasks();
+  }
+}
+
+/** Wipe all active uploads and persisted task history (called on logout /
+ *  session revocation so remote targets and filenames don't linger). */
+export function resetUploadState(): void {
+  abortAllUploads();
+  if (tasksFlushTimer !== null) {
+    clearTimeout(tasksFlushTimer);
+    tasksFlushTimer = null;
+  }
+  tasksDirty = false;
+  uploadTasks.set([]);
+  try {
+    sessionStorage.removeItem(UPLOAD_TASKS_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 /** Re-arm the upload's watchdog for the **oldest** outstanding deadline.

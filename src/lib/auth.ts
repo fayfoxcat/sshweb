@@ -1,8 +1,37 @@
-import { writable } from "svelte/store";
+import { get, writable } from "svelte/store";
 
 import { request } from "./api";
-import { loadServers } from "./connections";
-import { loadKeys } from "./keys";
+import { loadServers, resetServers } from "./connections";
+import {
+  EDITORS_STATE_KEY,
+  SESSION_STORAGE_KEY,
+  SFTP_VIEW_STORAGE_KEY,
+} from "./constants";
+import { hostKeyPrompt } from "./hostkey";
+import { loadKeys, resetKeys } from "./keys";
+import { resetProxies } from "./proxies";
+import { sessionCommands } from "./snippets";
+import { clearEditorDraftCache } from "./ui/Editor.svelte";
+import { resetUploadState } from "./upload";
+
+/** Scrub all client-side credentials, drafts, and session metadata whenever the
+ *  user logs out or the server reports the session is no longer authenticated. */
+function clearClientSecrets(): void {
+  resetServers();
+  resetKeys();
+  resetProxies();
+  sessionCommands.set({});
+  hostKeyPrompt.set(null);
+  clearEditorDraftCache();
+  resetUploadState();
+  try {
+    sessionStorage.removeItem(EDITORS_STATE_KEY);
+    sessionStorage.removeItem(SFTP_VIEW_STORAGE_KEY);
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 type AuthStatus = {
   setup: boolean;
@@ -38,12 +67,10 @@ async function postPassword(
  *
  *  **The one place that loads the protected configuration** (`loadServers` +
  *  `loadKeys`): on first paint, after login, after a password change and after
- *  a reconnect probe. It used to be duplicated by a `finalizeAuth()` helper in
- *  `login`/`changeAccessPassword`, which fetched `/api/config` and `/api/keys`
- *  a second time per login — and `loadServers` is a serial queue, so the
- *  duplicates also queued behind each other. Callers must not repeat the load:
- *  just `await fetchAuthStatus()`, which already sets the store. */
+ *  a reconnect probe. Callers must not repeat the load: just
+ *  `await fetchAuthStatus()`, which already sets the store. */
 export async function fetchAuthStatus(): Promise<AuthStatus> {
+  const wasAuthenticated = get(authStatus).authenticated;
   const result = await request<{
     setup: boolean;
     authenticated: boolean;
@@ -60,6 +87,8 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
   if (next.authenticated && !next.pendingChange) {
     await loadServers();
     await loadKeys();
+  } else if (wasAuthenticated && !next.authenticated) {
+    clearClientSecrets();
   }
   return next;
 }
@@ -87,13 +116,17 @@ export async function changeAccessPassword(
   await fetchAuthStatus();
 }
 
-/** Revoke the current session cookie. */
+/** Revoke the current session cookie and scrub all client-side secrets. */
 export async function logout(): Promise<void> {
-  await request<void>("/api/auth/logout", { method: "POST" });
-  authStatus.update((status) => ({
-    ...status,
-    authenticated: false,
-    pendingChange: false,
-    loading: false,
-  }));
+  try {
+    await request<void>("/api/auth/logout", { method: "POST" });
+  } finally {
+    clearClientSecrets();
+    authStatus.update((status) => ({
+      ...status,
+      authenticated: false,
+      pendingChange: false,
+      loading: false,
+    }));
+  }
 }
