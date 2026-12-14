@@ -23,6 +23,7 @@
     toWsServerConfig,
   } from "./connections";
   import { settings } from "./settings";
+  import { withBase } from "./base";
   import { Srocket } from "./srocket";
   import { lang, t } from "./i18n";
   import { makeToast } from "./toast";
@@ -439,7 +440,9 @@
     // `latency.ts`) until the tab is visible again.
     document.addEventListener("visibilitychange", onVisibilityChange);
     srocket = new Srocket<WsServer, WsClient>(
-      `/api/s/${encodeURIComponent(sessionKey)}`,
+      // `Srocket` turns a leading `/` into `ws(s)://<host><path>`, so the mount
+      // prefix has to be part of the path (已知坑 125).
+      withBase(`/api/s/${encodeURIComponent(sessionKey)}`),
       {
         onMessage(message) {
           rt.dispatch(message);

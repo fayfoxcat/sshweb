@@ -1,5 +1,6 @@
 import { writable } from "svelte/store";
 
+import { withBase } from "../base";
 import { STATS_POLL_MS } from "../constants";
 import type { WsServerConfig } from "../protocol";
 
@@ -69,12 +70,16 @@ export function createStatsPolling() {
     inflightCtrl = ctrl;
     const sessionName = params.sessionName();
     const shellServers = params.shellServers();
-    const url =
+    // The mount prefix belongs here, not in `fetch`: the poller bypasses
+    // `api.ts::request` (it needs its own abort controller), so it would
+    // otherwise hit the proxy's root (已知坑 125).
+    const url = withBase(
       sessionName && shellServers[activeId]
         ? `/api/stats?session=${encodeURIComponent(
             sessionName,
           )}&sid=${activeId}`
-        : "/api/stats";
+        : "/api/stats",
+    );
     inflightAt = now;
     try {
       const res = await fetch(url, { signal: ctrl.signal });

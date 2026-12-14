@@ -13,8 +13,11 @@ export type WsSftpEntry = {
   /** True for symlinks (rendered as their target kind, but highlighted). */
   isLink: boolean;
   size: number;
-  modified?: number;
-  created?: number;
+  /** Last modification / creation time (Unix seconds); the server serializes
+   *  `Option<u64>` **without** `skip_serializing_if`, so an unknown time arrives
+   *  as CBOR `null` rather than an absent key. */
+  modified?: number | null;
+  created?: number | null;
   /** Unix permission bits of the displayed target (incl. type bits). */
   mode: number;
 };
@@ -149,10 +152,14 @@ export type WsServerConfig = {
    *  留空或 `~` = SSH 用户主目录;支持绝对路径或相对路径(相对路径以该用户
    *  主目录为基准,如 `project` 即主目录下的 `project`)。 */
   startupDir?: string;
-  /** Authentication method: "password" (default) or "key". */
-  authMethod?: string;
-  /** ID of a saved server-side SSH key used for public-key authentication. */
-  keyId?: string;
+  /** Authentication method: "password" (default) or "key". Serialized by the
+   *  server as `Option<String>` with `#[serde(default)]` and **no**
+   *  `skip_serializing_if`, so the field is always on the wire and may be
+   *  `null` (absent = password auth). */
+  authMethod?: string | null;
+  /** ID of a saved server-side SSH key used for public-key authentication.
+   *  Same wire shape as `authMethod`: always present, `null` when unset. */
+  keyId?: string | null;
   /** SOCKS5 隧道偏好（本机开放端口，访问远程内网服务）。 */
   socks5Tunnel?: WsSocks5Tunnel;
   /** 目标机的架构与发行版（服务端探测后回传给前端持久化，服务端加密配置里

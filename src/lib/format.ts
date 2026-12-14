@@ -19,10 +19,12 @@ export function formatSize(size: number): string {
   return `${(size / div).toFixed(2)} ${prefix}B`;
 }
 
-/** Format unix seconds as `YYYY-MM-DD HH:mm:ss` (or "未知" when absent). */
+/** Format unix seconds as `YYYY-MM-DD HH:mm:ss` (or "未知" when absent).
+ *  Accepts `null` too: an SFTP entry's timestamp is serialized as CBOR `null`
+ *  when the server does not know it (see `WsSftpEntry`). */
 import { tr } from "./i18n";
 
-export function formatDateTime(secs?: number): string {
+export function formatDateTime(secs?: number | null): string {
   if (!secs) return tr("common.unknown");
   const d = new Date(secs * 1000);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(

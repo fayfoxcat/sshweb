@@ -2,12 +2,13 @@
  *  native-download triggering, archive naming). Extracted from
  *  `FileManager.svelte` so the component keeps only its stateful glue. */
 
+import { withBase } from "$lib/base";
 import { ARCHIVE_NAME_CAP } from "$lib/constants";
 import { tr } from "$lib/i18n";
 
-/** HTTP prefix for a session + shell's SFTP endpoints. */
+/** HTTP prefix for a session + shell's SFTP endpoints (mount prefix included). */
 export function sftpHttpPath(sessionName: string, shell: number): string {
-  return `/api/s/${encodeURIComponent(sessionName)}/sftp/${shell}`;
+  return withBase(`/api/s/${encodeURIComponent(sessionName)}/sftp/${shell}`);
 }
 
 /** Trigger a native browser download of `url` as `name`. */

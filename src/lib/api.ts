@@ -1,3 +1,4 @@
+import { withBase } from "./base";
 import { tr } from "./i18n";
 
 /** Whether a response carries a JSON body (API responses do; the SPA fallback
@@ -99,7 +100,9 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   callerSignal?.addEventListener("abort", onCallerAbort);
   if (callerSignal?.aborted) controller.abort();
   try {
-    const response = await fetch(path, {
+    // `path` is a root-absolute app path (`/api/…`); the mount prefix is added
+    // here so every API caller stays prefix-free (已知坑 125).
+    const response = await fetch(withBase(path), {
       credentials: "same-origin",
       ...init,
       // The caller's own signal (if any) is bridged to this controller, so the

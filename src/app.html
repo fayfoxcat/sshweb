@@ -2,7 +2,11 @@
 <html lang="zh-CN" class="dark">
 <head>
   <meta charset="utf-8" />
-  <link rel="icon" href="/favicon.svg" />
+  <!-- The icon uses SvelteKit's asset placeholder instead of a literal
+       root-absolute path: under `paths.base` the prerenderer rejects a link
+       that does not start with the base, and the binary can be mounted at a
+       sub-path behind a proxy. -->
+  <link rel="icon" href="%sveltekit.assets%/favicon.svg" />
   <meta
     name="viewport"
     content="width=device-width, initial-scale=1, maximum-scale=1.0, user-scalable=no"

@@ -297,7 +297,9 @@
     try {
       const input = buildInput();
       if (input.authMethod !== "key" && password) input.password = password;
-      const message = await installKey(input, form.keyId);
+      // The form keeps an empty string for「没有选中密钥」(never null); the wire
+      // type allows null, so normalize here instead of widening the form type.
+      const message = await installKey(input, form.keyId ?? "");
       makeToast({ kind: "success", message });
     } catch (err) {
       toastError(err);

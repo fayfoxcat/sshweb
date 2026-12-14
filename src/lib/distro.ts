@@ -13,6 +13,7 @@
  */
 
 import { DISTRO_ICON_IDS } from "./distro-icons.generated";
+import { withBase } from "./base";
 import type { WsSystemInfo } from "./protocol";
 
 /** Icon id list that actually has a file. Generated — see the module header. */
@@ -35,9 +36,10 @@ export function distroIconId(system: WsSystemInfo | null | undefined): string {
   return KNOWN_ICONS.has(id) ? id : FALLBACK_DISTRO_ICON;
 }
 
-/** URL of a target's distro logo (`static/distro/<id>.svg` → `/distro/…`). */
+/** URL of a target's distro logo (`static/distro/<id>.svg` → `/distro/…`),
+ *  with the app's mount prefix (已知坑 125). */
 export function distroIconUrl(system: WsSystemInfo | null | undefined): string {
-  return `/distro/${distroIconId(system)}.svg`;
+  return withBase(`/distro/${distroIconId(system)}.svg`);
 }
 
 /** Short architecture label (`x86_64`, `x86`, `ARM64`, …) or `""`. */

@@ -119,7 +119,7 @@ function serverConfig(values: {
   macs?: string[];
   startup?: string;
   startupDir?: string;
-  authMethod?: string;
+  authMethod?: string | null;
   keyId?: string | null;
   socks5Tunnel?: WsSocks5Tunnel | null;
   system?: WsSystemInfo | null;
