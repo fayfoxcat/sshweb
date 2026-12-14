@@ -46,11 +46,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # crate (repo archived 2025-08) into `rustls-pki-types::pem`; `std` is what
 # gates the file/reader constructors (`CertificateDer::pem_file_iter`, …).
 rustls-pki-types = { version = "1", features = ["std"] }
-russh = { version = "0.60", default-features = false, features = ["ring", "flate2", "rsa", "async-trait"] }
+russh = { version = "0.63", default-features = false, features = ["ring", "flate2", "rsa", "async-trait"] }
 rust-embed = "8"
 serde.workspace = true
 serde_json.workspace = true
-ssh-key = { package = "internal-russh-forked-ssh-key", version = "=0.6.18", features = ["ed25519", "p256", "p384", "p521", "encryption", "ppk", "hazmat-allow-insecure-rsa-keys"] }
 sshweb-core.workspace = true
 tokio.workspace = true
 # `default-features = false` is load-bearing: the default set turns on
@@ -66,7 +65,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 close_fds = "0.3.2"
-nix = { version = "0.27.1", features = ["fs", "ioctl", "process", "signal", "term"] }
+nix = { version = "0.31", features = ["fs", "ioctl", "process", "signal", "term"] }
 
 [dev-dependencies]
 # Test builds union features with [dependencies]: the trimmed set above plus

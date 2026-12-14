@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use russh::client;
+use russh::keys::ssh_key;
 use russh::ChannelMsg;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -126,8 +127,11 @@ fn connect_error(
 impl client::Handler for SshHandler {
     type Error = anyhow::Error;
 
-    async fn check_server_key(&mut self, key: &ssh_key::PublicKey) -> Result<bool, Self::Error> {
-        let fp = Self::fingerprint(key);
+    async fn check_server_key(
+        &mut self,
+        key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let fp = Self::fingerprint(&key.public_key());
         *self.seen.lock() = Some(fp.clone());
         Ok(match &self.expected {
             Some(expected) => expected == &fp,
@@ -178,6 +182,11 @@ fn make_config(server: &ServerConfig) -> client::Config {
         tracing::debug!(macs = ?names.iter().map(|n| n.as_ref()).collect::<Vec<_>>(), "setting preferred MACs");
         config.preferred.mac = std::borrow::Cow::Owned(names);
     }
+    // Widen the SSH channel receive window and packet queue above russh's
+    // 2 MiB / 100-packet defaults so the remote `sftp-server` can keep
+    // streaming 4 MiB sliding-window reads without stalling on `WINDOW_ADJUST`.
+    config.window_size = 8 * 1024 * 1024;
+    config.channel_buffer_size = 512;
     // Keep long-lived connections (terminals, big SFTP copies) alive across
     // NAT/idle gaps: send an SSH keepalive if nothing arrives, and drop the
     // connection after a few unanswered ones so a dead tunnel is detected
@@ -535,7 +544,8 @@ async fn socks5_connect(
 ) -> Result<Box<dyn ByteStream>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Greeting: version 5, number of methods, method 0 (no auth) / 2 (user/pass).
+    // Greeting: version 5, number of methods, method 0 (no auth) / 2
+    // (user/pass).
     let has_auth = !proxy.username.is_empty();
     stream
         .write_all(&[
@@ -570,7 +580,8 @@ async fn socks5_connect(
         bail!("SOCKS5 no acceptable auth method");
     }
 
-    // Connect request: version 5, CONNECT (1), reserved (0), ATYP + address + port.
+    // Connect request: version 5, CONNECT (1), reserved (0), ATYP + address +
+    // port.
     let mut req = vec![0x05, 0x01, 0x00];
     if host.contains(':') {
         // IPv6

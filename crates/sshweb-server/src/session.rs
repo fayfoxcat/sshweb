@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
-use sftp_ops::WriteOp;
+use sftp_ops::{RemoteUploadManager, WriteOp, MAX_UPLOAD_WINDOW_PIECES};
 use sshweb_core::{IdCounter, Sid};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -449,11 +449,31 @@ impl Session {
                 // this set, so it needs no lock.
                 let mut uploading: std::collections::HashSet<(Sid, String)> =
                     std::collections::HashSet::new();
+                // Single-handle cross-chunk sliding-window pipeline for remote
+                // uploads (owned solely by this worker, so no locks).
+                let mut remote_uploads = RemoteUploadManager::new();
+                let mut idle_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+                idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
                 loop {
+                    let has_pending = remote_uploads.has_pending();
+                    let can_accept = remote_uploads.inflight_pieces() < MAX_UPLOAD_WINDOW_PIECES;
+
                     tokio::select! {
-                        _ = worker.terminated() => break,
-                        op = write_rx.recv() => {
-                            let Some(op) = op else { break };
+                        biased;
+
+                        _ = worker.terminated() => {
+                            remote_uploads.abort_all();
+                            break;
+                        }
+                        outcome = remote_uploads.poll_front(), if has_pending => {
+                            remote_uploads.complete_front(&worker, outcome).await;
+                        }
+                        op = write_rx.recv(), if can_accept => {
+                            let Some(op) = op else {
+                                remote_uploads.abort_all();
+                                break;
+                            };
                             let path = op.path().to_string();
                             let key = (op.sid(), path.clone());
                             // `Finish`/`Abort` end an upload, so they release
@@ -484,23 +504,60 @@ impl Session {
                                     continue;
                                 }
                             }
-                            let result = match op {
+                            match op {
                                 WriteOp::WriteAt(id, path, offset, data) => {
-                                    worker.sftp_write_at_impl(id, path, offset, data).await
+                                    match worker.shell_target(id) {
+                                        Some((server, pool)) => {
+                                            remote_uploads
+                                                .submit_write_at(
+                                                    &worker, id, path, offset, data, server, pool,
+                                                )
+                                                .await;
+                                        }
+                                        None => {
+                                            if let Err(err) = worker
+                                                .sftp_write_at_local_impl(id, path.clone(), offset, data)
+                                                .await
+                                            {
+                                                worker.error(format!("写入失败（{path}）：{err:#}"));
+                                            }
+                                        }
+                                    }
                                 }
                                 WriteOp::Finish(id, path, total) => {
-                                    worker.sftp_upload_finish(id, path, total).await
+                                    if !remote_uploads.drain_path(&worker, &key).await {
+                                        continue;
+                                    }
+                                    if let Err(err) = remote_uploads.close_handle(&key).await {
+                                        worker.error(format!("写入失败（{path}）：{err:#}"));
+                                        continue;
+                                    }
+                                    if let Err(err) =
+                                        worker.sftp_upload_finish(id, path.clone(), total).await
+                                    {
+                                        worker.error(format!("写入失败（{path}）：{err:#}"));
+                                    }
                                 }
                                 WriteOp::Abort(id, path) => {
-                                    worker.sftp_upload_abort(id, path).await
+                                    remote_uploads.abort_path(&key).await;
+                                    if let Err(err) =
+                                        worker.sftp_upload_abort(id, path.clone()).await
+                                    {
+                                        worker.error(format!("写入失败（{path}）：{err:#}"));
+                                    }
                                 }
                                 WriteOp::Write(id, path, data) => {
-                                    worker.sftp_write(id, path, data).await
+                                    let _ = remote_uploads.close_handle(&key).await;
+                                    if let Err(err) =
+                                        worker.sftp_write(id, path.clone(), data).await
+                                    {
+                                        worker.error(format!("写入失败（{path}）：{err:#}"));
+                                    }
                                 }
-                            };
-                            if let Err(err) = result {
-                                worker.error(format!("写入失败（{path}）：{err:#}"));
                             }
+                        }
+                        _ = idle_tick.tick() => {
+                            remote_uploads.evict_idle().await;
                         }
                     }
                 }
@@ -561,7 +618,8 @@ impl Session {
         let rx = {
             let shells = self.shells.read();
             // Read `active` under the same snapshot: a tab created concurrently
-            // must not be announced as active while it is missing from `Shells`.
+            // must not be announced as active while it is missing from
+            // `Shells`.
             let active = self.active();
             let replay = Self::replay_messages(&self.name, &shells, active);
             // Size the queue for the replay: it is enqueued before anyone polls
@@ -772,12 +830,13 @@ impl Session {
         if let Some(cfg) = &mut server {
             self.resolve_auth(cfg)?;
         }
-        // Hard server-side cap so a malicious client cannot spawn unbounded local
-        // PTY processes (安全审查 M4; the frontend's lower MAX_TERMINALS is only
-        // a UI guard). Enforced by `insert_shell_checked`, which checks and
-        // inserts in one critical section.
-        // 本机终端的起始目录:前端对本机一律发 `null`,由本机设置兜底(已知坑 81)。
-        // 远程不动——它的启动目录由前端算出,`~` 交给远程登录 shell 自己展开。
+        // Hard server-side cap so a malicious client cannot spawn unbounded
+        // local PTY processes (安全审查 M4; the frontend's lower MAX_TERMINALS
+        // is only a UI guard). Enforced by `insert_shell_checked`, which checks
+        // and inserts in one critical section.
+        // 本机终端的起始目录:前端对本机一律发 `null`,由本机设置兜底(已知坑
+        // 81)。 远程不动——它的启动目录由前端算出,`~` 交给远程登录 shell
+        // 自己展开。
         let local = self.config.local_settings();
         let cwd = if server.is_none() {
             utils::resolve_local_start_dir(cwd.as_deref(), &local.home)
@@ -1470,5 +1529,90 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 已知坑 123: bulk move (`SftpRenameMany`) and bulk copy (`SftpCopyMany`)
+    /// each run sequentially inside one operation and report both successes and
+    /// failures in a single `SftpBatchDone` message.
+    #[tokio::test]
+    async fn rename_and_copy_many_process_batches_and_report_failures() {
+        let session = test_session();
+        let (sid, _rx) = session.insert_shell(None, false, None, "s".into());
+
+        let base = std::env::temp_dir().join(format!("sshweb-batch-mc-{}", std::process::id()));
+        let src = base.join("src");
+        let dst_copy = base.join("copied");
+        let dst_move = base.join("moved");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst_copy).unwrap();
+        std::fs::create_dir_all(&dst_move).unwrap();
+
+        let mut copy_pairs = Vec::new();
+        let mut move_pairs = Vec::new();
+        for i in 0..10 {
+            let f = src.join(format!("item{i}.txt"));
+            std::fs::write(&f, format!("hello-{i}")).unwrap();
+            copy_pairs.push((
+                f.to_string_lossy().into_owned(),
+                dst_copy
+                    .join(format!("item{i}.txt"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+            move_pairs.push((
+                f.to_string_lossy().into_owned(),
+                dst_move
+                    .join(format!("item{i}.txt"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+        }
+        let missing = src.join("missing.txt").to_string_lossy().into_owned();
+        copy_pairs.push((
+            missing.clone(),
+            dst_copy.join("missing.txt").to_string_lossy().into_owned(),
+        ));
+        move_pairs.push((
+            missing.clone(),
+            dst_move.join("missing.txt").to_string_lossy().into_owned(),
+        ));
+
+        let (_sub, mut rx) = session.attach();
+        drain(&mut rx);
+
+        session.sftp_copy_many(sid, copy_pairs).await;
+        let copy_done = drain(&mut rx)
+            .into_iter()
+            .find_map(|m| match m {
+                WsServer::SftpBatchDone(_, kind, ok, fails, failed) => {
+                    Some((kind, ok, fails, failed))
+                }
+                _ => None,
+            })
+            .expect("SftpCopyMany must reply with SftpBatchDone");
+        assert_eq!(copy_done.0, "copy");
+        assert_eq!(copy_done.1.len(), 10);
+        assert_eq!(copy_done.3, 1);
+        assert!(copy_done.2[0].starts_with(&missing));
+        assert!(dst_copy.join("item9.txt").exists());
+
+        session.sftp_rename_many(sid, move_pairs).await;
+        let move_done = drain(&mut rx)
+            .into_iter()
+            .find_map(|m| match m {
+                WsServer::SftpBatchDone(_, kind, ok, fails, failed) => {
+                    Some((kind, ok, fails, failed))
+                }
+                _ => None,
+            })
+            .expect("SftpRenameMany must reply with SftpBatchDone");
+        assert_eq!(move_done.0, "move");
+        assert_eq!(move_done.1.len(), 10);
+        assert_eq!(move_done.3, 1);
+        assert!(move_done.2[0].starts_with(&missing));
+        assert!(!src.join("item0.txt").exists());
+        assert!(dst_move.join("item0.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

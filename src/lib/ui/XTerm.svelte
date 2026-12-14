@@ -51,7 +51,6 @@
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
   import type { IBuffer, IDecoration, IMarker, Terminal } from "sshx-xterm";
   import type { FitAddon } from "@xterm/addon-fit";
-  import { Buffer } from "buffer";
 
   import themes from "./themes";
   import { settings } from "$lib/settings";
@@ -124,6 +123,8 @@
 
   let theme = $derived(themes[$settings.theme]);
   let loaded = $state(false);
+  let fileDragOver = $state(false);
+  let fileDragDepth = 0;
 
   // When the theme / scrollback / font-size settings change, apply them to
   // existing terminals' appearance. The font size is tracked separately because
@@ -224,11 +225,49 @@
   onDestroy(() => term?.dispose());
 
   const preloadBuffer: string[] = [];
+  /** Inline image escape sequences (Sixel DCS `\x1bP`, iTerm2 `\x1b]1337;File=`).
+   *  `@xterm/addon-image` is only imported on the first output that actually
+   *  carries one, keeping its ~55 KB out of every normal terminal session. */
+  const IMAGE_ESCAPE_RE = /\x1b(?:P|\]1337;File=)/;
+  let imageAddonState: "idle" | "loading" | "loaded" = "idle";
+  const imagePending: string[] = [];
+
+  function ensureImageAddon() {
+    if (imageAddonState !== "idle" || !term) return;
+    imageAddonState = "loading";
+    const target = term;
+    void import("@xterm/addon-image")
+      .then(({ ImageAddon }) => {
+        if (term === target) {
+          target.loadAddon(new ImageAddon({ enableSizeReports: false }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        imageAddonState = "loaded";
+        for (const chunk of imagePending.splice(0)) {
+          if (term === target) target.write(chunk);
+        }
+      });
+  }
+
+  function binaryStringToBytes(data: string): Uint8Array {
+    const out = new Uint8Array(data.length);
+    for (let i = 0; i < data.length; i++) {
+      out[i] = data.charCodeAt(i) & 0xff;
+    }
+    return out;
+  }
 
   write = (data: string) => {
     if (!term) {
       // Before the terminal is loaded, push data into a buffer.
       preloadBuffer.push(data);
+    } else if (imageAddonState === "loading") {
+      imagePending.push(data);
+    } else if (imageAddonState === "idle" && IMAGE_ESCAPE_RE.test(data)) {
+      imagePending.push(data);
+      ensureImageAddon();
     } else {
       term.write(data);
     }
@@ -412,12 +451,34 @@
    *
    *  `at` is the moment the user pressed Enter: the digits say when the command
    *  ran, not when its echo happened to arrive. */
-  function stampCommand(at: Date) {
+  /** Read the complete logical line (including wrapped continuations above and
+   *  below `row`) in `buf`. Trailing blanks are trimmed per line except before
+   *  wrapped continuations so multi-row commands reassemble verbatim. */
+  function logicalLineAt(buf: IBuffer, row: number): string {
+    let first = row;
+    while (first > 0 && buf.getLine(first)?.isWrapped) first--;
+    let last = row;
+    while (buf.getLine(last + 1)?.isWrapped) last++;
+    let line = "";
+    for (let r = first; r <= last; r++) {
+      // Only trim trailing blanks on the final row; intermediate wrapped rows
+      // may end in a genuine space that separates arguments.
+      line += buf.getLine(r)?.translateToString(r === last) ?? "";
+    }
+    return line;
+  }
+
+  /** Wait until the shell has echoed the Enter (cursor leaves the command row,
+   *  or 400 ms fallback), then:
+   *  1. Unconditionally record the settled command text for the 「命令片段」
+   *     history panel (`dispatch("submit", command)` — 已知坑 108, decoupled
+   *     from the timestamp setting so turning timestamps off never stops
+   *     history recording, and zero-latency input is never recorded truncated).
+   *  2. When `$settings.commandTime` is enabled and the settled line is a shell
+   *     command, render the end-of-line timestamp decoration. */
+  function settleSubmit(at: Date) {
     if (!term) return;
     const buf = term.buffer.active;
-    // Registered now, while the cursor is still on the command line: the marker
-    // follows that row through scrollback trimming, so measuring it later can
-    // never drift onto a neighbour.
     const anchor = term.registerMarker(0);
     if (!anchor) return;
     let settled = false;
@@ -437,7 +498,14 @@
       settled = true;
       subscription?.dispose();
       if (timer !== null) clearTimeout(timer);
-      if (!$settings.commandTime || !term || buf.type !== "normal") {
+      if (!term || buf.type !== "normal" || anchor.line < 0) {
+        anchor.dispose();
+        return;
+      }
+      const line = logicalLineAt(buf, anchor.line);
+      const command = commandOnLine(line);
+      if (command) dispatch("submit", command);
+      if (!$settings.commandTime || !isCommandLine(line)) {
         anchor.dispose();
         return;
       }
@@ -455,30 +523,9 @@
     const buf = term.buffer.active;
     // Full-screen programs draw on the alternate buffer (vim/less, and agent
     // TUIs such as claude/pi while they hold the screen): their lines are not
-    // shell command lines and must never be stamped.
+    // shell command lines and must never be recorded or stamped.
     if (buf.type !== "normal") return;
-    // The logical line under the cursor: walk up past wrap continuations, then
-    // read to the right edge (`translateToString(true)` drops the blanks the
-    // shell left behind, which would otherwise hide the prompt's trailing
-    // space). A shell that prints a prompt without a preceding newline (after
-    // `printf 'x'`) leaves two candidate prompts on one line — the first is
-    // still a prompt, so the judgement holds. This read is only the *decision*
-    // (is this a command?); the stamp's column is measured later, once the echo
-    // has settled — see `stampCommand`.
-    const row = buf.baseY + buf.cursorY;
-    let first = row;
-    while (first > 0 && buf.getLine(first)?.isWrapped) first--;
-    let line = "";
-    for (let r = first; r <= row; r++) {
-      line += buf.getLine(r)?.translateToString(true) ?? "";
-    }
-    // The sidebar's history mode records what this page submitted, whatever
-    // the stamp setting is — the history list is not a rendering option.
-    const command = commandOnLine(line);
-    if (command) dispatch("submit", command);
-    if (!$settings.commandTime) return;
-    if (!isCommandLine(line)) return;
-    stampCommand(new Date());
+    settleSubmit(new Date());
   }
 
   // Turning the switch off also removes the stamps already on screen, so the
@@ -494,13 +541,11 @@
     // `@xterm/xterm@6`, which dropped the canvas renderer this component
     // depends on (see the `fontFamily` note below). The unscoped
     // `xterm-addon-*` names these replace are npm-deprecated.
-    const [{ Terminal }, { WebLinksAddon }, { ImageAddon }, { FitAddon }] =
-      await Promise.all([
-        import("sshx-xterm"),
-        import("@xterm/addon-web-links"),
-        import("@xterm/addon-image"),
-        import("@xterm/addon-fit"),
-      ]);
+    const [{ Terminal }, { WebLinksAddon }, { FitAddon }] = await Promise.all([
+      import("sshx-xterm"),
+      import("@xterm/addon-web-links"),
+      import("@xterm/addon-fit"),
+    ]);
 
     await waitForFonts($settings.fontSize);
 
@@ -612,7 +657,6 @@
     });
 
     term.loadAddon(new WebLinksAddon());
-    term.loadAddon(new ImageAddon({ enableSizeReports: false }));
 
     fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -659,15 +703,15 @@
     term.resize(cols, rows);
 
     loaded = true;
-    for (const data of preloadBuffer) {
-      term.write(data);
+    for (const data of preloadBuffer.splice(0)) {
+      write(data);
     }
 
     term.onData((data: string) => {
       dispatch("data", utf8Encoder.encode(data));
     });
     term.onBinary((data: string) => {
-      dispatch("data", Buffer.from(data, "binary"));
+      dispatch("data", binaryStringToBytes(data));
     });
 
     // Announce readiness last, so the focus effect sees a fully set-up
@@ -678,18 +722,32 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="h-full w-full"
+  class="relative h-full w-full"
   bind:this={element}
   style:background={theme.background}
   style:opacity={loaded ? 1.0 : 0.0}
-  ondragover={(event) => {
-    event.preventDefault();
+  ondragenter={(event) => {
     if (event.dataTransfer?.types?.includes("Files")) {
-      event.dataTransfer.dropEffect = "copy";
+      event.preventDefault();
+      fileDragDepth++;
+      fileDragOver = true;
     }
+  }}
+  ondragover={(event) => {
+    if (event.dataTransfer?.types?.includes("Files")) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      fileDragOver = true;
+    }
+  }}
+  ondragleave={() => {
+    if (fileDragDepth > 0) fileDragDepth--;
+    if (fileDragDepth === 0) fileDragOver = false;
   }}
   ondrop={(event) => {
     event.preventDefault();
+    fileDragDepth = 0;
+    fileDragOver = false;
     // Local files/folders dropped onto the terminal: snapshot the entries
     // synchronously (webkitGetAsEntry — dataTransfer.files loses folder
     // structure) and forward to the parent, which queries the shell's pwd
@@ -699,7 +757,13 @@
     if (payload.entries.length === 0 && payload.files.length === 0) return;
     dispatch("dropfiles", { payload });
   }}
-></div>
+>
+  {#if fileDragOver}
+    <div
+      class="pointer-events-none absolute inset-0 z-20 rounded-md border-2 border-dashed border-indigo-400/80 bg-indigo-500/10 transition-opacity duration-150"
+    ></div>
+  {/if}
+</div>
 
 <style>
   /* Command-submit time stamp (已知坑 99). xterm creates the element while

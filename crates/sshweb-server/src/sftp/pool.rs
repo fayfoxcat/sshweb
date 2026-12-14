@@ -8,6 +8,7 @@
 //! subsystem (已知坑 31).
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -72,6 +73,26 @@ const CONNECT_TIMEOUT: std::time::Duration = crate::ssh::SSH_CONNECT_TIMEOUT;
 /// the upload throughput. 4 ms was slower (36 MiB/s): the queue then waits
 /// longer than it takes to drain.
 const SFTP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Coalescing write buffer on the SFTP SSH channel.
+///
+/// `russh::ChannelTx` does not implement `poll_write_vectored`, so writing an
+/// SFTP request directly (a ~25-byte header `Bytes` followed by a 256 KiB
+/// payload `Bytes` in `write_zero_copy`) would turn every small SFTP header
+/// into its own encrypted SSH packet. Wrapping `channel.make_writer()` in a
+/// `BufWriter` larger than one 256 KiB piece lets `openssh-sftp-client`'s
+/// `flush_task` (which calls `writer.flush().await` after every batch) pack
+/// headers and payloads into full 32 KiB SSH packets, while avoiding the
+/// `BiLock` contention of `tokio::io::split(channel.into_stream())`.
+const SFTP_WRITE_BUF_BYTES: usize = 512 * 1024;
+
+/// Initial read buffer for `openssh-sftp-client`'s `ReadEnd` (default is only
+/// 1 KiB). Sizing it to one 256 KiB SFTP piece reduces extra fill calls when
+/// draining streaming reads.
+const SFTP_READ_BUF_BYTES: NonZeroUsize = match NonZeroUsize::new(256 * 1024) {
+    Some(n) => n,
+    None => unreachable!(),
+};
 
 /// Error of a combined SFTP connect + probe, so the caller can tell an SSH
 /// transport/authentication failure from an SFTP-permission failure.
@@ -235,6 +256,18 @@ impl SftpPool {
         })
     }
 
+    /// Return the currently cached SFTP client without connecting.
+    ///
+    /// Used by the upload handle cache to detect when [`Self::invalidate`]
+    /// replaced the underlying connection between consecutive chunks.
+    pub(crate) async fn current_client(&self) -> Option<Arc<Sftp>> {
+        self.inner
+            .lock()
+            .await
+            .as_ref()
+            .map(|(client, _, _)| Arc::clone(client))
+    }
+
     /// Drop any cached connection (e.g. on error). Dropping the [`Sftp`] also
     /// ends its read/flush tasks and closes the underlying SSH channel.
     pub(crate) async fn invalidate(&self) {
@@ -285,12 +318,20 @@ pub async fn open_sftp_probe(
                 user: String::new(),
                 error: anyhow::anyhow!("SFTP subsystem failed: {e}"),
             })?;
-        let stream = channel.into_stream();
-        let (read_half, write_half) = tokio::io::split(stream);
+        // Lock-free channel split: `make_writer()` returns an independent
+        // `ChannelTx` (`AsyncWrite + 'static`), and `into_stream()` owns the
+        // `ChannelCloseOnDrop` guard for `read_half`. Wrapping the writer in
+        // `BufWriter` coalesces SFTP headers + payloads into full SSH packets
+        // (see [`SFTP_WRITE_BUF_BYTES`]).
+        let write_half =
+            tokio::io::BufWriter::with_capacity(SFTP_WRITE_BUF_BYTES, channel.make_writer());
+        let read_half = channel.into_stream();
         Sftp::new(
             write_half,
             read_half,
-            SftpOptions::default().flush_interval(SFTP_FLUSH_INTERVAL),
+            SftpOptions::default()
+                .flush_interval(SFTP_FLUSH_INTERVAL)
+                .responses_buffer_size(SFTP_READ_BUF_BYTES),
         )
         .await
         .map_err(|e| SftpConnectError::NoSftp {

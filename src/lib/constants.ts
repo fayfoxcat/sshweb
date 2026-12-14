@@ -157,3 +157,9 @@ export const PANEL_STORAGE_KEY = "sshweb-panel";
  *  `MAX_SNIPPET_CHARS` (`config.rs`). Longer input is rejected in the dialog
  *  rather than silently truncated. */
 export const MAX_SNIPPET_CHARS = 8000;
+
+/** Line threshold above which the file editor switches to light (no-highlight,
+ *  no-diff, no-search) mode (已知坑 5 / 113). Kept here instead of
+ *  `editor/languages.ts` so `Editor.svelte` does not pull the language registry
+ *  into the main bundle. */
+export const LIGHT_MODE_LINE_LIMIT = 5000;

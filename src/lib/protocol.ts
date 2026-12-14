@@ -68,6 +68,10 @@ export type WsServer = {
    *  one `sftpOk` per row — a wide selection would otherwise flood the bounded
    *  outbound queue. The failure lines are capped; `failed` is the real count. */
   sftpRemoveDone?: [Sid, string[], string[], number];
+  /** Outcome of a `sftpRenameMany` or `sftpCopyMany` (bulk move/copy):
+   *  [shell, kind ("move" | "copy"), succeeded source paths, failure lines,
+   *  total failure count]. */
+  sftpBatchDone?: [Sid, "move" | "copy", string[], string[], number];
   /** Reply to a `commandHistoryRequest`: the shell's history entries, **most
    *  recent first**, deduplicated and capped, plus a notice when the history
    *  file could not be read at all (an empty list *with* a notice is an error;
@@ -198,7 +202,11 @@ export type WsClient = {
    *  concurrent-operation cap (8) and the rest fail with 操作过多. */
   sftpRemoveMany?: [Sid, [string, boolean][]];
   sftpRename?: [Sid, string, string];
+  /** Move several `[from, to]` pairs in one operation; replies with `sftpBatchDone`. */
+  sftpRenameMany?: [Sid, [string, string][]];
   sftpCopy?: [Sid, string, string];
+  /** Copy several `[from, to]` pairs in one operation; replies with `sftpBatchDone`. */
+  sftpCopyMany?: [Sid, [string, string][]];
   /** Ask a shell for its current working directory (for uploading a dragged
    *  file to the terminal's `pwd`). The server replies with `pwd`. */
   pwdRequest?: Sid;

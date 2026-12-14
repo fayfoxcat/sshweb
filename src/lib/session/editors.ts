@@ -197,5 +197,15 @@ export function createEditors() {
         return { dirty: next };
       });
     },
+    reorder(order: string[]) {
+      update((s) => {
+        const set = new Set(s.open);
+        const next = order.filter((k) => set.has(k));
+        for (const k of s.open) {
+          if (!next.includes(k)) next.push(k);
+        }
+        return { open: next };
+      });
+    },
   };
 }

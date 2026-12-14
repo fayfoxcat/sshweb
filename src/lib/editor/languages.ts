@@ -65,13 +65,6 @@ const extensions: LanguageEntry[] = [
   modernLang(["css", "scss", "less"], async () =>
     (await import("@codemirror/lang-css")).css(),
   ),
-  modernLang(["c", "h", "cpp", "cxx", "cc", "cs"], async () =>
-    (await import("@codemirror/lang-cpp")).cpp(),
-  ),
-  modernLang(["java"], async () =>
-    (await import("@codemirror/lang-java")).java(),
-  ),
-  modernLang(["php"], async () => (await import("@codemirror/lang-php")).php()),
   modernLang(["md", "markdown"], async () =>
     (await import("@codemirror/lang-markdown")).markdown(),
   ),
@@ -133,9 +126,6 @@ export async function languageForPath(
   }
   return null;
 }
-
-/** Determine whether a file should use the light (no-highlight) mode. */
-export const LIGHT_MODE_LINE_LIMIT = 5000;
 
 /** Shell language extension (legacy StreamLanguage + fallback theme), used by
  *  small inline editors such as the startup snippet field. */

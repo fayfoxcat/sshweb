@@ -195,6 +195,34 @@ export function createSessionRuntime(env: RuntimeEnv) {
       state.update((s) => ({ ...s, activeId: sid }));
     },
 
+    /** Reorder the visible terminal tabs optimistically and persist to the
+     *  server so the FLIP drag animation never snaps back for a frame while
+     *  waiting for the server's `Shells` broadcast. */
+    reorderShells(order: number[]) {
+      let changed = false;
+      state.update((s) => {
+        const byId = new Map(s.shells);
+        const next: [number, WsWinsize][] = [];
+        for (const sid of order) {
+          const winsize = byId.get(sid);
+          if (winsize !== undefined) {
+            next.push([sid, winsize]);
+            byId.delete(sid);
+          }
+        }
+        for (const entry of byId.entries()) next.push(entry);
+        changed =
+          next.length === s.shells.length &&
+          next.some(([sid], idx) => sid !== s.shells[idx]?.[0]);
+        if (!changed) return s;
+        prevIds = next.map(([sid]) => sid);
+        return { ...s, shells: next };
+      });
+      if (changed) {
+        env.send({ reorderShells: order });
+      }
+    },
+
     /** Route one server message. All mutations are state-store updates. */
     dispatch(message: WsServer) {
       if (message.hello) {

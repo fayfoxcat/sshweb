@@ -17,10 +17,11 @@
     dragKey?: string | null;
     onTabDragStart?: (key: string) => void;
     onTabDragEnd?: () => void;
-    onTabDragOver?: (key: string) => boolean;
+    onTabDragOver?: (key: string, event: DragEvent) => boolean;
     onTabDrop?: (key: string) => void;
     onTabDragLeave?: () => void;
     dragOver?: boolean;
+    dragging?: boolean;
     children?: Snippet;
   }
 
@@ -38,6 +39,7 @@
     onTabDrop = () => {},
     onTabDragLeave = () => {},
     dragOver = false,
+    dragging = false,
     children,
   }: Props = $props();
 
@@ -65,22 +67,24 @@
 </script>
 
 <div
-  class="group flex shrink-0 cursor-pointer select-none items-center transition-colors {variant ===
+  class="group flex shrink-0 cursor-pointer select-none items-center transition-all duration-150 {variant ===
   'terminal'
     ? 'max-w-[220px] gap-2 rounded-t-md border border-b-0 px-3 py-1.5 text-sm'
-    : 'gap-1 rounded-md border px-2 py-0.5 text-[10px]'}"
-  class:border-zinc-700={active && variant === "terminal"}
-  class:bg-[#111111]={active && variant === "terminal"}
-  class:border-zinc-600={active && variant === "editor"}
-  class:bg-zinc-800={active && variant === "editor"}
+    : 'gap-1 rounded-md border px-2 py-0.5 text-[10px]'} {dragging
+    ? 'scale-[0.97] cursor-grabbing border-dashed border-indigo-400 bg-indigo-500/15 opacity-45'
+    : ''}"
+  class:border-zinc-700={active && variant === "terminal" && !dragging}
+  class:bg-[#111111]={active && variant === "terminal" && !dragging}
+  class:border-zinc-600={active && variant === "editor" && !dragging}
+  class:bg-zinc-800={active && variant === "editor" && !dragging}
   class:text-zinc-100={active}
-  class:border-transparent={!active}
+  class:border-transparent={!active && !dragging && !dragOver}
   class:text-zinc-400={!active}
-  class:hover:bg-zinc-800={!active}
+  class:hover:bg-zinc-800={!active && !dragging}
   class:hover:text-zinc-200={!active && variant === "terminal"}
-  class:cursor-grab={dragKey !== null}
-  class:bg-zinc-700={dragOver}
-  class:border-indigo-500={dragOver}
+  class:cursor-grab={dragKey !== null && !dragging}
+  class:border-indigo-400={dragOver && !dragging}
+  class:bg-zinc-700={dragOver && !dragging}
   role="tab"
   aria-selected={active}
   draggable={dragKey !== null}
@@ -102,7 +106,7 @@
     },
   }}
   use:droppable={{
-    onDragOver: () => dragKey !== null && onTabDragOver(dragKey),
+    onDragOver: (event) => dragKey !== null && onTabDragOver(dragKey, event),
     onDrop: () => {
       if (dragKey !== null) onTabDrop(dragKey);
     },

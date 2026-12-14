@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
-use super::{error_response, require_auth};
+use super::{error_response, error_response_host_key, require_auth};
 use crate::web::protocol::{ServerConfig, Socks5Tunnel};
 use crate::ServerState;
 
@@ -57,7 +57,12 @@ pub(crate) async fn start_proxy(
     }
     match state.proxies().start(server, body.port).await {
         Ok(status) => Json(status).into_response(),
-        Err(err) => error_response(StatusCode::CONFLICT, err.to_string()),
+        Err(err) => {
+            if let Some(mismatch) = err.downcast_ref::<crate::ssh::HostKeyChanged>() {
+                return error_response_host_key(StatusCode::CONFLICT, err.to_string(), mismatch);
+            }
+            error_response(StatusCode::CONFLICT, err.to_string())
+        }
     }
 }
 

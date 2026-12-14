@@ -24,6 +24,10 @@
 
 <aside
   class="relative flex shrink-0 flex-col overflow-hidden border-r border-zinc-800 bg-zinc-900/60"
+  class:transition-[width]={!dragging}
+  class:duration-200={!dragging}
+  class:ease-out={!dragging}
+  class:border-r-0={!open}
   style:width={widthCss}
   class:cursor-col-resize={dragging}
 >
@@ -31,7 +35,8 @@
   {#if showHandle}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize hover:bg-indigo-500/40 active:bg-indigo-500/60"
+      class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize transition-colors hover:bg-indigo-500/40 active:bg-indigo-500/60"
+      class:bg-indigo-500={dragging}
       onpointerdown={resize.onStart}
       onpointermove={resize.onMove}
       onpointerup={resize.onEnd}

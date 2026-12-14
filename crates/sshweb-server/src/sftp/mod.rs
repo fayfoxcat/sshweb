@@ -33,10 +33,11 @@ pub use local::{
     copy_local, list_local, mkdir_local, read_local, remove_local, rename_local, suggest_local,
     write_at_local, write_local,
 };
+pub(crate) use pool::is_operation_error;
 pub use pool::{SftpConnectError, SftpPool};
 pub use reader::{reader_local, reader_remote, size_local, size_remote, DownloadReader};
 pub use remote::{
-    copy_remote, list_remote, mkdir_remote, read_remote, remove_remote, rename_remote,
-    suggest_remote, write_at_remote, write_remote,
+    copy_remote, list_remote, mkdir_remote, open_upload_remote, read_remote, remove_remote,
+    rename_remote, suggest_remote, write_remote, RemoteUploadHandle,
 };
 pub use zip::{archive_local_stream, archive_remote_stream};

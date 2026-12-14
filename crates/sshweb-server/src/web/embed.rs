@@ -6,12 +6,14 @@
 //! are served when the client advertises the matching encoding.
 
 use std::borrow::Cow;
+use std::io::Read as _;
 
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use flate2::read::GzDecoder;
 use rust_embed::RustEmbed;
 
 /// The embedded `build/` directory (frontend static output). Path is relative
@@ -139,34 +141,56 @@ fn body_bytes(data: Cow<'static, [u8]>) -> Bytes {
     }
 }
 
+/// Decompress a gzip-encoded embedded asset on the fly for clients that do not
+/// advertise `Accept-Encoding: gzip` (e.g. plain `curl`). All modern browsers
+/// accept `gzip` and hit the zero-copy `Cow::Borrowed` path instead.
+fn gunzip(compressed: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = GzDecoder::new(compressed);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// Look up an embedded asset by logical `path`, negotiating precompressed
+/// variants and falling back to on-the-fly gunzip when only `{path}.gz` is
+/// embedded (our build prunes plain + `.br` duplicates to save ~3 MB in the
+/// shipped binary).
+fn load_asset(
+    path: &str,
+    accept_encoding: &str,
+) -> Option<(Cow<'static, [u8]>, Option<&'static str>)> {
+    let accepts_br = accept_encoding.contains("br");
+    let accepts_gzip = accept_encoding.contains("gzip");
+
+    if accepts_br {
+        if let Some(f) = Assets::get(&format!("{path}.br")) {
+            return Some((f.data, Some("br")));
+        }
+    }
+    if let Some(gz) = Assets::get(&format!("{path}.gz")) {
+        if accepts_gzip {
+            return Some((gz.data, Some("gzip")));
+        }
+        if let Some(plain) = Assets::get(path) {
+            return Some((plain.data, None));
+        }
+        return gunzip(&gz.data).map(|plain| (Cow::Owned(plain), None));
+    }
+    Assets::get(path).map(|f| (f.data, None))
+}
+
 /// Serve a request from the embedded assets, falling back to the SPA shell.
 pub(crate) fn serve(path: &str, headers: &HeaderMap) -> Response {
     let path = path.trim_start_matches('/');
 
-    // Prefer the client's accepted encodings (brotli > gzip) when a matching
-    // precompressed variant exists.
     let accept_encoding = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let (data, encoding): (Option<Cow<'static, [u8]>>, Option<&str>) =
-        if accept_encoding.contains("br") {
-            match Assets::get(&format!("{path}.br")) {
-                Some(f) => (Some(f.data), Some("br")),
-                None => (Assets::get(path).map(|f| f.data), None),
-            }
-        } else if accept_encoding.contains("gzip") {
-            match Assets::get(&format!("{path}.gz")) {
-                Some(f) => (Some(f.data), Some("gzip")),
-                None => (Assets::get(path).map(|f| f.data), None),
-            }
-        } else {
-            (Assets::get(path).map(|f| f.data), None)
-        };
 
     // `is_shell` marks the SPA fallback: it is always served as HTML.
-    let (data, encoding, is_shell) = match data {
-        Some(d) => (d, encoding, false),
+    let (data, encoding, is_shell) = match load_asset(path, accept_encoding) {
+        Some((d, enc)) => (d, enc, false),
         None if looks_like_file(path) => {
             // A missing real file (e.g. a stale hashed chunk from an old cached
             // index.html) is a hard 404, never the HTML shell.
@@ -174,10 +198,10 @@ pub(crate) fn serve(path: &str, headers: &HeaderMap) -> Response {
         }
         None => {
             // SPA fallback: any non-file route serves the app shell.
-            let Some(shell) = Assets::get(SPA_SHELL) else {
+            let Some((d, enc)) = load_asset(SPA_SHELL, accept_encoding) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            (shell.data, None, true)
+            (d, enc, true)
         }
     };
 
@@ -306,5 +330,21 @@ mod tests {
 
         let owned = body_bytes(Cow::Owned(b"world".to_vec()));
         assert_eq!(&owned[..], b"world");
+    }
+
+    /// Plain-client fallback: gzip-only embedded assets decompress cleanly.
+    #[test]
+    fn gunzip_restores_original_bytes() {
+        use std::io::Write as _;
+
+        use flate2::{write::GzEncoder, Compression};
+
+        let original = b"{\"version\":\"123456\"}";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(original).unwrap();
+        let gz = enc.finish().unwrap();
+
+        assert_eq!(gunzip(&gz).as_deref(), Some(&original[..]));
+        assert!(gunzip(b"not-gzip").is_none());
     }
 }

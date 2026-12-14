@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { flip } from "svelte/animate";
+  import { cubicOut } from "svelte/easing";
   import {
     FolderIcon,
     PlusIcon,
@@ -33,14 +35,20 @@
   } from "./constants";
   import { createEditors, editorKey, loadEditorState } from "./session/editors";
   import { readSftpView } from "./sftpView";
+  import { createShellDecoders } from "./session/decoders";
   import { createSessionRuntime } from "./session/runtime";
-  import { createLinkQuality, displayMs } from "./session/latency";
+  import {
+    createLinkQuality,
+    formatLinkTitle,
+    linkColor,
+    linkGlow,
+  } from "./session/latency";
   import { createStatsPolling } from "./session/stats";
   import { clearSessionCommands, recordSessionCommand } from "./snippets";
   import { storageGet, storageSet } from "./storage";
   import { uuid } from "./uuid";
   import themes from "./ui/themes";
-  import { createReorderDnd, droppable } from "./ui/dnd";
+  import { applyPreviewOrder, createReorderDnd, droppable } from "./ui/dnd";
   import { collectDropFiles, startUpload, type DropPayload } from "./upload";
   import Tab from "./ui/Tab.svelte";
   import XTerm from "./ui/XTerm.svelte";
@@ -51,48 +59,7 @@
   import ServerStats from "./ui/ServerStats.svelte";
   import Settings from "./ui/Settings.svelte";
 
-  /** One streaming UTF-8 decoder **per shell**.
-   *
-   *  A `chunks` payload is an arbitrary slice of the shell's byte stream, so a
-   *  multi-byte character (Chinese, emoji) is routinely split across two
-   *  chunks. Decoding each chunk on its own is a *non-streaming* decode: the
-   *  incomplete tail becomes U+FFFD and the next chunk starts mid-character, so
-   *  the terminal shows ``. `decode(bytes, { stream: true })` keeps the
-   *  incomplete tail inside the decoder until the next chunk completes it.
-   *
-   *  Per shell, not shared: one shared streaming decoder would splice shell
-   *  A's half-character into shell B's next chunk (both write into different
-   *  terminals but the decoder state is global). 已知坑 85 is the same rule on
-   *  the server side — a decoder must persist across reads. */
-  const utf8Decoders = new Map<number, TextDecoder>();
-
-  function decoderFor(shellId: number): TextDecoder {
-    let decoder = utf8Decoders.get(shellId);
-    if (!decoder) {
-      decoder = new TextDecoder();
-      utf8Decoders.set(shellId, decoder);
-    }
-    return decoder;
-  }
-
-  /** Flush a shell's decoder and forget it (shell closed / connection lost).
-   *
-   *  The flushed text is discarded on purpose: it is at most one incomplete
-   *  character, and the terminal it belonged to is gone (or is about to be
-   *  cleared by the disconnect handler). Dropping the decoder also guarantees
-   *  the next stream on that id starts on a byte boundary instead of finishing
-   *  a character from a previous session's bytes. */
-  function releaseDecoder(shellId: number): void {
-    const decoder = utf8Decoders.get(shellId);
-    if (!decoder) return;
-    // `decode()` with no argument flushes; the result is intentionally unused.
-    decoder.decode();
-    utf8Decoders.delete(shellId);
-  }
-
-  function releaseAllDecoders(): void {
-    for (const shellId of [...utf8Decoders.keys()]) releaseDecoder(shellId);
-  }
+  const decoders = createShellDecoders();
 
   let srocket = $state<Srocket<WsServer, WsClient> | null>(null);
 
@@ -165,11 +132,8 @@
         // re-read it instead of trusting the state at call time.
         const write = writers[shellId];
         if (!write) return;
-        // Streamed, not one-shot: a chunk boundary may fall inside a
-        // multi-byte character (see `decoderFor`).
-        const decoder = decoderFor(shellId);
         for (const data of chunks) {
-          write(decoder.decode(data, { stream: true }));
+          write(decoders.decode(shellId, data));
         }
       });
     },
@@ -407,7 +371,7 @@
     for (const sid of Object.keys(recordedShells)) {
       if (!open.has(Number(sid))) {
         clearSessionCommands(Number(sid));
-        releaseDecoder(Number(sid));
+        decoders.release(Number(sid));
         linkQuality.forget(Number(sid));
         delete recordedShells[Number(sid)];
         delete termRefs[Number(sid)];
@@ -437,53 +401,8 @@
     statsPolling.onVisibilityChange(statsParams);
   }
 
-  /** Dot colour per link grade. Kept as plain CSS values (not Tailwind classes)
-   *  because the grade is dynamic and the glow must match the fill exactly —
-   *  `class:` variants per grade would need four pairs kept in sync. */
-  const LINK_COLORS: Record<string, string> = {
-    good: "rgb(16,185,129)", // emerald-500
-    fair: "rgb(234,179,8)", // yellow-500
-    poor: "rgb(249,115,22)", // orange-500
-    bad: "rgb(239,68,68)", // red-500
-    down: "rgb(239,68,68)", // red-500
-  };
-
-  function linkColor(quality: string): string {
-    return LINK_COLORS[quality] ?? LINK_COLORS.good;
-  }
-
-  function linkGlow(quality: string): string {
-    const c = LINK_COLORS[quality] ?? LINK_COLORS.good;
-    return `0 0 9px 2px ${c.replace("rgb(", "rgba(").replace(")", ",0.55)")}`;
-  }
-
-  /** Hover text: the state plus the two hops that produced it, so the colour is
-   *  explainable ("why is it orange?"). A hop with no measurement is shown as
-   *  `--` rather than 0 — 0 ms would read as "perfect link".
-   *
-   *  The total is the **sum of the rounded parts**, not its own rounding of the
-   *  unrounded sum: otherwise the tooltip can print `往返 34 ms · 浏览器 34 ms +
-   *  SSH 1 ms`, and anyone checking the arithmetic concludes the light is
-   *  broken. The grade still uses the unrounded values. */
   function linkTitle(): string {
-    const state = $link;
-    if (state.quality === "down") return t($lang, "session.disconnected");
-    if (state.totalMs === null) return t($lang, "session.connected");
-    const serverMs = state.serverMs === null ? null : displayMs(state.serverMs);
-    // No SSH hop (local terminal): say so instead of printing "0 ms".
-    const remoteMs = state.remoteMs === null ? null : displayMs(state.remoteMs);
-    const total = (serverMs ?? 0) + (remoteMs ?? 0);
-    const parts = [t($lang, "session.latencyTotal", { ms: total })];
-    parts.push(
-      t($lang, "session.latencyParts", {
-        server: serverMs === null ? "--" : String(serverMs),
-        remote: remoteMs === null ? "--" : String(remoteMs),
-      }),
-    );
-    if (remoteMs === null && serverMs !== null) {
-      parts.push(t($lang, "session.latencyLocal"));
-    }
-    return parts.join(" · ");
+    return formatLinkTitle($link, (key, vars) => t($lang, key, vars));
   }
 
   function tabTitle(shellId: number): string {
@@ -524,7 +443,7 @@
         // Every shell's stream is interrupted: flush and drop its decoder so
         // the next connection starts on a fresh byte boundary instead of
         // finishing a character that belongs to the old stream.
-        releaseAllDecoders();
+        decoders.releaseAll();
         for (const write of Object.values(writers)) {
           if (write) write("\x1b[2J\x1b[3J\x1b[H");
         }
@@ -536,10 +455,10 @@
           exitReason = t($lang, "session.connFailed") + event.reason;
           // 4404/4500 end the session: no reconnect is attempted (see
           // `srocket.ts`), so the sockets' decoders will never be needed again.
-          releaseAllDecoders();
+          decoders.releaseAll();
         } else if (event.code === 4500) {
           exitReason = t($lang, "session.serverError") + event.reason;
-          releaseAllDecoders();
+          decoders.releaseAll();
         }
       },
     });
@@ -549,7 +468,7 @@
     srocket?.dispose();
     statsPolling.stop();
     linkQuality.stop();
-    releaseAllDecoders();
+    decoders.releaseAll();
     document.removeEventListener("visibilitychange", onVisibilityChange);
   });
 
@@ -700,41 +619,68 @@
     rt.send({ close: shellId });
   }
 
-  // ---- Tab drag-to-sort --------------------------------------------------
+  // ---- Tab drag-to-sort (live FLIP preview) ------------------------------
   const {
     source: tabsSource,
     over: tabsOver,
+    preview: tabsPreview,
     start: tabsDragStart,
     end: tabsDragEnd,
     overTarget: tabsDragOver,
+    moveToEnd: tabsMoveToEnd,
     leave: tabsDragLeave,
     drop: tabsDragDrop,
-  } = createReorderDnd<number>();
+  } = createReorderDnd<number>("x");
 
-  function onTabDrop(targetId: number) {
-    const from = tabsDragDrop();
-    if (from === null || from === targetId) return;
-    const order = shells.map(([sid]) => sid);
-    const fromIdx = order.indexOf(from);
-    const toIdx = order.indexOf(targetId);
-    if (fromIdx === -1 || toIdx === -1) return;
-    order.splice(fromIdx, 1);
-    order.splice(order.indexOf(targetId), 0, from);
-    rt.send({ reorderShells: order });
+  let displayShells = $derived(
+    applyPreviewOrder(shells, ([sid]) => sid, $tabsPreview),
+  );
+
+  function commitTabOrder() {
+    const result = tabsDragDrop();
+    if (!result) return;
+    rt.reorderShells(result.order);
   }
 
-  function onStripDrop(event: DragEvent) {
-    const from = get(tabsSource);
-    if (from === null) return;
+  function onStripDragOver(event: DragEvent): boolean {
+    if ($tabsSource === null) return false;
     const el = document.elementFromPoint(event.clientX, event.clientY);
-    if (el?.closest?.("[role=tab]")) return;
-    tabsDragDrop();
-    const order = shells.map(([sid]) => sid);
-    const fromIdx = order.indexOf(from);
-    if (fromIdx === -1) return;
-    order.splice(fromIdx, 1);
-    order.push(from);
-    rt.send({ reorderShells: order });
+    if (!el?.closest?.("[role=tab]")) {
+      tabsMoveToEnd();
+    }
+    return true;
+  }
+
+  // ---- Editor tab drag-to-sort (live FLIP preview) -----------------------
+  const {
+    source: editorTabsSource,
+    over: editorTabsOver,
+    preview: editorTabsPreview,
+    start: editorTabsDragStart,
+    end: editorTabsDragEnd,
+    overTarget: editorTabsDragOver,
+    moveToEnd: editorTabsMoveToEnd,
+    leave: editorTabsDragLeave,
+    drop: editorTabsDragDrop,
+  } = createReorderDnd<string>("x");
+
+  let displayEditors = $derived(
+    applyPreviewOrder(openEditors, (key) => key, $editorTabsPreview),
+  );
+
+  function commitEditorTabOrder() {
+    const result = editorTabsDragDrop();
+    if (!result) return;
+    editors.reorder(result.order);
+  }
+
+  function onEditorStripDragOver(event: DragEvent): boolean {
+    if ($editorTabsSource === null) return false;
+    const el = document.elementFromPoint(event.clientX, event.clientY);
+    if (!el?.closest?.("[role=tab]")) {
+      editorTabsMoveToEnd();
+    }
+    return true;
   }
 
   function handleInput(shellId: number, data: Uint8Array) {
@@ -854,29 +800,39 @@
       role="tablist"
       aria-label={t($lang, "session.tabs")}
       use:droppable={{
-        onDragOver: () => $tabsSource !== null,
-        onDrop: onStripDrop,
+        onDragOver: onStripDragOver,
+        onDrop: commitTabOrder,
         onDragLeave: () => {},
       }}
     >
-      {#each shells as [shellId] (shellId)}
-        <Tab
-          variant="terminal"
-          active={shellId === activeId}
-          title={tabTitle(shellId)}
-          closeTitle={t($lang, "session.titleCloseTab")}
-          dragKey={String(shellId)}
-          dragOver={$tabsOver === shellId}
-          onTabDragStart={() => tabsDragStart(shellId)}
-          onTabDragEnd={tabsDragEnd}
-          onTabDragOver={() => tabsDragOver(shellId)}
-          onTabDrop={(key) => onTabDrop(Number(key))}
-          onTabDragLeave={tabsDragLeave}
-          onActivate={() => rt.setActive(shellId)}
-          onClose={() => handleClose(shellId)}
+      {#each displayShells as [shellId] (shellId)}
+        <div
+          class="flex shrink-0"
+          animate:flip={{ duration: 180, easing: cubicOut }}
         >
-          <span class="truncate">{tabTitle(shellId)}</span>
-        </Tab>
+          <Tab
+            variant="terminal"
+            active={shellId === activeId}
+            title={tabTitle(shellId)}
+            closeTitle={t($lang, "session.titleCloseTab")}
+            dragKey={String(shellId)}
+            dragging={$tabsSource === shellId}
+            dragOver={$tabsOver === shellId}
+            onTabDragStart={() =>
+              tabsDragStart(
+                shellId,
+                shells.map(([sid]) => sid),
+              )}
+            onTabDragEnd={tabsDragEnd}
+            onTabDragOver={(_key, event) => tabsDragOver(shellId, event)}
+            onTabDrop={commitTabOrder}
+            onTabDragLeave={tabsDragLeave}
+            onActivate={() => rt.setActive(shellId)}
+            onClose={() => handleClose(shellId)}
+          >
+            <span class="truncate">{tabTitle(shellId)}</span>
+          </Tab>
+        </div>
       {/each}
       <button
         class="shrink-0 rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
@@ -909,20 +865,19 @@
 
   <!-- Terminal area -->
   <div class="flex flex-1 overflow-hidden">
-    {#if serversOpen}
-      <Servers
-        on:connect={(event) => {
-          openPanel = null;
-          const server = event.detail;
-          createShell(server.name, server);
-        }}
-        on:openSftp={(event) => {
-          openSavedServerSftp(event.detail);
-        }}
-        on:connectLocal={createLocalTerminal}
-        on:openLocalSftp={openLocalSftp}
-      />
-    {/if}
+    <Servers
+      open={serversOpen}
+      on:connect={(event) => {
+        openPanel = null;
+        const server = event.detail;
+        createShell(server.name, server);
+      }}
+      on:openSftp={(event) => {
+        openSavedServerSftp(event.detail);
+      }}
+      on:connectLocal={createLocalTerminal}
+      on:openLocalSftp={openLocalSftp}
+    />
     <!-- Always mounted: the saved snippets come from the store, and the history
          mode keeps its per-shell cache across open/close. -->
     <SnippetPanel
@@ -1002,31 +957,49 @@
       class="flex shrink-0 items-center gap-1 overflow-x-auto no-scrollbar border-t border-zinc-800 bg-zinc-900 px-2 py-1"
       role="tablist"
       aria-label={t($lang, "session.titleEditors")}
+      use:droppable={{
+        onDragOver: onEditorStripDragOver,
+        onDrop: commitEditorTabOrder,
+        onDragLeave: () => {},
+      }}
     >
-      {#each openEditors as key (key)}
+      {#each displayEditors as key (key)}
         {@const path = editorPathForKey(key)}
         {@const name = targetNames[editorShellForKey(key)] ?? ""}
-        <Tab
-          variant="editor"
-          active={key === activeEditorPath}
-          title={path}
-          closeTitle={t($lang, "editor.closeDirtyTitle")}
-          onActivate={() => activateEditor(key)}
-          onClose={() => closeEditor(key)}
+        <div
+          class="flex shrink-0"
+          animate:flip={{ duration: 180, easing: cubicOut }}
         >
-          <span
-            class="h-1 w-1 shrink-0 rounded-full"
-            class:bg-amber-400={dirtyPaths.has(key)}
-            class:bg-transparent={!dirtyPaths.has(key)}
-          ></span>
-          <span class="max-w-[110px] truncate">{basename(path)}</span>
-          {#if name}
+          <Tab
+            variant="editor"
+            active={key === activeEditorPath}
+            title={path}
+            closeTitle={t($lang, "editor.closeDirtyTitle")}
+            dragKey={key}
+            dragging={$editorTabsSource === key}
+            dragOver={$editorTabsOver === key}
+            onTabDragStart={() => editorTabsDragStart(key, openEditors)}
+            onTabDragEnd={editorTabsDragEnd}
+            onTabDragOver={(_k, event) => editorTabsDragOver(key, event)}
+            onTabDrop={commitEditorTabOrder}
+            onTabDragLeave={editorTabsDragLeave}
+            onActivate={() => activateEditor(key)}
+            onClose={() => closeEditor(key)}
+          >
             <span
-              class="shrink-0 max-w-[90px] truncate text-[9px] text-zinc-500"
-              >{name}</span
-            >
-          {/if}
-        </Tab>
+              class="h-1 w-1 shrink-0 rounded-full"
+              class:bg-amber-400={dirtyPaths.has(key)}
+              class:bg-transparent={!dirtyPaths.has(key)}
+            ></span>
+            <span class="max-w-[110px] truncate">{basename(path)}</span>
+            {#if name}
+              <span
+                class="shrink-0 max-w-[90px] truncate text-[9px] text-zinc-500"
+                >{name}</span
+              >
+            {/if}
+          </Tab>
+        </div>
       {/each}
     </div>
   {/if}

@@ -1,56 +1,162 @@
 /** @file HTML5 drag-and-drop actions shared by the file manager
- *  (move-into-folder) and the server list (drag-to-reorder): both set up the
- *  `dataTransfer` on drag start, allow the drop with a "move" effect, and
- *  clear their drag state on `dragend`. The caller keeps its own source /
- *  highlight state and supplies the per-site guards and drop actions. */
+ *  (move-into-folder), the server list, and the terminal/editor tab strips.
+ *
+ *  `createReorderDnd` provides live FLIP-ready reordering: while an item is
+ *  dragged across siblings, `preview` holds the live candidate order so
+ *  Svelte's `animate:flip` smoothly glides neighboring items into their new
+ *  positions in real time. Dropping commits the preview order; cancelling
+ *  clears `preview` and smoothly animates everything back. */
 
 import { get, writable } from "svelte/store";
 
-/** Drag-to-reorder state machine shared by the server list and the terminal
- *  tab strip: one drag source + one highlighted drop target. `source` / `over`
- *  are Svelte stores so a template can reactively drive the drop-target
- *  highlight (`$over === id`); the caller performs the actual reorder in its
- *  drop handler after `drop()`.
- *
- *  Not used by the file manager: its drag is a move-into-folder operation
- *  (multi-select source, folder / up-row targets), not a positional reorder. */
-export function createReorderDnd<T extends string | number>() {
+export type ReorderAxis = "x" | "y";
+
+/** Reorder `items` according to an optional live `preview` id sequence. Items
+ *  added after the drag started are appended; removed items are ignored. */
+export function applyPreviewOrder<Item, Id extends string | number>(
+  items: readonly Item[],
+  getId: (item: Item) => Id,
+  preview: readonly Id[] | null,
+): Item[] {
+  if (!preview || preview.length === 0) return items as Item[];
+  const byId = new Map<Id, Item>();
+  for (const item of items) byId.set(getId(item), item);
+  const out: Item[] = [];
+  for (const id of preview) {
+    const item = byId.get(id);
+    if (item !== undefined) {
+      out.push(item);
+      byId.delete(id);
+    }
+  }
+  for (const rest of byId.values()) out.push(rest);
+  return out;
+}
+
+/** Drag-to-reorder state machine with live FLIP preview shared by the server
+ *  list and the terminal/editor tab strips. */
+export function createReorderDnd<T extends string | number>(
+  axis: ReorderAxis = "x",
+) {
   const source = writable<T | null>(null);
   const over = writable<T | null>(null);
+  const preview = writable<T[] | null>(null);
+
+  // Cooldown prevents swap oscillation when two adjacent items have unequal
+  // widths/heights (after a swap the pointer can still touch the tail of the
+  // wider sibling while the FLIP transition is mid-flight).
+  let lastSwapTarget: T | null = null;
+  let lastSwapAt = 0;
+  const SWAP_COOLDOWN_MS = 190;
+
+  function clear() {
+    source.set(null);
+    over.set(null);
+    preview.set(null);
+    lastSwapTarget = null;
+    lastSwapAt = 0;
+  }
+
   return {
     source,
     over,
-    /** Record a drag source. */
-    start(id: T) {
+    preview,
+    /** Begin dragging `id`, snapshotting the current item order for live FLIP preview. */
+    start(id: T, currentOrder: readonly T[]) {
       source.set(id);
-    },
-    /** The drag ended: clear the source and any drop-target highlight. */
-    end() {
-      source.set(null);
       over.set(null);
+      preview.set([...currentOrder]);
+      lastSwapTarget = null;
+      lastSwapAt = 0;
     },
-    /** Whether a drop onto `id` is allowed (a different item is being dragged),
-     *  setting the drop-target highlight for it. */
-    overTarget(id: T): boolean {
+    /** Drag ended without drop (or after drop): clear drag state so a cancelled
+     *  drag smoothly animates back to the committed order. */
+    end() {
+      clear();
+    },
+    /** Handle `dragover` on target `id`. Returns `true` whenever a reorder drag
+     *  is active (including over the dragged item's own live slot so the cursor
+     *  stays "move" rather than flashing "no-drop"). */
+    overTarget(id: T, event?: DragEvent): boolean {
       const from = get(source);
-      if (from === null || from === id) {
+      if (from === null) {
         over.set(null);
         return false;
       }
+      if (from === id) {
+        over.set(null);
+        return true;
+      }
       over.set(id);
+
+      const current = get(preview);
+      if (!current) return true;
+      const fromIdx = current.indexOf(from);
+      const toIdx = current.indexOf(id);
+      if (fromIdx === -1 || toIdx === -1) return true;
+
+      const now = performance.now();
+      if (id === lastSwapTarget && now - lastSwapAt < SWAP_COOLDOWN_MS) {
+        return true;
+      }
+
+      // Directional threshold: require the pointer to cross partway into the
+      // target along the drag axis before swapping, making motion feel natural.
+      const el = event?.currentTarget as HTMLElement | null | undefined;
+      if (event && el) {
+        const rect = el.getBoundingClientRect();
+        const movingForward = fromIdx < toIdx;
+        if (axis === "x") {
+          const ratio =
+            rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0.5;
+          if (movingForward && ratio < 0.3) return true;
+          if (!movingForward && ratio > 0.7) return true;
+        } else {
+          const ratio =
+            rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5;
+          if (movingForward && ratio < 0.3) return true;
+          if (!movingForward && ratio > 0.7) return true;
+        }
+      }
+
+      const next = [...current];
+      next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, from);
+      preview.set(next);
+      lastSwapTarget = id;
+      lastSwapAt = now;
       return true;
     },
-    /** The pointer left a drop target: clear its highlight. */
+    /** Move the dragged item to the end of the live preview (when hovering empty
+     *  trailing space in the container). */
+    moveToEnd(): boolean {
+      const from = get(source);
+      if (from === null) return false;
+      const current = get(preview);
+      if (!current) return true;
+      const fromIdx = current.indexOf(from);
+      if (fromIdx !== -1 && fromIdx !== current.length - 1) {
+        const next = [...current];
+        next.splice(fromIdx, 1);
+        next.push(from);
+        preview.set(next);
+        lastSwapTarget = null;
+        lastSwapAt = performance.now();
+      }
+      return true;
+    },
+    /** Pointer left a drop target: clear its highlight. */
     leave() {
       over.set(null);
     },
-    /** Consume the drag source and clear state, returning the source id (or
-     *  null when no drag is active). Call from the drop handler. */
-    drop(): T | null {
+    /** Consume the drag and return `{ from, order }` (the final live order),
+     *  or `null` when no drag is active. */
+    drop(): { from: T; order: T[] } | null {
       const from = get(source);
-      source.set(null);
-      over.set(null);
-      return from;
+      const order = get(preview);
+      clear();
+      if (from === null || !order) return null;
+      return { from, order };
     },
   };
 }

@@ -8,7 +8,6 @@
   import { browser } from "$app/environment";
 
   import { tr } from "$lib/i18n";
-  import { languageForPath } from "$lib/editor/languages";
   import { applyDocChanges, type DiffStatus } from "$lib/editor/diff";
 
   interface Props {
@@ -348,6 +347,7 @@
     // grammar import cannot paint a half-built editor.
     let langExt: any = [];
     if (!isLight) {
+      const { languageForPath } = await import("$lib/editor/languages");
       const lang = await languageForPath(filePath);
       if (lang) langExt = [lang];
     }

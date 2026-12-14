@@ -13,22 +13,31 @@ use crate::web::protocol::ServerConfig;
 ///
 /// OpenSSH's sftp-server advertises 256 KiB, and the client library never asks
 /// for more than the server allows in one request. A server with a smaller
-/// limit shrinks the piece after its first short reply — see [`fill`].
+/// limit shrinks the piece after its first short reply — see [`next_piece`].
 const READ_PIECE_BYTES: u32 = 256 * 1024;
 
-/// Reads kept in flight for one download.
+/// Continuous sliding-window depth for one remote download.
 ///
-/// The client library awaits every request's reply, so a reader that sends one
-/// read at a time is stop-and-wait: throughput is `piece / RTT` no matter how
-/// fast the link is — 5.3 MiB/s over a 20 ms RTT link, measured (已知坑 77 is
-/// the upload twin of this). Eight 256 KiB reads in flight cover a 100 ms RTT
-/// at 20 MiB/s, and the default SSH channel window is 2 MiB, so going wider
-/// would mostly queue inside the transport.
-const MAX_INFLIGHT_READS: usize = 8;
+/// Keeping 16 × 256 KiB (4 MiB) continuously in flight — refilling one slot
+/// the moment the front read resolves, rather than waiting for a whole wave to
+/// drain — hides high RTT and keeps the channel busy while the caller streams
+/// the popped chunk to HTTP / ZIP (已知坑 79). Sits comfortably inside the
+/// 8 MiB SSH channel receive window configured in `ssh.rs::make_config`.
+const MAX_INFLIGHT_READS: usize = 16;
+
+/// One in-flight SFTP read in [`DownloadReader::Remote`]'s sliding window.
+struct InflightRead {
+    offset: u64,
+    want: u32,
+    task:
+        tokio::task::JoinHandle<std::result::Result<Option<BytesMut>, openssh_sftp_client::Error>>,
+}
 
 /// A chunked reader over a file (local disk or remote SFTP), used to stream
 /// downloads with HTTP Range support without buffering the whole file.
-pub enum DownloadReader {
+pub struct DownloadReader(ReaderInner);
+
+enum ReaderInner {
     /// Reading from the local filesystem.
     Local {
         /// Open file handle positioned at the requested offset.
@@ -36,29 +45,107 @@ pub enum DownloadReader {
         /// Number of bytes left to send in this range.
         remaining: u64,
     },
-    /// Reading from a remote SFTP file, several pieces at a time.
+    /// Reading from a remote SFTP file over a continuous single-handle sliding
+    /// window.
     Remote {
-        /// Handle the per-piece clones are made from. Clones share the remote
-        /// handle (the CLOSE request is sent once, by the last one), so the
-        /// piece's own offset — which the read request carries — is what makes
-        /// them independent.
-        file: openssh_sftp_client::file::File,
-        /// Bytes requested per read; the server's own limit if that is less.
+        /// Open remote file handle (`Option` so [`DownloadReader::close`] can
+        /// take it even though [`DownloadReader`] implements [`Drop`]). Clones
+        /// share the same underlying SFTP handle (zero extra `OPEN`/`CLOSE`).
+        file: Option<openssh_sftp_client::file::File>,
+        /// Bytes requested per read; shrunk if the server returns a short
+        /// reply.
         piece: u32,
-        /// Offset of the next piece to request.
-        next: u64,
+        /// Offset of the next read request to submit.
+        requested: u64,
         /// End of the requested range (exclusive).
         end: u64,
-        /// Pieces already read, in file order.
-        ready: VecDeque<Bytes>,
+        /// In-flight reads in ascending offset order.
+        inflight: VecDeque<InflightRead>,
+        /// Unconsumed tail of the last popped piece when
+        /// [`DownloadReader::read`] asked for fewer bytes than one
+        /// piece.
+        remainder: Option<Bytes>,
     },
 }
 
+impl Drop for DownloadReader {
+    fn drop(&mut self) {
+        if let ReaderInner::Remote { inflight, .. } = &mut self.0 {
+            abort_inflight(inflight);
+        }
+    }
+}
+
 impl DownloadReader {
+    /// Wrap an already-opened remote SFTP file handle in the continuous
+    /// sliding-window read-ahead pipeline (used by both HTTP Range downloads
+    /// and streaming remote ZIP archives, 已知坑 79).
+    pub(crate) fn from_remote_file(
+        file: openssh_sftp_client::file::File,
+        offset: u64,
+        end: u64,
+    ) -> Self {
+        DownloadReader(ReaderInner::Remote {
+            file: Some(file),
+            piece: READ_PIECE_BYTES,
+            requested: offset.min(end),
+            end,
+            inflight: VecDeque::with_capacity(MAX_INFLIGHT_READS),
+            remainder: None,
+        })
+    }
+
+    /// Pop the next prefetched piece without copying (remote variant; returns
+    /// `None` at EOF).
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+        match &mut self.0 {
+            ReaderInner::Remote {
+                file,
+                piece,
+                requested,
+                end,
+                inflight,
+                remainder,
+            } => {
+                if let Some(chunk) = remainder.take() {
+                    return Ok(Some(chunk));
+                }
+                let Some(file) = file.as_ref() else {
+                    return Ok(None);
+                };
+                next_piece(file, piece, requested, end, inflight).await
+            }
+            ReaderInner::Local { .. } => {
+                let mut buf = vec![0u8; READ_PIECE_BYTES as usize];
+                let n = self.read(&mut buf).await?;
+                if n == 0 {
+                    Ok(None)
+                } else {
+                    buf.truncate(n);
+                    Ok(Some(Bytes::from(buf)))
+                }
+            }
+        }
+    }
+
+    /// Close the underlying remote handle cleanly when done.
+    ///
+    /// Aborts and awaits any remaining in-flight read tasks first so their
+    /// `File` clones are dropped before `file.close().await` sends
+    /// `SSH_FXP_CLOSE`.
+    pub(crate) async fn close(mut self) {
+        if let ReaderInner::Remote { file, inflight, .. } = &mut self.0 {
+            abort_and_drain(inflight).await;
+            if let Some(file) = file.take() {
+                let _ = file.close().await;
+            }
+        }
+    }
+
     /// Read up to `buf.len()` bytes, returning the number read (0 = EOF).
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self {
-            DownloadReader::Local { file, remaining } => {
+        match &mut self.0 {
+            ReaderInner::Local { file, remaining } => {
                 use tokio::io::AsyncReadExt;
                 let want = (*remaining).min(buf.len() as u64) as usize;
                 if want == 0 {
@@ -68,29 +155,32 @@ impl DownloadReader {
                 *remaining -= n as u64;
                 Ok(n)
             }
-            DownloadReader::Remote {
+            ReaderInner::Remote {
                 file,
                 piece,
-                next,
+                requested,
                 end,
-                ready,
+                inflight,
+                remainder,
             } => {
-                // Read ahead until something is buffered, or the range ends.
-                // `fill` either moves `next` forward or ends the range, so this
-                // cannot spin.
-                while ready.is_empty() && *next < *end {
-                    fill(file, piece, next, end, ready).await?;
-                }
-                let Some(mut chunk) = ready.pop_front() else {
-                    return Ok(0);
+                let mut chunk = if let Some(rest) = remainder.take() {
+                    rest
+                } else {
+                    let Some(file) = file.as_ref() else {
+                        return Ok(0);
+                    };
+                    match next_piece(file, piece, requested, end, inflight).await? {
+                        Some(chunk) => chunk,
+                        None => return Ok(0),
+                    }
                 };
                 let n = chunk.len().min(buf.len());
                 buf[..n].copy_from_slice(&chunk[..n]);
                 if n < chunk.len() {
                     // The caller asked for less than a whole piece: keep the
-                    // rest at the front for the next call.
+                    // rest for the next call.
                     chunk.advance(n);
-                    ready.push_front(chunk);
+                    *remainder = Some(chunk);
                 }
                 Ok(n)
             }
@@ -98,71 +188,109 @@ impl DownloadReader {
     }
 }
 
-/// Read one wave of pieces from `next` into `ready`.
-///
-/// Two invariants keep the caller's read-ahead loop from spinning: the wave
-/// either moves `next` forward, or it sets `end = next` when the file turns out
-/// to be shorter than the size it was opened with.
-async fn fill(
-    file: &openssh_sftp_client::file::File,
-    piece: &mut u32,
-    next: &mut u64,
-    end: &mut u64,
-    ready: &mut VecDeque<Bytes>,
-) -> Result<()> {
-    use tokio::io::AsyncSeekExt;
+/// Abort and drop every in-flight read task in the window (used in `Drop`).
+fn abort_inflight(inflight: &mut VecDeque<InflightRead>) {
+    while let Some(entry) = inflight.pop_front() {
+        entry.task.abort();
+    }
+}
 
-    // Submit the whole wave before awaiting any reply, so the channel stays
-    // busy across a round trip instead of draining after every piece.
-    let mut requests = Vec::with_capacity(MAX_INFLIGHT_READS);
-    let mut offset = *next;
-    while requests.len() < MAX_INFLIGHT_READS && offset < *end {
-        let want = (*end - offset).min(u64::from(*piece)) as u32;
-        // `File::read` takes `&mut self`, so each piece reads through its own
-        // clone; the clone's offset is local (see `reader_remote`).
+/// Abort every in-flight read task and await its cancellation so all cloned
+/// `File` handles are dropped before the caller closes the remote handle.
+async fn abort_and_drain(inflight: &mut VecDeque<InflightRead>) {
+    let drained: Vec<InflightRead> = inflight.drain(..).collect();
+    for entry in &drained {
+        entry.task.abort();
+    }
+    for entry in drained {
+        let _ = entry.task.await;
+    }
+}
+
+/// Top up the sliding window to [`MAX_INFLIGHT_READS`] reads.
+///
+/// Each slot is `tokio::spawn`ed on a cheap `File::clone()` (sharing the same
+/// remote handle) so its `SSH_FXP_READ` is submitted to the SFTP write queue
+/// immediately, even while the caller is busy streaming the previous chunk.
+fn refill_window(
+    file: &openssh_sftp_client::file::File,
+    piece: u32,
+    requested: &mut u64,
+    end: u64,
+    inflight: &mut VecDeque<InflightRead>,
+) {
+    while inflight.len() < MAX_INFLIGHT_READS && *requested < end {
+        let offset = *requested;
+        let want = (end - offset).min(u64::from(piece)) as u32;
         let mut handle = file.clone();
-        handle.seek(std::io::SeekFrom::Start(offset)).await?;
-        requests.push(async move {
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncSeekExt;
+            handle
+                .seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(openssh_sftp_client::Error::IOError)?;
             handle
                 .read(want, BytesMut::with_capacity(want as usize))
                 .await
-                .map(|data| (offset, want, data))
         });
-        offset += u64::from(want);
+        inflight.push_back(InflightRead { offset, want, task });
+        *requested = offset + u64::from(want);
     }
+}
 
-    let mut read = 0u64;
-    let replies = futures_util::future::try_join_all(requests)
-        .await
-        .map_err(|e| anyhow::anyhow!("SFTP read failed: {e}"))?;
-    for (offset, want, data) in replies {
-        let Some(data) = data else {
-            // EOF: the file is shorter than the size we were given.
-            *end = offset;
-            break;
-        };
-        let got = data.len() as u64;
-        if got == 0 {
-            *end = offset;
-            break;
+/// Await the front piece of the sliding window and immediately refill the
+/// freed slot so the channel stays saturated across the caller's downstream
+/// write.
+///
+/// On a short reply (`got < want`, e.g. a server with `max-read-length` below
+/// [`READ_PIECE_BYTES`]), the tail of the window was requested at offsets that
+/// assumed full pieces: it is aborted, `piece` is shrunk to `got`, `requested`
+/// is rewound to `offset + got`, and the window is refilled at the new stride.
+async fn next_piece(
+    file: &openssh_sftp_client::file::File,
+    piece: &mut u32,
+    requested: &mut u64,
+    end: &mut u64,
+    inflight: &mut VecDeque<InflightRead>,
+) -> Result<Option<Bytes>> {
+    refill_window(file, *piece, requested, *end, inflight);
+    let Some(entry) = inflight.pop_front() else {
+        return Ok(None);
+    };
+    let reply = match entry.task.await {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => {
+            abort_and_drain(inflight).await;
+            return Err(anyhow::anyhow!("SFTP read failed: {err}"));
         }
-        ready.push_back(data.freeze());
-        *next = offset + got;
-        read += got;
-        if got < u64::from(want) {
-            // Short reply: the server's read limit is below `piece`. The rest
-            // of this wave was requested at offsets that assumed a full piece,
-            // so it is dropped, and the next wave restarts here with the piece
-            // size the server just showed us.
-            *piece = got as u32;
-            break;
+        Err(err) => {
+            abort_and_drain(inflight).await;
+            return Err(anyhow::anyhow!("SFTP read task failed: {err}"));
         }
+    };
+    let Some(data) = reply else {
+        // EOF: the file is shorter than the size it was opened with.
+        abort_and_drain(inflight).await;
+        *end = entry.offset;
+        *requested = entry.offset;
+        return Ok(None);
+    };
+    let got = data.len() as u64;
+    if got == 0 {
+        abort_and_drain(inflight).await;
+        *end = entry.offset;
+        *requested = entry.offset;
+        return Ok(None);
     }
-    if read == 0 {
-        // Nothing usable came back: end the range instead of asking again.
-        *end = *next;
+    if got < u64::from(entry.want) {
+        // Short reply: shrink piece size and rewind the window to the exact
+        // next byte before returning so no bytes are skipped or duplicated.
+        abort_and_drain(inflight).await;
+        *piece = got as u32;
+        *requested = entry.offset + got;
     }
-    Ok(())
+    refill_window(file, *piece, requested, *end, inflight);
+    Ok(Some(data.freeze()))
 }
 
 /// Open a local file for streaming `length` bytes from `offset` onwards.
@@ -172,10 +300,10 @@ pub async fn reader_local(path: &str, offset: u64, length: u64) -> Result<Downlo
         .await
         .with_context(|| format!("cannot open file: {path}"))?;
     file.seek(std::io::SeekFrom::Start(offset)).await?;
-    Ok(DownloadReader::Local {
+    Ok(DownloadReader(ReaderInner::Local {
         file,
         remaining: length,
-    })
+    }))
 }
 
 /// Size of a local file.
@@ -222,11 +350,244 @@ pub async fn reader_remote(
         .await
         .map_err(|e| anyhow::anyhow!("SFTP open failed: {e}"))?;
     let end = offset.saturating_add(length).min(size);
-    Ok(DownloadReader::Remote {
-        file,
-        piece: READ_PIECE_BYTES,
-        next: offset.min(end),
-        end,
-        ready: VecDeque::new(),
-    })
+    Ok(DownloadReader::from_remote_file(file, offset, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    // Minimal SFTP v3 packet types (draft-ietf-secsh-filexfer-02).
+    const SSH_FXP_INIT: u8 = 1;
+    const SSH_FXP_VERSION: u8 = 2;
+    const SSH_FXP_OPEN: u8 = 3;
+    const SSH_FXP_CLOSE: u8 = 4;
+    const SSH_FXP_READ: u8 = 5;
+    const SSH_FXP_WRITE: u8 = 6;
+    const SSH_FXP_STATUS: u8 = 101;
+    const SSH_FXP_HANDLE: u8 = 102;
+    const SSH_FXP_DATA: u8 = 103;
+    const SSH_FX_OK: u32 = 0;
+    const SSH_FX_EOF: u32 = 1;
+
+    struct MockStats {
+        opens: AtomicUsize,
+        closes: AtomicUsize,
+        reads: AtomicUsize,
+        writes: AtomicUsize,
+        written: parking_lot::Mutex<Vec<u8>>,
+    }
+
+    /// Spawn a minimal in-memory SFTP v3 server over a `tokio::io::duplex`
+    /// pipe and connect a real `openssh_sftp_client::Sftp` to it.
+    async fn spawn_mock_sftp(
+        file_bytes: Vec<u8>,
+        max_read_reply: usize,
+    ) -> (Arc<openssh_sftp_client::Sftp>, Arc<MockStats>) {
+        let (client_io, mut server_io) = tokio::io::duplex(4 * 1024 * 1024);
+        let stats = Arc::new(MockStats {
+            opens: AtomicUsize::new(0),
+            closes: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            written: parking_lot::Mutex::new(Vec::new()),
+        });
+        let srv_stats = Arc::clone(&stats);
+
+        tokio::spawn(async move {
+            let mut len_buf = [0u8; 4];
+            while server_io.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut pkt = vec![0u8; len];
+                if server_io.read_exact(&mut pkt).await.is_err() {
+                    break;
+                }
+                let ptype = pkt[0];
+                let mut reply = Vec::new();
+                match ptype {
+                    SSH_FXP_INIT => {
+                        reply.push(SSH_FXP_VERSION);
+                        reply.extend_from_slice(&3u32.to_be_bytes());
+                    }
+                    SSH_FXP_OPEN => {
+                        let req_id = u32::from_be_bytes(pkt[1..5].try_into().unwrap());
+                        srv_stats.opens.fetch_add(1, Ordering::Relaxed);
+                        let handle = b"h0";
+                        reply.push(SSH_FXP_HANDLE);
+                        reply.extend_from_slice(&req_id.to_be_bytes());
+                        reply.extend_from_slice(&(handle.len() as u32).to_be_bytes());
+                        reply.extend_from_slice(handle);
+                    }
+                    SSH_FXP_CLOSE => {
+                        let req_id = u32::from_be_bytes(pkt[1..5].try_into().unwrap());
+                        srv_stats.closes.fetch_add(1, Ordering::Relaxed);
+                        encode_status(&mut reply, req_id, SSH_FX_OK);
+                    }
+                    SSH_FXP_READ => {
+                        let req_id = u32::from_be_bytes(pkt[1..5].try_into().unwrap());
+                        let hlen = u32::from_be_bytes(pkt[5..9].try_into().unwrap()) as usize;
+                        let pos = 9 + hlen;
+                        let offset =
+                            u64::from_be_bytes(pkt[pos..pos + 8].try_into().unwrap()) as usize;
+                        let want =
+                            u32::from_be_bytes(pkt[pos + 8..pos + 12].try_into().unwrap()) as usize;
+                        srv_stats.reads.fetch_add(1, Ordering::Relaxed);
+                        if offset >= file_bytes.len() {
+                            encode_status(&mut reply, req_id, SSH_FX_EOF);
+                        } else {
+                            let take = want.min(max_read_reply).min(file_bytes.len() - offset);
+                            let slice = &file_bytes[offset..offset + take];
+                            reply.push(SSH_FXP_DATA);
+                            reply.extend_from_slice(&req_id.to_be_bytes());
+                            reply.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+                            reply.extend_from_slice(slice);
+                        }
+                    }
+                    SSH_FXP_WRITE => {
+                        let req_id = u32::from_be_bytes(pkt[1..5].try_into().unwrap());
+                        let hlen = u32::from_be_bytes(pkt[5..9].try_into().unwrap()) as usize;
+                        let pos = 9 + hlen;
+                        let offset =
+                            u64::from_be_bytes(pkt[pos..pos + 8].try_into().unwrap()) as usize;
+                        let dlen =
+                            u32::from_be_bytes(pkt[pos + 8..pos + 12].try_into().unwrap()) as usize;
+                        let data = &pkt[pos + 12..pos + 12 + dlen];
+                        srv_stats.writes.fetch_add(1, Ordering::Relaxed);
+                        {
+                            let mut dst = srv_stats.written.lock();
+                            if dst.len() < offset + dlen {
+                                dst.resize(offset + dlen, 0);
+                            }
+                            dst[offset..offset + dlen].copy_from_slice(data);
+                        }
+                        encode_status(&mut reply, req_id, SSH_FX_OK);
+                    }
+                    _ => break,
+                }
+                let rlen = (reply.len() as u32).to_be_bytes();
+                if server_io.write_all(&rlen).await.is_err()
+                    || server_io.write_all(&reply).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let (read_half, write_half) = tokio::io::split(client_io);
+        let sftp = openssh_sftp_client::Sftp::new(
+            write_half,
+            read_half,
+            openssh_sftp_client::SftpOptions::default(),
+        )
+        .await
+        .expect("SFTP handshake");
+        (Arc::new(sftp), stats)
+    }
+
+    fn encode_status(out: &mut Vec<u8>, req_id: u32, code: u32) {
+        out.push(SSH_FXP_STATUS);
+        out.extend_from_slice(&req_id.to_be_bytes());
+        out.extend_from_slice(&code.to_be_bytes());
+        // Empty error message + empty language tag (SFTP v3).
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+    }
+
+    fn pattern_bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn sliding_window_reader_streams_beyond_window_in_order() {
+        // 5 MiB > 4 MiB sliding window (16 * 256 KiB), plus an unaligned tail.
+        let expected = pattern_bytes(5 * 1024 * 1024 + 12345);
+        let (sftp, stats) = spawn_mock_sftp(expected.clone(), 256 * 1024).await;
+        let file = sftp.open("/big.bin").await.unwrap();
+        let mut reader = DownloadReader::from_remote_file(file, 0, expected.len() as u64);
+
+        let mut got = Vec::with_capacity(expected.len());
+        while let Some(chunk) = reader.next_chunk().await.unwrap() {
+            got.extend_from_slice(&chunk);
+        }
+        reader.close().await;
+
+        assert_eq!(got, expected);
+        assert_eq!(stats.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.closes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn sliding_window_reader_handles_short_replies_without_skipping_bytes() {
+        // Server caps every SFTP read reply to 64 KiB (< 256 KiB): the reader
+        // must discard stale tail requests, shrink `piece` to 64 KiB, rewind,
+        // and deliver the exact byte stream.
+        let expected = pattern_bytes(1024 * 1024 + 333);
+        let (sftp, stats) = spawn_mock_sftp(expected.clone(), 64 * 1024).await;
+        let file = sftp.open("/short-cap.bin").await.unwrap();
+        let mut reader = DownloadReader::from_remote_file(file, 0, expected.len() as u64);
+
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 50_000];
+        loop {
+            let n = reader.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        reader.close().await;
+
+        assert_eq!(got, expected);
+        assert_eq!(stats.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.closes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn sliding_window_reader_handles_early_eof_cleanly() {
+        let expected = pattern_bytes(300 * 1024);
+        let (sftp, stats) = spawn_mock_sftp(expected.clone(), 256 * 1024).await;
+        let file = sftp.open("/shorter.bin").await.unwrap();
+        // Claim the file is 2 MiB even though only 300 KiB exist.
+        let mut reader = DownloadReader::from_remote_file(file, 0, 2 * 1024 * 1024);
+
+        let mut got = Vec::new();
+        while let Some(chunk) = reader.next_chunk().await.unwrap() {
+            got.extend_from_slice(&chunk);
+        }
+        reader.close().await;
+
+        assert_eq!(got, expected);
+        assert_eq!(stats.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.closes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn single_upload_handle_reuses_one_open_across_chunks() {
+        let (sftp, stats) = spawn_mock_sftp(Vec::new(), 256 * 1024).await;
+        let mut opts = sftp.options();
+        opts.write(true).create(true).truncate(true);
+        let file = opts.open("/upload.bin").await.unwrap();
+        let handle = crate::sftp::RemoteUploadHandle::from_parts(Arc::clone(&sftp), file);
+
+        let chunk0 = Bytes::from(pattern_bytes(1024 * 1024));
+        let chunk1 = Bytes::from(pattern_bytes(1024 * 1024 + 777));
+        // Overlap both chunks onto the same handle simultaneously.
+        let mut tasks = handle.spawn_chunk(0, chunk0.clone());
+        tasks.extend(handle.spawn_chunk(chunk0.len() as u64, chunk1.clone()));
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        handle.close().await.unwrap();
+
+        let mut expected = chunk0.to_vec();
+        expected.extend_from_slice(&chunk1);
+        assert_eq!(*stats.written.lock(), expected);
+        assert_eq!(stats.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.closes.load(Ordering::Relaxed), 1);
+    }
 }

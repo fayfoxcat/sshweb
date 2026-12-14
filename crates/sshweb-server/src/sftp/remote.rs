@@ -5,6 +5,7 @@
 //! in the walkers (see 已知坑 15/17).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -172,66 +173,89 @@ pub async fn write_remote(
     .await
 }
 
-/// Write bytes at an offset of a remote file, creating it on offset 0.
+/// A single open remote SFTP file handle reused across all chunks of a chunked
+/// upload (已知坑 77).
 ///
-/// Used for chunked uploads; `offset == 0` truncates any existing file and
-/// ensures the parent directory chain exists (so folder uploads work without
-/// separate mkdir calls).
-pub async fn write_at_remote(
+/// `openssh_sftp_client::file::File::clone()` shares the underlying remote
+/// handle (`Arc<HandleOwned>`) without issuing extra `OPEN`/`CLOSE` requests,
+/// so every 256 KiB piece of every 4 MiB chunk pipelines over one open handle
+/// with zero-copy `Bytes::slice` writes until `Finish`/`Abort` closes it once.
+///
+/// The `Arc<Sftp>` it was opened on is kept alongside so the session's upload
+/// cache can detect when [`SftpPool::invalidate`] reconnected underneath and
+/// reopen cleanly without truncating.
+pub struct RemoteUploadHandle {
+    client: Arc<Sftp>,
+    file: File,
+}
+
+impl RemoteUploadHandle {
+    #[cfg(test)]
+    pub(crate) fn from_parts(client: Arc<Sftp>, file: File) -> Self {
+        Self { client, file }
+    }
+
+    /// Whether this handle belongs to the currently live pooled SFTP client.
+    pub fn belongs_to(&self, client: &Arc<Sftp>) -> bool {
+        Arc::ptr_eq(&self.client, client)
+    }
+
+    /// Spawn zero-copy 256 KiB SFTP write tasks for `[offset, offset +
+    /// data.len())` over this single handle.
+    ///
+    /// Spawning immediately submits every piece's `SSH_FXP_WRITE` onto the SFTP
+    /// write queue without waiting for the previous chunk's ACKs, enabling a
+    /// continuous cross-chunk sliding window.
+    pub fn spawn_chunk(
+        &self,
+        offset: u64,
+        data: Bytes,
+    ) -> Vec<tokio::task::JoinHandle<std::result::Result<(), openssh_sftp_client::Error>>> {
+        let total = data.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut tasks = Vec::with_capacity(total.div_ceil(PIECE_BYTES));
+        let mut pos = 0usize;
+        while pos < total {
+            let end = (pos + PIECE_BYTES).min(total);
+            let piece = data.slice(pos..end);
+            let at = offset + pos as u64;
+            let file = self.file.clone();
+            tasks.push(tokio::spawn(write_piece_zero_copy(file, at, piece)));
+            pos = end;
+        }
+        tasks
+    }
+
+    /// Close the underlying remote handle cleanly (`SSH_FXP_CLOSE`).
+    pub async fn close(self) -> std::result::Result<(), openssh_sftp_client::Error> {
+        self.file.close().await
+    }
+}
+
+/// Open a single remote SFTP file handle for chunked upload.
+///
+/// When `truncate` is true (`offset == 0`), ensures the parent directory chain
+/// exists first and opens with `truncate(true)`. When false (reopening at
+/// `offset > 0` after cache eviction or pool reconnect), opens without
+/// truncating so previously written bytes remain intact.
+pub async fn open_upload_remote(
     pool: &SftpPool,
     server: &ServerConfig,
     path: &str,
-    offset: u64,
-    data: &[u8],
-) -> Result<()> {
-    with_remote(pool, server, "SFTP write-at failed", |sftp| async move {
-        // The annotation pins the mixed anyhow/openssh-sftp error types so
-        // `?` unifies on `anyhow::Error`.
-        let result: Result<()> = async {
-            let mut fs = sftp.fs();
-            if offset == 0 {
+    truncate: bool,
+) -> Result<RemoteUploadHandle> {
+    with_remote(pool, server, "SFTP open-upload failed", |sftp| async move {
+        let result: Result<RemoteUploadHandle> = async {
+            if truncate {
+                let mut fs = sftp.fs();
                 ensure_parent_remote(&mut fs, path).await?;
-                // Create/truncate first and **await** it: every write below
-                // opens without `truncate`, so a truncate landing after one of
-                // their writes would drop that data. Only this one open has to
-                // be ordered — the chunk's pieces are pipelined like any other
-                // chunk's.
-                let mut opts = sftp.options();
-                opts.write(true).create(true).truncate(true);
-                opts.open(path).await?.close().await?;
             }
-
-            // Write the chunk's pieces concurrently, each on its own handle.
-            // The crate waits for the reply of every request, so one handle
-            // costs one target round trip per ~256 KiB; several handles are
-            // multiplexed onto the same SFTP channel, which turns that into
-            // one round trip per *batch*. Over a jump host (tens of ms RTT)
-            // that is the difference between ~2.5 MB/s and scp-like throughput
-            // (已知坑 77).
-            let pieces: Vec<(usize, &[u8])> = data.chunks(PIECE_BYTES).enumerate().collect();
-            for wave in pieces.chunks(MAX_PARALLEL_WRITES) {
-                let writes = wave.iter().map(|(i, bytes)| {
-                    let at = offset + (*i * PIECE_BYTES) as u64;
-                    let sftp = &sftp;
-                    async move {
-                        // One handle per piece: `File::write` takes `&mut self`,
-                        // so concurrent writes need concurrent handles.
-                        let mut opts = sftp.options();
-                        opts.write(true).create(true).truncate(false);
-                        let mut file = opts.open(path).await?;
-                        let written = write_piece(&mut file, at, bytes).await;
-                        // Close even on the error path: dropping a `File` sends
-                        // no CLOSE request, so the handle would stay open on the
-                        // target until the whole channel goes away.
-                        let closed = file.close().await;
-                        written?;
-                        closed.map_err(anyhow::Error::from)?;
-                        Ok::<(), anyhow::Error>(())
-                    }
-                });
-                futures_util::future::try_join_all(writes).await?;
-            }
-            Ok(())
+            let mut opts = sftp.options();
+            opts.write(true).create(true).truncate(truncate);
+            let file = opts.open(path).await?;
+            Ok(RemoteUploadHandle { client: sftp, file })
         }
         .await;
         result
@@ -239,31 +263,33 @@ pub async fn write_at_remote(
     .await
 }
 
-/// How many SFTP write requests (and file handles) an upload chunk may have in
-/// flight at once. Bounded so a big chunk cannot open an unbounded number of
-/// handles on the target; 16 pieces cover a 4 MiB chunk (`UPLOAD_CHUNK`) in a
-/// single wave.
-const MAX_PARALLEL_WRITES: usize = 16;
-
 /// Bytes per pipelined write. Matches OpenSSH's advertised `max-write-length`
 /// (255 KiB) so one piece is normally one SFTP write request; a server
-/// advertising less simply splits a piece into more (still-pipelined)
-/// requests, since `openssh-sftp-client` clamps every write to the limit it
-/// negotiated.
+/// advertising less simply loops in [`write_piece_zero_copy`], since
+/// `openssh-sftp-client` clamps every write to the limit it negotiated.
 const PIECE_BYTES: usize = 256 * 1024;
 
-/// Seek to `offset` and write `data` on `file`.
-///
-/// `write_piece` deliberately does not close: the caller owns the handle, so
-/// it can still close it when this returns an error (`File` has no `Drop`, so
-/// a handle dropped unclosed is never released on the server until the whole
-/// channel goes away).
-async fn write_piece(file: &mut File, offset: u64, data: &[u8]) -> Result<()> {
+/// Seek to `offset` and write `data` on a cloned handle using zero-copy
+/// `Bytes` slicing.
+async fn write_piece_zero_copy(
+    mut file: File,
+    offset: u64,
+    mut data: Bytes,
+) -> std::result::Result<(), openssh_sftp_client::Error> {
     use tokio::io::AsyncSeekExt;
     file.seek(std::io::SeekFrom::Start(offset))
         .await
-        .map_err(openssh_sftp_client::error::Error::IOError)?;
-    file.write_all(data).await?;
+        .map_err(openssh_sftp_client::Error::IOError)?;
+    while !data.is_empty() {
+        let n = file.write_zero_copy(std::slice::from_ref(&data)).await?;
+        if n == 0 {
+            return Err(openssh_sftp_client::Error::IOError(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "SFTP zero-copy write returned 0 bytes",
+            )));
+        }
+        data = data.slice(n..);
+    }
     Ok(())
 }
 

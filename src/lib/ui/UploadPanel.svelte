@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { flip } from "svelte/animate";
+  import { cubicOut } from "svelte/easing";
+  import { fly } from "svelte/transition";
   import {
     AlertTriangleIcon,
     CheckIcon,
@@ -45,6 +48,7 @@
     {#if panelOpen}
       <div
         class="w-96 rounded-lg border border-zinc-700 bg-zinc-900/95 shadow-xl backdrop-blur"
+        transition:fly={{ y: 12, duration: 160, easing: cubicOut }}
       >
         <div
           class="flex items-center justify-between border-b border-zinc-800 px-3 py-2"
@@ -72,7 +76,10 @@
         </div>
         <div class="max-h-72 overflow-y-auto p-2">
           {#each $uploadTasks as task (task.id)}
-            <div class="mb-1 rounded-md px-2 py-1.5 hover:bg-zinc-800/60">
+            <div
+              class="mb-1 rounded-md px-2 py-1.5 transition-colors hover:bg-zinc-800/60"
+              animate:flip={{ duration: 180, easing: cubicOut }}
+            >
               <div class="flex items-center gap-2">
                 <UploadCloudIcon size="14" class="shrink-0 text-sky-400" />
                 <span

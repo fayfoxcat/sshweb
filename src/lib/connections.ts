@@ -569,22 +569,50 @@ export async function duplicateServer(
   });
 }
 
-/** Reorder the saved server list. */
-export async function moveServer(fromId: string, toId: string): Promise<void> {
-  await mutate((current) => {
-    const from = current.servers.findIndex((server) => server.id === fromId);
-    const to = current.servers.findIndex((server) => server.id === toId);
-    if (from === -1 || to === -1 || from === to) {
-      return { next: null, result: undefined };
+/** Reorder the saved server list to match `order` (an array of server ids).
+ *  Updates the store immediately before persisting so the FLIP drag animation
+ *  never snaps back for a frame while the PUT is in flight; rolls back on
+ *  error. */
+export async function reorderServers(order: string[]): Promise<void> {
+  const prev = get(serverStore);
+  const byId = new Map(prev.servers.map((s) => [s.id, s]));
+  const reordered: ServerConfig[] = [];
+  for (const id of order) {
+    const s = byId.get(id);
+    if (s) {
+      reordered.push(s);
+      byId.delete(id);
     }
-    const reordered = [...current.servers];
-    const [item] = reordered.splice(from, 1);
-    reordered.splice(to, 0, item);
-    return {
-      next: { ...current, servers: reordered },
-      result: undefined,
-    };
-  });
+  }
+  for (const rest of byId.values()) reordered.push(rest);
+  if (
+    reordered.length === prev.servers.length &&
+    reordered.every((s, i) => s.id === prev.servers[i].id)
+  ) {
+    return;
+  }
+  serverStore.set({ ...prev, servers: reordered });
+  try {
+    await mutate((current) => {
+      const map = new Map(current.servers.map((s) => [s.id, s]));
+      const nextServers: ServerConfig[] = [];
+      for (const id of order) {
+        const s = map.get(id);
+        if (s) {
+          nextServers.push(s);
+          map.delete(id);
+        }
+      }
+      for (const rest of map.values()) nextServers.push(rest);
+      return {
+        next: { ...current, servers: nextServers },
+        result: undefined,
+      };
+    });
+  } catch (err) {
+    serverStore.set(prev);
+    throw err;
+  }
 }
 
 /** Test an (possibly unsaved) server configuration by having the server open an

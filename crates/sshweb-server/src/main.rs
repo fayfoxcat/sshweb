@@ -287,9 +287,7 @@ fn read_password(prompt: &str) -> Result<String> {
 /// colour codes). Forking single-threaded (pre-runtime) is also the only safe
 /// place to fork.
 fn daemonize(log: Option<PathBuf>) -> Result<()> {
-    use std::os::fd::AsRawFd;
-
-    use nix::unistd::{close, dup2, fork, setsid, ForkResult};
+    use nix::unistd::{dup2_stderr, dup2_stdin, dup2_stdout, fork, setsid, ForkResult};
 
     match unsafe { fork() }.context("fork 失败")? {
         ForkResult::Parent { .. } => {
@@ -306,22 +304,45 @@ fn daemonize(log: Option<PathBuf>) -> Result<()> {
                 .with_context(|| format!("打开日志文件 {} 失败", log_path.display()))?;
             let devnull = std::fs::File::open("/dev/null").context("打开 /dev/null 失败")?;
             // stdin from /dev/null; stdout + stderr appended to the log file.
-            dup2(devnull.as_raw_fd(), 0).context("重定向 stdin 失败")?;
-            dup2(log_file.as_raw_fd(), 1).context("重定向 stdout 失败")?;
-            dup2(log_file.as_raw_fd(), 2).context("重定向 stderr 失败")?;
-            // The originals are no longer needed (fds 1/2 now alias the log).
-            let _ = close(devnull.as_raw_fd());
-            let _ = close(log_file.as_raw_fd());
+            dup2_stdin(&devnull).context("重定向 stdin 失败")?;
+            dup2_stdout(&log_file).context("重定向 stdout 失败")?;
+            dup2_stderr(&log_file).context("重定向 stderr 失败")?;
+            // Dropping the original `File` handles closes their fds cleanly
+            // (fds 0/1/2 now own the duplicated descriptors).
+            drop(devnull);
+            drop(log_file);
             Ok(())
         }
     }
+}
+
+/// Parse a global log level from `RUST_LOG` (e.g. `debug`, `warn`, or
+/// `crate=debug`), defaulting to `INFO`. Avoids pulling `env-filter` / `regex`
+/// into the binary (~270 KiB `.text`).
+fn max_log_level() -> tracing::level_filters::LevelFilter {
+    use std::str::FromStr;
+
+    use tracing::level_filters::LevelFilter;
+
+    let Ok(raw) = std::env::var("RUST_LOG") else {
+        return LevelFilter::INFO;
+    };
+    let token = raw
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .rsplit('=')
+        .next()
+        .unwrap_or("")
+        .trim();
+    LevelFilter::from_str(token).unwrap_or(LevelFilter::INFO)
 }
 
 /// Initialise the tracing subscriber (stderr; ANSI colours are auto-detected,
 /// so a detached daemon's redirected stderr produces plain-text logs).
 fn init_tracing() {
     tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or("info".into()))
+        .with_max_level(max_log_level())
         .with_writer(std::io::stderr)
         .init();
 }

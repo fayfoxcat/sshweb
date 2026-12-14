@@ -23,7 +23,7 @@ serde_json = "1.0.106"
 sshweb-core = { version = "0.5.0", path = "crates/sshweb-core" }
 tokio = { version = "1.40.0", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "time", "signal", "sync"] }
 tracing = "0.1.37"
-tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.17", default-features = false, features = ["fmt", "ansi"] }
 
 # Size-optimized release build: maximum density at the cost of compile time.
 [profile.release]

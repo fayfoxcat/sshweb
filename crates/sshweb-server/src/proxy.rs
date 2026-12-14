@@ -180,7 +180,8 @@ impl ProxyRegistry {
     }
 
     /// 开启某服务器的 SOCKS5 隧道。`port` 为 0 时从 `PROXY_PORT_START` 起自动
-    /// 分配;已开启时幂等返回现有状态。绑定失败(端口被占)返回错误。
+    /// 分配;已开启时幂等返回现有状态。开启前先建立并验证目标 SSH 连接(含主机
+    /// 密钥 TOFU 校验,已知坑 80),连接/认证/主机密钥失败或端口被占均直接报错。
     pub async fn start(&self, server: ServerConfig, port: u16) -> Result<ProxyStatus> {
         let key = Self::server_key(&server);
         let name = server.name.clone();
@@ -230,6 +231,23 @@ impl ProxyRegistry {
             });
         }
 
+        // Eagerly establish and verify the SSH connection for remote tunnels
+        // before binding the local port: surfaces auth failures and TOFU
+        // host-key mismatches (`HostKeyChanged`, 已知坑 80) right when the user
+        // clicks the tunnel toggle, and warms the handle for the first client.
+        let initial_ssh = match &upstream {
+            ProxyUpstream::Ssh(server) => {
+                let handle = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    ssh::connect(server, self.config.as_deref()),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("SSH 连接超时({CONNECT_TIMEOUT:?})"))??;
+                Some(Arc::new(handle))
+            }
+            ProxyUpstream::Direct => None,
+        };
+
         let listener = self.bind_listener(port).await?;
         let actual_port = listener
             .local_addr()
@@ -241,7 +259,7 @@ impl ProxyRegistry {
             upstream,
             auth,
             config: self.config.clone(),
-            ssh: Mutex::new(None),
+            ssh: Mutex::new(initial_ssh),
             shutdown: Shutdown::new(),
         });
         self.inner
@@ -736,8 +754,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_starts_never_leak_a_listener() {
         let registry = ProxyRegistry::default();
-        // Race two starts for the same key. Without the start gate both pass the
-        // dedupe check and both bind (two listeners, one entry).
+        // Race two starts for the same key. Without the start gate both pass
+        // the dedupe check and both bind (two listeners, one entry).
         let tunnel = empty_tunnel();
         let (a, b) = tokio::join!(
             registry.start_direct(&tunnel),

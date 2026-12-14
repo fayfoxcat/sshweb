@@ -91,9 +91,10 @@ pub async fn get_session_ws(
                     warn!(?err, "websocket exiting early");
                 }
 
-                // Disconnect must NOT destroy the session: its terminal processes
-                // keep running (with output buffered) so a refresh can reattach.
-                // Idle sessions are reclaimed later by ServerState::reclaim_idle.
+                // Disconnect must NOT destroy the session: its terminal
+                // processes keep running (with output buffered) so a refresh
+                // can reattach. Idle sessions are reclaimed later by
+                // ServerState::reclaim_idle.
                 session.detach(sub_id);
             }
             .instrument(span)
@@ -124,8 +125,9 @@ async fn recv(
             Some(Message::Binary(msg)) => match ciborium::de::from_reader::<WsClient, _>(&*msg) {
                 Ok(client) => break Some(client),
                 Err(err) => {
-                    // Truncated for the log: a rejected 4 MiB upload chunk would
-                    // otherwise dump megabytes of binary into the log line.
+                    // Truncated for the log: a rejected 4 MiB upload chunk
+                    // would otherwise dump megabytes of binary into the log
+                    // line.
                     warn!(
                         len = msg.len(),
                         head = %String::from_utf8_lossy(&msg[..msg.len().min(64)]),
@@ -345,7 +347,8 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
             });
         }
         WsClient::SftpWriteAt(id, path, offset, data) => {
-            // Ordered queue: applies chunks sequentially, never blocks the loop.
+            // Ordered queue: applies chunks sequentially, never blocks the
+            // loop.
             session.enqueue_write_at(id, path, offset, data);
         }
         WsClient::SftpWrite(id, path, data) => {
@@ -394,9 +397,21 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
                 Ok(())
             });
         }
+        WsClient::SftpRenameMany(id, pairs) => {
+            spawn_op(session, "移动失败", move |s| async move {
+                s.sftp_rename_many(id, pairs).await;
+                Ok(())
+            });
+        }
         WsClient::SftpCopy(id, from, to) => {
             spawn_op(session, "复制失败", move |s| async move {
                 s.sftp_copy(id, from, to).await?;
+                Ok(())
+            });
+        }
+        WsClient::SftpCopyMany(id, pairs) => {
+            spawn_op(session, "复制失败", move |s| async move {
+                s.sftp_copy_many(id, pairs).await;
                 Ok(())
             });
         }

@@ -127,12 +127,14 @@
   } from "$lib/encoding";
   import { formatSize } from "$lib/format";
   import { basename } from "$lib/path";
-  import { EDITOR_DRAFT_MAX_BYTES } from "$lib/constants";
+  import {
+    EDITOR_DRAFT_MAX_BYTES,
+    LIGHT_MODE_LINE_LIMIT,
+  } from "$lib/constants";
   import { editorKey } from "$lib/session/editors";
   import CodeEditor from "./CodeEditor.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import { createPointerDrag } from "./dragResize";
-  import { LIGHT_MODE_LINE_LIMIT } from "$lib/editor/languages";
 
   interface Props {
     srocket: Srocket<WsServer, WsClient> | null;
@@ -184,6 +186,8 @@
   let winH = $state(Math.round(window.innerHeight * 0.8));
   let posX = $state(0);
   let posY = $state(0);
+  let draggingWin = $state(false);
+  let resizingWin = $state(false);
   let dragStartMX = 0;
   let dragStartMY = 0;
   let dragStartX = 0;
@@ -200,6 +204,7 @@
       if ((event.target as HTMLElement).closest("button, input, select")) {
         return false;
       }
+      draggingWin = true;
       dragStartMX = event.clientX;
       dragStartMY = event.clientY;
       dragStartX = posX;
@@ -212,11 +217,14 @@
       posX = dragStartX + (event.clientX - dragStartMX);
       posY = dragStartY + (event.clientY - dragStartMY);
     },
-    end() {},
+    end() {
+      draggingWin = false;
+    },
   });
 
   const resizeDrag = createPointerDrag({
     start(event: PointerEvent) {
+      resizingWin = true;
       resizeStartMX = event.clientX;
       resizeStartMY = event.clientY;
       resizeStartW = winW;
@@ -229,7 +237,9 @@
       winW = Math.max(320, resizeStartW + (event.clientX - resizeStartMX));
       winH = Math.max(200, resizeStartH + (event.clientY - resizeStartMY));
     },
-    end() {},
+    end() {
+      resizingWin = false;
+    },
   });
 
   let pendingBytes = $state<Uint8Array | null>(null);
@@ -506,7 +516,10 @@
   style:display={active ? undefined : "none"}
 >
   <div
-    class="pointer-events-auto relative flex flex-col overflow-hidden rounded-lg border border-zinc-700 bg-[#111] text-zinc-200 shadow-2xl"
+    class="pointer-events-auto relative flex flex-col overflow-hidden rounded-lg border bg-[#111] text-zinc-200 transition-[box-shadow,border-color] duration-150 {draggingWin ||
+    resizingWin
+      ? 'border-indigo-500/70 shadow-[0_24px_60px_rgba(0,0,0,0.75)] select-none'
+      : 'border-zinc-700 shadow-2xl'}"
     style:width={`${winW}px`}
     style:height={`${winH}px`}
     style:transform={`translate(${posX}px, ${posY}px)`}
@@ -514,7 +527,9 @@
     <!-- Title bar (drag handle) -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="flex items-center gap-1.5 border-b border-zinc-800 bg-zinc-900 px-3 py-1.5"
+      class="flex items-center gap-1.5 border-b border-zinc-800 bg-zinc-900 px-3 py-1.5 {draggingWin
+        ? 'cursor-grabbing'
+        : 'cursor-grab'}"
       onpointerdown={winDrag.onStart}
       onpointermove={winDrag.onMove}
       onpointerup={winDrag.onEnd}

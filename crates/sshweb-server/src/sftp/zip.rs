@@ -709,29 +709,19 @@ pub async fn archive_remote_stream(
                         self.zip.add_dir(&entry_name, dos_time, dos_date)?;
                     }
                 } else {
-                    let mut file = client.open(fs_path).await?;
+                    let file = client.open(fs_path).await?;
+                    let mut reader = super::reader::DownloadReader::from_remote_file(file, 0, size);
                     let mut entry =
                         self.zip
                             .begin_file(entry_name.to_string(), dos_time, dos_date)?;
-                    let mut remaining = size;
-                    while remaining > 0 {
-                        // `read` reads at most `want` bytes and advances the
-                        // file's internal offset.
-                        let want = remaining.min(ARCHIVE_READ as u64) as u32;
-                        let buf = bytes::BytesMut::zeroed(want as usize);
-                        let data = file.read(want, buf).await?;
-                        let Some(data) = data else { break };
-                        if data.is_empty() {
-                            break;
-                        }
+                    while let Some(data) = reader.next_chunk().await? {
                         entry.push(&mut self.zip, &data)?;
-                        remaining -= data.len() as u64;
                         // Backpressure point: a slow client pauses the SFTP
                         // reads instead of letting the archive grow in memory.
                         self.zip.drain_async(&self.tx).await?;
                     }
                     entry.finish(&mut self.zip)?;
-                    let _ = file.close().await;
+                    reader.close().await;
                 }
                 self.zip.drain_async(&self.tx).await
             })

@@ -251,3 +251,54 @@ export function createLinkQuality() {
     },
   };
 }
+
+/** Indicator colours for each link-quality grade (shared by the status dot and
+ *  its matching CSS glow). */
+const LINK_COLORS: Record<string, string> = {
+  good: "rgb(16,185,129)", // emerald-500
+  fair: "rgb(234,179,8)", // yellow-500
+  poor: "rgb(249,115,22)", // orange-500
+  bad: "rgb(239,68,68)", // red-500
+  down: "rgb(239,68,68)", // red-500
+};
+
+export function linkColor(quality: string): string {
+  return LINK_COLORS[quality] ?? LINK_COLORS.good;
+}
+
+export function linkGlow(quality: string): string {
+  const c = LINK_COLORS[quality] ?? LINK_COLORS.good;
+  return `0 0 9px 2px ${c.replace("rgb(", "rgba(").replace(")", ",0.55)")}`;
+}
+
+/** Build the hover tooltip for the connection quality dot: the total is the sum
+ *  of the rounded per-hop readings so the displayed arithmetic always adds up. */
+export function formatLinkTitle(
+  state: LinkState,
+  translate: (
+    key:
+      | "session.disconnected"
+      | "session.connected"
+      | "session.latencyTotal"
+      | "session.latencyParts"
+      | "session.latencyLocal",
+    vars?: Record<string, string | number>,
+  ) => string,
+): string {
+  if (state.quality === "down") return translate("session.disconnected");
+  if (state.totalMs === null) return translate("session.connected");
+  const serverMs = state.serverMs === null ? null : displayMs(state.serverMs);
+  const remoteMs = state.remoteMs === null ? null : displayMs(state.remoteMs);
+  const total = (serverMs ?? 0) + (remoteMs ?? 0);
+  const parts = [
+    translate("session.latencyTotal", { ms: total }),
+    translate("session.latencyParts", {
+      server: serverMs === null ? "--" : String(serverMs),
+      remote: remoteMs === null ? "--" : String(remoteMs),
+    }),
+  ];
+  if (remoteMs === null && serverMs !== null) {
+    parts.push(translate("session.latencyLocal"));
+  }
+  return parts.join(" · ");
+}

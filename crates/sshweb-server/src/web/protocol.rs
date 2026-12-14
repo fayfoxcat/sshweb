@@ -209,6 +209,11 @@ pub enum WsServer {
     /// would then wait for acks that will never arrive. The four elements are
     /// `[sid, removed paths, failure lines, failed count]`.
     SftpRemoveDone(Sid, Vec<String>, Vec<String>, u64),
+    /// Outcome of a [`WsClient::SftpRenameMany`] or [`WsClient::SftpCopyMany`]:
+    /// `[sid, kind ("move" | "copy"), succeeded source paths, failure lines,
+    /// failed count]`. Mirrors [`Self::SftpRemoveDone`] so bulk paste/move
+    /// never fans out past `MAX_CONCURRENT_OPS` (已知坑 123).
+    SftpBatchDone(Sid, String, Vec<String>, Vec<String>, u64),
     /// Reply to a [`WsClient::CommandHistoryRequest`]: the shell's history
     /// entries, **most recent first**, deduplicated and capped (see
     /// `session::history`). The third element is a notice for the case where
@@ -321,8 +326,15 @@ pub enum WsClient {
     SftpRemoveMany(Sid, Vec<(String, bool)>),
     /// Rename (move) a file or directory in a shell.
     SftpRename(Sid, String, String),
+    /// Move **several** `(from, to)` pairs sequentially inside one operation,
+    /// replying with a single [`WsServer::SftpBatchDone`] (`kind = "move"`).
+    SftpRenameMany(Sid, Vec<(String, String)>),
     /// Copy a file or directory (recursively) in a shell.
     SftpCopy(Sid, String, String),
+    /// Copy **several** `(from, to)` pairs sequentially inside one operation,
+    /// streaming `SftpCopyProgress` as each item copies and replying with a
+    /// single [`WsServer::SftpBatchDone`] (`kind = "copy"`).
+    SftpCopyMany(Sid, Vec<(String, String)>),
     /// Ask a shell for its current working directory (used for uploading a
     /// dragged file to the terminal's `pwd`). The runner answers from its
     /// prompt-parsed cwd and replies with [`WsServer::Pwd`].
