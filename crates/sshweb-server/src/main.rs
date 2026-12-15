@@ -1,16 +1,18 @@
 use std::{
     ffi::OsString,
-    io::{Read, Write},
+    fmt,
+    io::{IsTerminal, Read, Write},
     net::{IpAddr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     process::ExitCode,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
 use lexopt::prelude::*;
-use sshweb_server::{Server, ServerOptions};
+use sshweb_server::{Server, ServerOptions, DETACHED_ENV, RESTARTED_FROM_ENV};
 use tokio::signal::unix::{signal, SignalKind};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// The sshweb server CLI arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -241,12 +243,61 @@ where
     Ok(CliOutcome::Run(args))
 }
 
+enum StartOutcome {
+    Exit,
+    Restart(sshweb_server::RestartRequest),
+}
+
+struct LaunchContext {
+    detached: bool,
+    restarted_from: Option<String>,
+}
+
 #[tokio::main]
-async fn start(args: Args) -> Result<()> {
+async fn start(args: Args, launch: LaunchContext) -> Result<StartOutcome> {
+    let started_at = Instant::now();
+    let pid = std::process::id();
+    let version = env!("CARGO_PKG_VERSION");
     let addr = SocketAddr::new(args.listen, args.port);
+    let tls_enabled = args.tls_cert.is_some() && args.tls_key.is_some();
+    let config_display = args
+        .config
+        .clone()
+        .unwrap_or_else(sshweb_server::ConfigStore::default_path);
+    let mode = if launch.detached {
+        "detached"
+    } else {
+        "foreground"
+    };
+
+    if let Some(prev) = launch.restarted_from.as_deref() {
+        info!(
+            pid,
+            version,
+            previous_version = prev,
+            mode,
+            addr = %addr,
+            tls = tls_enabled,
+            config = %config_display.display(),
+            session_ttl = args.session_ttl.unwrap_or(1800),
+            "server restarted"
+        );
+    } else {
+        info!(
+            pid,
+            version,
+            mode,
+            addr = %addr,
+            tls = tls_enabled,
+            config = %config_display.display(),
+            session_ttl = args.session_ttl.unwrap_or(1800),
+            "server starting"
+        );
+    }
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sighup = signal(SignalKind::hangup())?;
 
     let mut options = ServerOptions::default();
     options.shell = args.shell;
@@ -259,11 +310,9 @@ async fn start(args: Args) -> Result<()> {
     // (安全审查 M2): the auth cookie and all terminal content then travel in
     // cleartext over the network.
     if args.tls_cert.is_none() && args.tls_key.is_none() && !(args.listen.is_loopback()) {
-        eprintln!(
-            "⚠️  警告:正在以明文 HTTP 监听 {} \
-             (非回环地址)。页面访问密码与终端内容将明文传输。\n⚠️  建议用 `--tls-cert` / \
-             `--tls-key` 启用 HTTPS,或仅监听 127.0.0.1/::1。",
-            args.listen
+        warn!(
+            listen = %args.listen,
+            "正在以明文 HTTP 监听非回环地址，页面访问密码与终端内容将明文传输；建议用 `--tls-cert` / `--tls-key` 启用 HTTPS，或仅监听 127.0.0.1/::1"
         );
     }
 
@@ -280,24 +329,92 @@ async fn start(args: Args) -> Result<()> {
         println!("====================================================");
     }
 
-    let serve_task = async {
-        info!("server listening at {addr}");
-        server.bind(&addr).await
-    };
+    let serve_task = server.bind(&addr);
+    tokio::pin!(serve_task);
 
-    let signals_task = async {
+    let (outcome, stop_reason) = loop {
         tokio::select! {
-            Some(()) = sigterm.recv() => (),
-            Some(()) = sigint.recv() => (),
-            else => return Ok(()),
+            res = &mut serve_task => {
+                let uptime_secs = started_at.elapsed().as_secs();
+                match res {
+                    Ok(()) => {
+                        warn!(pid, uptime_secs, "server listener exited unexpectedly");
+                        return Ok(StartOutcome::Exit);
+                    }
+                    Err(err) => {
+                        return Err(err);
+                    }
+                }
+            }
+            Some(()) = sigterm.recv() => {
+                let uptime_secs = started_at.elapsed().as_secs();
+                info!(pid, signal = "SIGTERM", uptime_secs, "received shutdown signal, stopping server...");
+                server.shutdown();
+                break (StartOutcome::Exit, "SIGTERM");
+            }
+            Some(()) = sigint.recv() => {
+                let uptime_secs = started_at.elapsed().as_secs();
+                info!(pid, signal = "SIGINT", uptime_secs, "received shutdown signal, stopping server...");
+                server.shutdown();
+                break (StartOutcome::Exit, "SIGINT");
+            }
+            Some(()) = sighup.recv() => {
+                let uptime_secs = started_at.elapsed().as_secs();
+                if launch.detached {
+                    warn!(pid, signal = "SIGHUP", uptime_secs, "received SIGHUP in detached mode, ignoring");
+                    continue;
+                }
+                warn!(pid, signal = "SIGHUP", uptime_secs, "received SIGHUP, stopping server...");
+                server.shutdown();
+                break (StartOutcome::Exit, "SIGHUP");
+            }
+            req = server.wait_restart() => {
+                let uptime_secs = started_at.elapsed().as_secs();
+                info!(
+                    pid,
+                    exe = %req.exe_path.display(),
+                    uptime_secs,
+                    "shutting down for in-place binary restart..."
+                );
+                server.shutdown();
+                break (StartOutcome::Restart(req), "upgrade");
+            }
         }
-        info!("gracefully shutting down...");
-        server.shutdown();
-        Ok(())
     };
 
-    tokio::try_join!(serve_task, signals_task)?;
-    Ok(())
+    // Wait briefly for the listener and in-flight HTTP responses to finish
+    // gracefully; bound the wait on upgrade so a lingering download stream
+    // cannot stall the restart indefinitely.
+    match outcome {
+        StartOutcome::Restart(req) => {
+            if tokio::time::timeout(std::time::Duration::from_secs(3), serve_task)
+                .await
+                .is_err()
+            {
+                warn!(
+                    pid,
+                    "graceful drain timed out after 3s, proceeding with restart"
+                );
+            }
+            info!(
+                pid,
+                exe = %req.exe_path.display(),
+                uptime_secs = started_at.elapsed().as_secs(),
+                "server shutdown complete, restarting..."
+            );
+            Ok(StartOutcome::Restart(req))
+        }
+        StartOutcome::Exit => {
+            serve_task.await?;
+            info!(
+                pid,
+                reason = stop_reason,
+                uptime_secs = started_at.elapsed().as_secs(),
+                "server stopped"
+            );
+            Ok(StartOutcome::Exit)
+        }
+    }
 }
 
 /// Run an `export` / `import` config subcommand (no server started).
@@ -463,6 +580,10 @@ fn daemonize(log: Option<PathBuf>) -> Result<()> {
             // (fds 0/1/2 now own the duplicated descriptors).
             drop(devnull);
             drop(log_file);
+            // Mark detached mode in the environment so even after an in-place
+            // `execv` restart (which strips `-d`), the new process still knows
+            // it is running detached.
+            std::env::set_var(DETACHED_ENV, "1");
             Ok(())
         }
     }
@@ -490,13 +611,103 @@ fn max_log_level() -> tracing::level_filters::LevelFilter {
     LevelFilter::from_str(token).unwrap_or(LevelFilter::INFO)
 }
 
-/// Initialise the tracing subscriber (stderr; ANSI colours are auto-detected,
-/// so a detached daemon's redirected stderr produces plain-text logs).
+/// Fixed UTC+8 offset for Beijing Time (China Standard Time has no DST).
+const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
+
+/// Convert days since 1970-01-01 (Unix epoch) into a proleptic Gregorian
+/// `(year, month, day)` triple using Howard Hinnant's civil calendar algorithm.
+fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+/// Format a [`SystemTime`] as an RFC 3339 Beijing Time (`+08:00`) timestamp
+/// with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmm+08:00`).
+fn format_beijing_time(time: SystemTime, out: &mut impl fmt::Write) -> fmt::Result {
+    let (unix_secs, millis) = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_millis()),
+        Err(err) => {
+            let d = err.duration();
+            if d.subsec_nanos() == 0 {
+                (-(d.as_secs() as i64), 0)
+            } else {
+                (
+                    -(d.as_secs() as i64) - 1,
+                    (1_000 - d.subsec_millis()) % 1_000,
+                )
+            }
+        }
+    };
+    let cst_secs = unix_secs + BEIJING_OFFSET_SECS;
+    let days = cst_secs.div_euclid(86_400);
+    let secs_of_day = cst_secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    write!(
+        out,
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}+08:00"
+    )
+}
+
+/// Zero-dependency tracing timer that always emits Beijing Time (`+08:00`).
+struct BeijingTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for BeijingTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> fmt::Result {
+        format_beijing_time(SystemTime::now(), w)
+    }
+}
+
+/// Initialise the tracing subscriber (stderr; timestamps in Beijing Time
+/// `+08:00`; ANSI colours enabled only when stderr is an interactive terminal
+/// so redirected daemon logs stay clean plain text).
 fn init_tracing() {
     tracing_subscriber::fmt()
+        .with_timer(BeijingTimer)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_max_level(max_log_level())
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// Log unexpected panics through tracing (with Beijing timestamp and PID)
+/// before the process aborts, so crashes leave a clear diagnostic entry in the
+/// log file whenever panic hooks are active.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "non-string panic payload"
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        error!(
+            pid = std::process::id(),
+            thread = thread_name,
+            location = %location,
+            payload = %payload,
+            "fatal panic, process aborting"
+        );
+        let _ = std::io::stderr().flush();
+    }));
 }
 
 fn main() -> ExitCode {
@@ -538,12 +749,41 @@ fn main() -> ExitCode {
         }
     }
 
-    init_tracing();
+    // Consume restart marker while still single-threaded (before Tokio starts).
+    let restarted_from = std::env::var(RESTARTED_FROM_ENV).ok();
+    if restarted_from.is_some() {
+        std::env::remove_var(RESTARTED_FROM_ENV);
+    }
+    let detached = args.detach || std::env::var(DETACHED_ENV).is_ok();
 
-    match start(args) {
-        Ok(()) => ExitCode::SUCCESS,
+    init_tracing();
+    install_panic_hook();
+
+    match start(
+        args,
+        LaunchContext {
+            detached,
+            restarted_from,
+        },
+    ) {
+        Ok(StartOutcome::Exit) => {
+            let _ = std::io::stderr().flush();
+            ExitCode::SUCCESS
+        }
+        Ok(StartOutcome::Restart(req)) => {
+            // Tokio runtime has completely shut down here; exec the newly
+            // installed binary in-place (preserving PID, session and log fds).
+            if let Err(err) = sshweb_server::exec_restart(&req.exe_path, req.backup_path.as_deref())
+            {
+                error!(pid = std::process::id(), "{err:?}");
+                let _ = std::io::stderr().flush();
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
-            error!("{err:?}");
+            error!(pid = std::process::id(), "{err:?}");
+            let _ = std::io::stderr().flush();
             ExitCode::FAILURE
         }
     }
@@ -633,5 +873,33 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(args.command, Some(Command::Version));
+    }
+
+    #[test]
+    fn beijing_time_formats_utc_plus_8_and_boundaries() {
+        use std::time::Duration;
+
+        let fmt = |secs: u64, millis: u64| {
+            let mut s = String::new();
+            format_beijing_time(
+                UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_millis(millis),
+                &mut s,
+            )
+            .unwrap();
+            s
+        };
+
+        // Unix epoch 1970-01-01T00:00:00Z -> 1970-01-01T08:00:00.000+08:00
+        assert_eq!(fmt(0, 0), "1970-01-01T08:00:00.000+08:00");
+        // Leap day 2024-02-29T16:00:00.123Z -> 2024-03-01T00:00:00.123+08:00
+        assert_eq!(fmt(1_709_222_400, 123), "2024-03-01T00:00:00.123+08:00");
+        // Leap day 2024-02-29T15:59:59.999Z -> 2024-02-29T23:59:59.999+08:00
+        assert_eq!(fmt(1_709_222_399, 999), "2024-02-29T23:59:59.999+08:00");
+        // Year rollover 2025-12-31T23:59:59.500Z -> 2026-01-01T07:59:59.500+08:00
+        assert_eq!(fmt(1_767_225_599, 500), "2026-01-01T07:59:59.500+08:00");
+        // Century leap 2000-02-29T00:00:00Z -> 2000-02-29T08:00:00.000+08:00
+        assert_eq!(fmt(951_782_400, 0), "2000-02-29T08:00:00.000+08:00");
+        // Century non-leap 2100-03-01T00:00:00Z -> 2100-03-01T08:00:00.000+08:00
+        assert_eq!(fmt(4_107_542_400, 0), "2100-03-01T08:00:00.000+08:00");
     }
 }

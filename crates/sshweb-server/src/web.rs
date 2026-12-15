@@ -21,6 +21,7 @@ pub mod protocol;
 mod proxies;
 pub(crate) mod ratelimit;
 pub(crate) mod socket;
+mod upgrade;
 
 /// Query parameters for `/api/stats`: an optional target shell. When both
 /// are supplied the payload describes that shell's server (remote SSH host or
@@ -219,6 +220,15 @@ fn backend() -> Router<Arc<ServerState>> {
         )
         .route("/stats", get(get_stats))
         .route("/system", get(get_system))
+        .route(
+            "/system/upgrade",
+            get(upgrade::get_upgrade_info)
+                .post(upgrade::post_upgrade)
+                // Raw binary uploads exceed axum's 2 MiB default body cap;
+                // `post_upgrade` enforces `MAX_UPGRADE_BYTES` (32 MiB) while
+                // streaming and returns a structured 413 JSON error.
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
 }
 
 fn error_response(status: StatusCode, error: impl Into<String>) -> Response {
@@ -447,6 +457,8 @@ mod tests {
             ("DELETE", "/api/proxies/local"),
             ("POST", "/api/proxies/local"),
             ("DELETE", "/api/proxies/nobody%40host%3A22"),
+            ("GET", "/api/system/upgrade"),
+            ("POST", "/api/system/upgrade"),
         ] {
             let response = router
                 .clone()
@@ -507,5 +519,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn upgrade_route_accepts_bodies_past_default_2mib_cap_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!("sshweb-upgrade-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = ServerOptions {
+            config_path: Some(dir.join("config.enc")),
+            ..Default::default()
+        };
+        let state = Arc::new(ServerState::new(options).unwrap());
+        let setup_key = state.config().setup_key().unwrap();
+        let token = state.config().login(&setup_key).unwrap();
+        let cookie_header = format!("sshweb_auth={token}");
+        state
+            .config()
+            .change_password(Some(&cookie_header), &setup_key, "newpass123", "newpass123")
+            .unwrap();
+        let router = app().with_state(state);
+
+        // > 2 MiB body (axum's default limit) must still reach the handler and
+        // fail ELF validation with 400 rather than axum's 413 default cap.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/system/upgrade")
+                    .header("cookie", &cookie_header)
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(vec![0u8; 3 * 1024 * 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Oversized Content-Length fast-fails with 413.
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/system/upgrade")
+                    .header("cookie", &cookie_header)
+                    .header("content-type", "application/octet-stream")
+                    .header(
+                        "content-length",
+                        (crate::upgrade::MAX_UPGRADE_BYTES + 1).to_string(),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

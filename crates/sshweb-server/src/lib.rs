@@ -29,6 +29,7 @@ mod stats;
 mod sysinfo;
 mod terminal;
 mod tls;
+mod upgrade;
 mod utils;
 mod web;
 
@@ -41,7 +42,9 @@ pub use config::{
     CommandSnippet, ConfigStore, KeyInfo, SaveSettingsRequest, ServerRow, ServerSettings, Status,
     StoredKey, StoredServerConfig,
 };
+pub use state::RestartRequest;
 pub use sysinfo::SystemInfo;
+pub use upgrade::{exec_restart, filter_restart_args, DETACHED_ENV, RESTARTED_FROM_ENV};
 pub use web::protocol::{JumpHost, LocalSettings, ProxyConfig, ServerConfig, Socks5Tunnel};
 
 /// Options when constructing the application server.
@@ -140,15 +143,33 @@ impl Server {
     /// cookie is marked `Secure`.
     pub async fn bind(&self, addr: &SocketAddr) -> Result<()> {
         let raw = TcpListener::bind(addr).await?;
+        let local_addr = raw.local_addr().unwrap_or(*addr);
         match &self.tls {
             Some((cert, key)) => {
                 let config = tls::load_server_config(cert, key)?;
                 self.state.config().set_secure_cookies(true);
+                tracing::info!(
+                    pid = std::process::id(),
+                    tls = true,
+                    "server listening at {local_addr}"
+                );
                 let listener = tls::TlsListener::new(tls::NoDelayListener::new(raw), config);
                 self.listen(listener).await
             }
-            None => self.listen(tls::NoDelayListener::new(raw)).await,
+            None => {
+                tracing::info!(
+                    pid = std::process::id(),
+                    tls = false,
+                    "server listening at {local_addr}"
+                );
+                self.listen(tls::NoDelayListener::new(raw)).await
+            }
         }
+    }
+
+    /// Resolves when an online binary upgrade requests an in-place restart.
+    pub async fn wait_restart(&self) -> RestartRequest {
+        self.state.wait_restart().await
     }
 
     /// Send a graceful shutdown signal to the server.

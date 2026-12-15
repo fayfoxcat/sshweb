@@ -1,11 +1,14 @@
 //! Shared stateful components of the server.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use dashmap::DashMap;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 use crate::config::ConfigStore;
 use crate::proxy::ProxyRegistry;
@@ -69,6 +72,49 @@ pub struct ServerState {
 
     /// 登录/改密端点按来源 IP 的失败限流(安全审查 M1)。
     auth_limiter: RateLimiter,
+
+    /// Single-flight guard preventing concurrent binary upgrades.
+    upgrade_busy: AtomicBool,
+
+    /// Pending in-place restart target once an upgraded binary has replaced the
+    /// live executable on disk.
+    restart_request: Mutex<Option<RestartRequest>>,
+
+    /// Wakes the main server loop when an in-place restart is requested.
+    restart_notify: Notify,
+}
+
+/// Target executable and optional backup path handed back to `main` when an
+/// online upgrade requests an in-place `execv` restart.
+#[derive(Debug, Clone)]
+pub struct RestartRequest {
+    /// Path to the newly installed executable to `execv`.
+    pub exe_path: PathBuf,
+    /// Optional backup of the previous executable for rollback if `execv`
+    /// fails.
+    pub backup_path: Option<PathBuf>,
+}
+
+/// RAII guard for the per-server single-flight upgrade lock.
+pub(crate) struct UpgradeGuard<'a> {
+    flag: &'a AtomicBool,
+    latched: bool,
+}
+
+impl UpgradeGuard<'_> {
+    /// Keep the lock held until the process restarts so no second upgrade can
+    /// start during the short response-flush delay.
+    pub(crate) fn keep_latched(&mut self) {
+        self.latched = true;
+    }
+}
+
+impl Drop for UpgradeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.latched {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// The shell used for new local terminals when `--shell` is not given: prefer
@@ -101,6 +147,9 @@ impl ServerState {
             create_gate: Mutex::new(()),
             proxies: ProxyRegistry::new(Some(config)),
             auth_limiter: RateLimiter::default(),
+            upgrade_busy: AtomicBool::new(false),
+            restart_request: Mutex::new(None),
+            restart_notify: Notify::new(),
         })
     }
 
@@ -127,6 +176,36 @@ impl ServerState {
     /// Returns the auth-failure rate limiter (login / change-password).
     pub fn auth_limiter(&self) -> &RateLimiter {
         &self.auth_limiter
+    }
+
+    /// Acquire the single-flight lock for an in-place binary upgrade.
+    pub(crate) fn try_begin_upgrade(&self) -> Option<UpgradeGuard<'_>> {
+        self.upgrade_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| UpgradeGuard {
+                flag: &self.upgrade_busy,
+                latched: false,
+            })
+    }
+
+    /// Record a pending in-place restart and wake the server's signal task.
+    pub(crate) fn request_restart(&self, req: RestartRequest) {
+        *self.restart_request.lock() = Some(req);
+        self.restart_notify.notify_waiters();
+    }
+
+    /// Resolve once an online upgrade asks the server to shut down and re-exec.
+    pub(crate) async fn wait_restart(&self) -> RestartRequest {
+        loop {
+            // Register the waiter BEFORE checking the slot so a concurrent
+            // `request_restart` cannot slip between the check and the await.
+            let notified = self.restart_notify.notified();
+            if let Some(req) = self.restart_request.lock().clone() {
+                return req;
+            }
+            notified.await;
+        }
     }
 
     /// Look up an active session by name.
