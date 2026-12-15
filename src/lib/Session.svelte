@@ -776,10 +776,10 @@
 <main class="flex h-screen flex-col overflow-hidden" style:background={themeBg}>
   <!-- Tab bar -->
   <header
-    class="flex items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-2 py-[0.32rem]"
+    class="flex shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-2 py-[0.32rem]"
   >
     <button
-      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       class:bg-zinc-800={serversOpen}
       class:text-zinc-200={serversOpen}
       onclick={() => {
@@ -790,7 +790,7 @@
       <ServerIcon size="18" />
     </button>
     <button
-      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       class:bg-zinc-800={fileManagerOpen}
       class:text-zinc-200={fileManagerOpen}
       onclick={toggleFileManager}
@@ -799,7 +799,7 @@
       <FolderIcon size="18" />
     </button>
     <button
-      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       class:bg-zinc-800={snippetsOpen}
       class:text-zinc-200={snippetsOpen}
       onclick={toggleSnippetPanel}
@@ -808,7 +808,7 @@
       <ScrollTextIcon size="18" />
     </button>
     <button
-      class="rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       onclick={() => (settingsOpen = true)}
       title={t($lang, "session.titleSettings")}
     >
@@ -818,7 +818,7 @@
     <div class="mx-1 h-5 border-l border-zinc-800"></div>
 
     <div
-      class="flex flex-1 items-center gap-1 overflow-x-auto no-scrollbar"
+      class="flex h-7 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden no-scrollbar"
       role="tablist"
       aria-label={t($lang, "session.tabs")}
       use:droppable={{
@@ -857,7 +857,7 @@
         </div>
       {/each}
       <button
-        class="shrink-0 rounded-md p-[0.32rem] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
+        class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
         onclick={handleCreateFollowingActive}
         disabled={!connected}
         title={t($lang, "session.titleNewTerminal")}

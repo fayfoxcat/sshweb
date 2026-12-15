@@ -69,7 +69,7 @@
 <div
   class="group flex shrink-0 cursor-pointer select-none items-center transition-all duration-150 {variant ===
   'terminal'
-    ? 'max-w-[220px] gap-2 rounded-t-md border border-b-0 px-3 py-[0.32rem] text-sm'
+    ? 'h-7 max-w-[220px] gap-2 rounded-t-md border border-b-0 px-3 text-sm'
     : 'gap-1 rounded-md border px-2 py-0.5 text-[10px]'} {dragging
     ? 'scale-[0.97] cursor-grabbing border-dashed border-indigo-400 bg-indigo-500/15 opacity-45'
     : ''}"
