@@ -92,23 +92,29 @@ jobs:
           cargo build --release --target x86_64-unknown-linux-musl -Z
           build-std=std,panic_abort --bin sshweb
 
-      - name: Compress static binary with UPX
-        run: |
-          ls -lh target/x86_64-unknown-linux-musl/release/sshweb
-          upx --best --lzma target/x86_64-unknown-linux-musl/release/sshweb
-          ls -lh target/x86_64-unknown-linux-musl/release/sshweb
-
-      - name: Stage release artifacts
+      - name: Stage & compress release binary with UPX
         run: |
           mkdir -p dist
-          cp target/x86_64-unknown-linux-musl/release/sshweb dist/sshweb-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl
-          chmod +x dist/sshweb-*
-          ls -l dist/
+          ASSET="dist/sshweb-${GITHUB_REF_NAME}-x86_64-linux"
+          cp target/x86_64-unknown-linux-musl/release/sshweb "${ASSET}"
+          chmod +x "${ASSET}"
+          echo "Before UPX:"
+          ls -lh "${ASSET}"
+          upx --best --lzma "${ASSET}"
+          echo "After UPX:"
+          ls -lh "${ASSET}"
+          SIZE=$(stat -c%s "${ASSET}")
+          echo "Final binary size: ${SIZE} bytes"
+          if [ "${SIZE}" -gt $((4 * 1024 * 1024)) ]; then
+            echo "ERROR: packed binary (${SIZE} bytes) exceeds 4 MiB guard" >&2
+            exit 1
+          fi
 
       - name: Smoke test static binary
         run: |
-          ./dist/sshweb-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl version
-          ./dist/sshweb-${GITHUB_REF_NAME}-x86_64-unknown-linux-musl --help
+          ASSET="./dist/sshweb-${GITHUB_REF_NAME}-x86_64-linux"
+          "${ASSET}" version
+          "${ASSET}" --help
 
       # The release notes are the annotated tag's message (see 开发记录文档 §三
       # 「发布流程」), so what a release says lives in the tag, not in this file.
@@ -132,9 +138,24 @@ jobs:
             fi
           } > RELEASE_NOTES.md
 
+      # Remove any stale release for this tag (including old-named assets such as
+      # `*-x86_64-unknown-linux-musl`) and any untagged draft release left behind
+      # after deleting a previous tag with the same name.
+      - name: Clean stale release and old assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+            --jq ".[] | select(.tag_name == \"${GITHUB_REF_NAME}\" or (.draft and (.name == \"${GITHUB_REF_NAME}\" or .name == \"\"))) | .id")
+          for id in ${IDS}; do
+            echo "Deleting stale release id=${id}"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" || true
+          done
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ github.ref_name }}
           files: dist/*
           body_path: RELEASE_NOTES.md
         env:
