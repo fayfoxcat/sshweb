@@ -1,15 +1,24 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
+  import { createEventDispatcher, onDestroy } from "svelte";
   import { flip } from "svelte/animate";
   import { cubicOut } from "svelte/easing";
   import { slide } from "svelte/transition";
 
   import { changeAccessPassword } from "$lib/auth";
   import { FONT_SIZE_MAX, FONT_SIZE_MIN } from "$lib/constants";
-  import { lang, setLang, t, type Lang } from "$lib/i18n";
+  import { formatSize } from "$lib/format";
+  import { lang, t, setLang, type Lang } from "$lib/i18n";
   import { settings, updateSettings } from "$lib/settings";
   import { makeToast, toastError } from "$lib/toast";
+  import {
+    fetchBuildId,
+    fetchUpgradeInfo,
+    uploadUpgradeBinary,
+    waitForServerRestart,
+    type UpgradeInfo,
+  } from "$lib/upgrade";
   import { enterEscape } from "./shortcuts";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import OverlayMenu from "./OverlayMenu.svelte";
   import ThemeSelect from "./ThemeSelect.svelte";
   import type { ThemeName } from "./themes";
@@ -18,7 +27,9 @@
     EditIcon,
     KeyIcon,
     PlusIcon,
+    RefreshCwIcon,
     TrashIcon,
+    UploadIcon,
   } from "$lib/icons";
   import {
     createKey,
@@ -55,6 +66,7 @@
       inputCommandTime = $settings.commandTime;
       inputLang = $lang;
       void loadKeys();
+      void loadUpgradeInfo();
     } else if (!open) {
       initDone = false;
     }
@@ -105,9 +117,127 @@
   let deleteArmedId = $state<string | null>(null);
   let keysBusy = $state(false);
 
+  // ---- Online binary upgrade ----------------------------------------------
+  type UpgradeStage =
+    "idle" | "uploading" | "verifying" | "restarting" | "done" | "timeout";
+
+  let upgradeInfo = $state<UpgradeInfo | null>(null);
+  let upgradeFile = $state<File | null>(null);
+  let upgradeFileInput = $state<HTMLInputElement | null>(null);
+  let upgradeConfirmOpen = $state(false);
+  let upgradeStage = $state<UpgradeStage>("idle");
+  let upgradePercent = $state(0);
+  let upgradeError = $state("");
+  let upgradeVersions = $state<{
+    oldVersion: string;
+    newVersion: string;
+  } | null>(null);
+  let pollAbort: AbortController | null = null;
+  let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let upgradeBusy = $derived(
+    upgradeStage === "uploading" ||
+      upgradeStage === "verifying" ||
+      upgradeStage === "restarting" ||
+      upgradeStage === "done",
+  );
+
+  async function loadUpgradeInfo() {
+    try {
+      upgradeInfo = await fetchUpgradeInfo();
+    } catch {
+      // Non-fatal: an older server or transient error simply leaves the
+      // capability badge hidden until the user retries.
+    }
+  }
+
+  function pickUpgradeFile() {
+    if (upgradeBusy) return;
+    upgradeFileInput?.click();
+  }
+
+  function handleUpgradeFileChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0] ?? null;
+    // Reset value so picking the same filename again after rebuilding triggers
+    // `onchange` reliably.
+    input.value = "";
+    upgradeError = "";
+    if (upgradeStage === "timeout") upgradeStage = "idle";
+    if (!file) return;
+    const maxBytes = upgradeInfo?.maxBytes ?? 32 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      upgradeFile = null;
+      upgradeError = t($lang, "settings.upgradeTooLarge", {
+        max: formatSize(maxBytes),
+      });
+      return;
+    }
+    upgradeFile = file;
+  }
+
+  function requestUpgradeConfirm() {
+    if (!upgradeFile || upgradeBusy) return;
+    upgradeError = "";
+    upgradeConfirmOpen = true;
+  }
+
+  async function runUpgrade() {
+    const file = upgradeFile;
+    if (!file || upgradeBusy) return;
+
+    upgradeError = "";
+    upgradeVersions = null;
+    upgradePercent = 0;
+    upgradeStage = "uploading";
+
+    const oldBuildId = await fetchBuildId();
+
+    try {
+      const result = await uploadUpgradeBinary(file, (percent) => {
+        upgradePercent = percent;
+        if (percent >= 100 && upgradeStage === "uploading") {
+          upgradeStage = "verifying";
+        }
+      });
+      upgradeVersions = {
+        oldVersion: result.oldVersion,
+        newVersion: result.newVersion,
+      };
+      upgradeStage = "restarting";
+
+      pollAbort?.abort();
+      const controller = new AbortController();
+      pollAbort = controller;
+      const ready = await waitForServerRestart(oldBuildId, controller.signal);
+      if (controller.signal.aborted) return;
+
+      if (ready) {
+        upgradeStage = "done";
+        reloadTimer = setTimeout(() => {
+          window.location.reload();
+        }, 800);
+      } else {
+        upgradeStage = "timeout";
+      }
+    } catch (cause) {
+      upgradeStage = "idle";
+      upgradeError =
+        cause instanceof Error
+          ? cause.message
+          : t($lang, "api.invalidResponse");
+    }
+  }
+
   function close() {
+    if (upgradeBusy) return;
     dispatch("close");
   }
+
+  onDestroy(() => {
+    pollAbort?.abort();
+    if (reloadTimer !== null) clearTimeout(reloadTimer);
+  });
 
   function startRename(key: SshKey) {
     deleteArmedId = null;
@@ -183,89 +313,79 @@
   {open}
   on:close={close}
 >
-  <div class="flex flex-col gap-4">
-    <div class="item">
-      <div>
+  <div class="flex flex-col gap-3.5">
+    <!-- General & terminal preferences grouped into one compact list card -->
+    <div class="group-card divide-y divide-zinc-800/70">
+      <div class="pref-row">
         <p class="item-title">{t($lang, "settings.language")}</p>
-        <p class="item-subtitle">{t($lang, "settings.languageHint")}</p>
+        <div class="w-full sm:w-48">
+          <select
+            class="input-base"
+            bind:value={inputLang}
+            onchange={() => setLang(inputLang)}
+          >
+            <option value="zh-CN">简体中文</option>
+            <option value="en">English</option>
+          </select>
+        </div>
       </div>
-      <div class="relative">
-        <select
-          class="input-base w-52"
-          bind:value={inputLang}
-          onchange={() => setLang(inputLang)}
-        >
-          <option value="zh-CN">简体中文</option>
-          <option value="en">English</option>
-        </select>
-      </div>
-    </div>
-    <div class="item">
-      <div>
-        <p class="item-title">{t($lang, "settings.theme")}</p>
-        <p class="item-subtitle">{t($lang, "settings.themeHint")}</p>
-      </div>
-      <ThemeSelect
-        value={inputTheme}
-        parentOpen={open}
-        onChange={(name) => {
-          inputTheme = name;
-          updateSettings({ theme: name });
-        }}
-      />
-    </div>
-    <div class="item">
-      <div>
-        <p class="item-title">{t($lang, "settings.scrollback")}</p>
-        <p class="item-subtitle">{t($lang, "settings.scrollbackHint")}</p>
-      </div>
-      <div>
-        <input
-          type="number"
-          class="input-base w-52"
-          bind:value={inputScrollback}
-          oninput={() => {
-            if (inputScrollback >= 0) {
-              updateSettings({ scrollback: inputScrollback });
-            }
-          }}
-          step="100"
-        />
-      </div>
-    </div>
-    <div class="item">
-      <div>
+
+      <div class="pref-row">
         <p class="item-title">{t($lang, "settings.fontSize")}</p>
-        <p class="item-subtitle">{t($lang, "settings.fontSizeHint")}</p>
+        <div class="w-full sm:w-48">
+          <!-- Only in-range values are written through: a half-typed number
+               ("2" on the way to "20") must not resize the terminal twice, and
+               `settings.ts` clamps whatever ends up stored anyway. -->
+          <input
+            type="number"
+            class="input-base"
+            bind:value={inputFontSize}
+            oninput={() => {
+              if (
+                inputFontSize >= FONT_SIZE_MIN &&
+                inputFontSize <= FONT_SIZE_MAX
+              ) {
+                updateSettings({ fontSize: inputFontSize });
+              }
+            }}
+            min={FONT_SIZE_MIN}
+            max={FONT_SIZE_MAX}
+            step="1"
+          />
+        </div>
       </div>
-      <div>
-        <!-- Only in-range values are written through: a half-typed number
-             ("2" on the way to "20") must not resize the terminal twice, and
-             `settings.ts` clamps whatever ends up stored anyway. -->
-        <input
-          type="number"
-          class="input-base w-52"
-          bind:value={inputFontSize}
-          oninput={() => {
-            if (
-              inputFontSize >= FONT_SIZE_MIN &&
-              inputFontSize <= FONT_SIZE_MAX
-            ) {
-              updateSettings({ fontSize: inputFontSize });
-            }
+
+      <div class="pref-row">
+        <p class="item-title">{t($lang, "settings.theme")}</p>
+        <ThemeSelect
+          value={inputTheme}
+          parentOpen={open}
+          onChange={(name) => {
+            inputTheme = name;
+            updateSettings({ theme: name });
           }}
-          min={FONT_SIZE_MIN}
-          max={FONT_SIZE_MAX}
-          step="1"
         />
       </div>
-    </div>
-    <div class="item">
-      <div>
-        <p class="item-title">{t($lang, "settings.commandTime")}</p>
-        <p class="item-subtitle">{t($lang, "settings.commandTimeHint")}</p>
+
+      <div class="pref-row">
+        <p class="item-title">{t($lang, "settings.scrollback")}</p>
+        <div class="w-full sm:w-48">
+          <input
+            type="number"
+            class="input-base"
+            bind:value={inputScrollback}
+            oninput={() => {
+              if (inputScrollback >= 0) {
+                updateSettings({ scrollback: inputScrollback });
+              }
+            }}
+            step="100"
+          />
+        </div>
       </div>
-      <div class="flex w-full shrink-0 items-center sm:w-52 sm:justify-end">
+
+      <div class="pref-row">
+        <p class="item-title">{t($lang, "settings.commandTime")}</p>
         <label class="relative inline-flex cursor-pointer items-center">
           <input
             type="checkbox"
@@ -282,86 +402,18 @@
         </label>
       </div>
     </div>
-    <div class="item">
-      <div>
-        <p class="item-title">{t($lang, "settings.chgPwd")}</p>
-        <p class="item-subtitle">{t($lang, "settings.chgPwdHint")}</p>
-      </div>
-      <form
-        class="flex w-full shrink-0 flex-col gap-2 sm:w-52"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void submitPasswordChange();
-        }}
-      >
-        <input
-          type="password"
-          class="input-base"
-          placeholder={t($lang, "settings.curPwd")}
-          autocomplete="current-password"
-          bind:value={curPassword}
-          use:enterEscape={{
-            onEnter: submitPasswordChange,
-            preventDefault: true,
-          }}
-        />
-        <input
-          type="password"
-          class="input-base"
-          placeholder={t($lang, "settings.newPwd")}
-          autocomplete="new-password"
-          bind:value={newPassword}
-          use:enterEscape={{
-            onEnter: submitPasswordChange,
-            preventDefault: true,
-          }}
-        />
-        <input
-          type="password"
-          class="input-base"
-          placeholder={t($lang, "settings.newPwdConfirm")}
-          autocomplete="new-password"
-          bind:value={confirmNewPassword}
-          use:enterEscape={{
-            onEnter: submitPasswordChange,
-            preventDefault: true,
-          }}
-        />
-        {#if changeError}
-          <p
-            class="text-xs text-red-400"
-            transition:slide={{ duration: 140, easing: cubicOut }}
-          >
-            {changeError}
-          </p>
-        {/if}
-        <button
-          class="btn-primary w-full py-2"
-          type="submit"
-          disabled={changeBusy}
-          title={t($lang, "settings.chgPwd")}
-        >
-          {changeBusy
-            ? t($lang, "settings.changing")
-            : t($lang, "settings.changeBtn")}
-        </button>
-      </form>
-    </div>
+
+    <!-- SSH keys -->
     <div class="item-stack">
-      <div class="flex items-start justify-between gap-4">
-        <div class="min-w-0 flex-1">
-          <div class="mb-1 flex items-center gap-2">
-            <p class="font-medium text-zinc-200">{t($lang, "settings.keys")}</p>
-            {#if $keys.length > 0}
-              <span
-                class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
-              >
-                {$keys.length}
-              </span>
-            {/if}
-          </div>
-          <p class="item-subtitle">{t($lang, "settings.keysHint")}</p>
-        </div>
+      <div class="flex items-center gap-2">
+        <p class="item-title">{t($lang, "settings.keys")}</p>
+        {#if $keys.length > 0}
+          <span
+            class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
+          >
+            {$keys.length}
+          </span>
+        {/if}
       </div>
       {#if $keys.length > 0}
         <div
@@ -440,12 +492,6 @@
             </div>
           {/each}
         </div>
-      {:else}
-        <p
-          class="rounded-md border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-500"
-        >
-          {t($lang, "settings.noKeys")}
-        </p>
       {/if}
       <div class="flex items-center gap-2">
         <input
@@ -467,36 +513,250 @@
         </button>
       </div>
     </div>
+
+    <!-- Reset access password: full-width single-row layout -->
+    <div class="item-stack">
+      <p class="item-title">{t($lang, "settings.chgPwd")}</p>
+      <form
+        class="flex flex-col gap-2"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void submitPasswordChange();
+        }}
+      >
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <input
+            type="password"
+            class="input-base min-w-0 flex-1 text-xs"
+            placeholder={t($lang, "settings.curPwd")}
+            autocomplete="current-password"
+            bind:value={curPassword}
+            use:enterEscape={{
+              onEnter: submitPasswordChange,
+              preventDefault: true,
+            }}
+          />
+          <input
+            type="password"
+            class="input-base min-w-0 flex-1 text-xs"
+            placeholder={t($lang, "settings.newPwd")}
+            autocomplete="new-password"
+            bind:value={newPassword}
+            use:enterEscape={{
+              onEnter: submitPasswordChange,
+              preventDefault: true,
+            }}
+          />
+          <input
+            type="password"
+            class="input-base min-w-0 flex-1 text-xs"
+            placeholder={t($lang, "settings.newPwdConfirm")}
+            autocomplete="new-password"
+            bind:value={confirmNewPassword}
+            use:enterEscape={{
+              onEnter: submitPasswordChange,
+              preventDefault: true,
+            }}
+          />
+          <button
+            class="btn-primary shrink-0 px-3.5 py-2 text-xs"
+            type="submit"
+            disabled={changeBusy}
+            title={t($lang, "settings.chgPwd")}
+          >
+            {changeBusy
+              ? t($lang, "settings.changing")
+              : t($lang, "settings.changeBtn")}
+          </button>
+        </div>
+        {#if changeError}
+          <p
+            class="text-xs text-red-400"
+            transition:slide={{ duration: 140, easing: cubicOut }}
+          >
+            {changeError}
+          </p>
+        {/if}
+      </form>
+    </div>
+    <!-- Online binary upgrade -->
+    <div class="item-stack">
+      <div class="flex flex-wrap items-center gap-2">
+        <p class="item-title">{t($lang, "settings.upgrade")}</p>
+        <span
+          class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
+        >
+          v{upgradeInfo?.version ?? __APP_VERSION__}{upgradeInfo?.arch
+            ? ` · ${upgradeInfo.arch}`
+            : ""}
+        </span>
+      </div>
+
+      <input
+        bind:this={upgradeFileInput}
+        type="file"
+        class="hidden"
+        onchange={handleUpgradeFileChange}
+      />
+
+      {#if upgradeInfo && !upgradeInfo.canUpgrade}
+        <p
+          class="rounded-md border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-300"
+        >
+          {upgradeInfo.reason}
+        </p>
+      {:else}
+        <div
+          class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div
+            class="min-w-0 flex-1 truncate rounded-md border border-zinc-800/90 bg-zinc-900/45 px-3 py-2 font-mono text-xs text-zinc-300"
+            title={upgradeFile ? upgradeFile.name : undefined}
+          >
+            {#if upgradeFile}
+              <span>{upgradeFile.name}</span>
+              <span class="ml-2 text-zinc-500">
+                ({formatSize(upgradeFile.size)})
+              </span>
+            {:else}
+              <span class="text-zinc-500">
+                {t($lang, "settings.upgradeEmpty")}
+              </span>
+            {/if}
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              class="rounded-md border border-zinc-700/80 bg-zinc-800/70 px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700/80 disabled:cursor-not-allowed disabled:opacity-50"
+              onclick={pickUpgradeFile}
+              disabled={upgradeBusy}
+            >
+              {upgradeFile
+                ? t($lang, "settings.upgradeChange")
+                : t($lang, "settings.upgradePick")}
+            </button>
+            <button
+              type="button"
+              class="btn-primary shrink-0 px-3 py-2 text-xs"
+              onclick={requestUpgradeConfirm}
+              disabled={!upgradeFile || upgradeBusy}
+            >
+              <UploadIcon size="13" />
+              <span>{t($lang, "settings.upgradeStart")}</span>
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if upgradeStage === "uploading" || upgradeStage === "verifying" || upgradeStage === "restarting" || upgradeStage === "done"}
+        <div
+          class="flex flex-col gap-1.5 rounded-md border border-zinc-800/90 bg-zinc-900/60 px-3 py-2.5 text-xs"
+          transition:slide={{ duration: 140, easing: cubicOut }}
+        >
+          <div class="flex items-center gap-2 text-zinc-200">
+            <RefreshCwIcon
+              size="13"
+              class="shrink-0 text-indigo-400 {upgradeStage === 'done'
+                ? ''
+                : 'animate-spin'}"
+            />
+            <span>
+              {#if upgradeStage === "uploading"}
+                {t($lang, "settings.upgradeUploading", {
+                  percent: upgradePercent,
+                })}
+              {:else if upgradeStage === "verifying"}
+                {t($lang, "settings.upgradeVerifying")}
+              {:else if upgradeStage === "restarting"}
+                {t($lang, "settings.upgradeRestarting", {
+                  old: upgradeVersions?.oldVersion ?? __APP_VERSION__,
+                  new: upgradeVersions?.newVersion ?? "",
+                })}
+              {:else}
+                {t($lang, "settings.upgradeDone", {
+                  old: upgradeVersions?.oldVersion ?? __APP_VERSION__,
+                  new: upgradeVersions?.newVersion ?? "",
+                })}
+              {/if}
+            </span>
+          </div>
+          {#if upgradeStage === "uploading"}
+            <div class="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div
+                class="h-full bg-indigo-500 transition-[width] duration-150"
+                style="width: {upgradePercent}%"
+              ></div>
+            </div>
+          {/if}
+        </div>
+      {:else if upgradeStage === "timeout"}
+        <div
+          class="flex items-center justify-between gap-3 rounded-md border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-300"
+          transition:slide={{ duration: 140, easing: cubicOut }}
+        >
+          <span>{t($lang, "settings.upgradeTimeout")}</span>
+          <button
+            type="button"
+            class="shrink-0 rounded-md border border-amber-700/60 bg-amber-900/40 px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-800/60"
+            onclick={() => window.location.reload()}
+          >
+            {t($lang, "settings.upgradeReload")}
+          </button>
+        </div>
+      {/if}
+
+      {#if upgradeError}
+        <p
+          class="text-xs text-red-400"
+          transition:slide={{ duration: 140, easing: cubicOut }}
+        >
+          {upgradeError}
+        </p>
+      {/if}
+    </div>
   </div>
 
-  <p class="mt-6 text-sm text-right text-zinc-400">
+  <p class="mt-4 text-right text-xs text-zinc-500">
     <a
       target="_blank"
       rel="noreferrer"
+      class="transition-colors hover:text-zinc-300"
       href="https://github.com/fayfoxcat/sshweb">sshweb v{__APP_VERSION__}</a
     >
   </p>
 </OverlayMenu>
 
+<ConfirmDialog
+  open={upgradeConfirmOpen}
+  title={t($lang, "settings.upgradeConfirmTitle")}
+  message={t($lang, "settings.upgradeConfirmMessage", {
+    name: upgradeFile?.name ?? "",
+    size: upgradeFile ? formatSize(upgradeFile.size) : "",
+  })}
+  confirmText={t($lang, "settings.upgradeConfirmBtn")}
+  danger
+  on:confirm={() => {
+    upgradeConfirmOpen = false;
+    void runUpgrade();
+  }}
+  on:cancel={() => (upgradeConfirmOpen = false)}
+/>
+
 <style lang="postcss">
-  .item {
-    @apply bg-zinc-800/25 rounded-lg p-4 flex gap-4 flex-col sm:flex-row items-start;
+  .group-card {
+    @apply rounded-lg border border-zinc-800/80 bg-zinc-900/40;
+  }
+
+  .pref-row {
+    @apply flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between;
   }
 
   .item-stack {
-    @apply bg-zinc-800/25 rounded-lg p-4 flex flex-col gap-3;
-  }
-
-  .item > div:first-child {
-    @apply flex-1;
+    @apply flex flex-col gap-2.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-4;
   }
 
   .item-title {
-    @apply font-medium text-zinc-200 mb-1;
-  }
-
-  .item-subtitle {
-    @apply text-sm text-zinc-400;
+    @apply text-sm font-medium text-zinc-200;
   }
 
   :global(select option) {

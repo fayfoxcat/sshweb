@@ -38,27 +38,18 @@ const zh = {
   "settings.title": "终端设置",
   "settings.description": "自定义您的网页终端。",
   "settings.language": "语言",
-  "settings.languageHint": "界面显示语言,切换后立即生效。",
   "settings.theme": "配色方案",
-  "settings.themeHint": "终端中文本的颜色主题。",
   "settings.themeGroupClassic": "经典深色",
   "settings.themeGroupModern": "现代流行深色",
   "settings.themeGroupLight": "浅色",
-  "settings.scrollback": "回滚行数",
-  "settings.scrollbackHint": "终端窗口中显示的此前文本行数。",
+  "settings.scrollback": "缓冲区大小",
   "settings.fontSize": "字体大小",
-  "settings.fontSizeHint":
-    "终端文字大小（8–32 像素）。改动立即生效，并重新排算行列后同步给远端终端。",
   "settings.commandTime": "命令时间戳",
-  "settings.commandTimeHint":
-    "命令回车后在命令结尾后方显示执行时间（浅灰、没有底色,不属于终端内容,复制不到）。空间不够时只显示时分秒,再不够就不显示。",
-  "settings.chgPwd": "修改访问密码",
-  "settings.chgPwdHint":
-    "修改后服务端配置将用新密码加密；当前会话保持登录，其他浏览器会话会退出登录。",
+  "settings.chgPwd": "重置密码",
   "settings.curPwd": "当前访问密码",
   "settings.newPwd": "新访问密码（至少 6 位）",
   "settings.newPwdConfirm": "确认新访问密码",
-  "settings.changeBtn": "修改密码",
+  "settings.changeBtn": "重置密码",
   "settings.changing": "修改中…",
   "settings.pwdOk": "访问密码已修改。",
   "settings.pwdEmpty": "请输入当前访问密码。",
@@ -66,9 +57,6 @@ const zh = {
   "settings.pwdMismatch": "两次输入的新访问密码不一致。",
   // Settings → SSH key management
   "settings.keys": "SSH 密钥",
-  "settings.keysHint":
-    "管理保存的 SSH 私钥(服务器可用密钥认证；私钥仅存于服务端加密配置)。",
-  "settings.noKeys": "暂无密钥。",
   "settings.newKeyPlaceholder": "新密钥名称(可选)",
   "settings.genKey": "生成",
   "settings.renameKey": "重命名",
@@ -77,6 +65,25 @@ const zh = {
   "settings.keyCreated": "已生成密钥「{name}」。",
   "settings.keyRenamed": "密钥已重命名为「{name}」。",
   "settings.keyDeleted": "已删除密钥「{name}」。",
+  // Settings → Online binary upgrade
+  "settings.upgrade": "版本更新",
+  "settings.upgradePick": "选择新程序",
+  "settings.upgradeChange": "重新选择",
+  "settings.upgradeStart": "校验并升级",
+  "settings.upgradeEmpty": "未选择文件（支持直接上传裸二进制 sshweb）",
+  "settings.upgradeTooLarge": "文件过大，超过上限（{max}）。",
+  "settings.upgradeConfirmTitle": "确认升级并重启服务",
+  "settings.upgradeConfirmMessage":
+    "即将上传「{name}」（{size}）。校验通过后会立即替换程序并重启服务，当前打开的终端会话将断开，升级完成后需要重新登录。确定继续吗？",
+  "settings.upgradeConfirmBtn": "开始升级",
+  "settings.upgradeUploading": "正在上传升级包… {percent}%",
+  "settings.upgradeVerifying": "正在校验并替换程序…",
+  "settings.upgradeRestarting":
+    "校验通过（v{old} → v{new}），正在重启服务，请稍候…",
+  "settings.upgradeDone": "升级成功（v{old} → v{new}），正在刷新页面…",
+  "settings.upgradeTimeout":
+    "等待服务重启超时，请查看服务端日志或点击手动刷新页面。",
+  "settings.upgradeReload": "立即刷新",
 
   // Session / terminal tab bar
   "session.titleServers": "服务器连接",
