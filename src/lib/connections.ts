@@ -48,6 +48,9 @@ export type ServerInput = Omit<ServerConfig, "id" | "system"> & {
  *  文件浏览器都跑在 sshweb 那台机器上，所以家目录必须是服务端路径，配置也持久化
  *  在服务端的加密配置里（`ServerSettings.local`）——前端只是编辑与回送它。 */
 export type LocalSettings = {
+  /** 「本机」显示名称（服务器列表标题、默认本机终端标签与文件管理目标名）。
+   *  空 = 使用前端默认多语言名称（「本机」/「终端」/「本地终端」）。 */
+  name: string;
   /** 启动命令：新建本地终端后逐行"敲"进去的片段（与服务器的 `startup` 同义）。 */
   startup: string;
   /** 终端编码（与服务器的 `encoding` 同义；本机终端输出/输入的转码）。 */
@@ -69,17 +72,25 @@ export type ServerSettings = {
 
 /** A blank 「本机」设置，matching the server's own defaults. */
 export function defaultLocalSettings(): LocalSettings {
-  return { startup: "", encoding: "utf-8", home: "", socks5Tunnel: undefined };
+  return {
+    name: "",
+    startup: "",
+    encoding: "utf-8",
+    home: "",
+    socks5Tunnel: undefined,
+  };
 }
 
 /** Normalize a partial (or absent) local-settings shape from the API. */
 function localSettings(values?: {
+  name?: string;
   startup?: string;
   encoding?: string;
   home?: string;
   socks5Tunnel?: WsSocks5Tunnel;
 }): LocalSettings {
   return {
+    name: typeof values?.name === "string" ? values.name.trim() : "",
     startup: values?.startup ?? "",
     encoding: values?.encoding || "utf-8",
     home: values?.home ?? "",

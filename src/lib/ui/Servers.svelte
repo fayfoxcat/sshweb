@@ -277,7 +277,7 @@
         </span>
         <div class="min-w-0 flex-1">
           <p class="truncate text-sm text-zinc-200">
-            {t($lang, "servers.local")}
+            {$servers.local.name.trim() || t($lang, "servers.local")}
           </p>
           <p
             class="flex min-w-0 items-center gap-1 truncate text-xs text-zinc-500"

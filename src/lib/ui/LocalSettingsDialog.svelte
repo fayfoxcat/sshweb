@@ -15,9 +15,10 @@
 
   /** 「本机」设置对话框（已知坑 81）。
    *
-   *  只暴露四项——本机没有主机 / 端口 / 用户名 / 认证方式可配，所以**不复用**
-   *  服务器表单（它的必填校验与提交路径都绑在 `{servers}` 数组上）。启动命令与
-   *  编码的语义与服务器表单同名设置完全一致，所以直接复用 `StartupSnippet` 与
+   *  暴露名称、启动命令、编码、家目录与本机直连 SOCKS5 代理五项——本机没有
+   *  主机 / 端口 / 用户名 / 认证方式可配，所以**不复用**服务器表单（它的必填
+   *  校验与提交路径都绑在 `{servers}` 数组上）。启动命令与编码的语义与服务器
+   *  表单同名设置完全一致，所以直接复用 `StartupSnippet` 与
    *  `TERMINAL_ENCODINGS` 的标签。 */
 
   const dispatch = createEventDispatcher<{ close: void }>();
@@ -28,6 +29,7 @@
 
   let { open }: Props = $props();
 
+  let name = $state("");
   let startup = $state("");
   let encoding = $state("utf-8");
   let home = $state("");
@@ -46,6 +48,7 @@
     if (open && !initDone) {
       initDone = true;
       const local = $servers.local;
+      name = local.name ?? "";
       startup = local.startup ?? "";
       encoding = local.encoding || "utf-8";
       home = local.home ?? "";
@@ -70,6 +73,7 @@
 
   async function save() {
     const next: LocalSettings = {
+      name: name.trim(),
       startup,
       encoding: encoding || "utf-8",
       home: home.trim(),
@@ -108,6 +112,17 @@
       void save();
     }}
   >
+    <div class="section">
+      <p class="section-title">{t($lang, "servers.labelName")}</p>
+      <input
+        class="input-base"
+        maxlength="128"
+        placeholder={t($lang, "servers.localNamePlaceholder")}
+        bind:value={name}
+      />
+      <p class="section-desc">{t($lang, "servers.localNameDesc")}</p>
+    </div>
+
     <div class="section">
       <StartupSnippet bind:value={startup} />
     </div>

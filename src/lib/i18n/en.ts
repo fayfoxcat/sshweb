@@ -220,6 +220,9 @@ const en = {
   "servers.localTitleDesc":
     "Terminals and files on the host running the sshweb service",
   "servers.localSaved": "Local settings saved.",
+  "servers.localNamePlaceholder": "Leave empty for default (Local / Terminal)",
+  "servers.localNameDesc":
+    "Custom display name for this host in the server list, local terminal tabs, and file manager; leave empty for the default name.",
   "servers.localEncodingHint":
     "Transcoding for local terminal output/input. Browsing and downloading are raw byte streams; text decoding is chosen per file in the editor.",
   "servers.localHome": "Home directory",

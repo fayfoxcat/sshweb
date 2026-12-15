@@ -221,6 +221,9 @@ const zh = {
   "servers.localTitle": "本机设置",
   "servers.localTitleDesc": "sshweb 服务所在主机上的终端与文件系统",
   "servers.localSaved": "已保存本机设置。",
+  "servers.localNamePlaceholder": "留空 = 默认（本机 / 终端）",
+  "servers.localNameDesc":
+    "自定义本机在服务器列表、默认本机终端标签与文件管理中的显示名称；留空则恢复默认名称。",
   "servers.localEncodingHint":
     "本机终端的输出/输入转码。文件浏览与下载是纯字节流,文本解码在编辑器里按文件切换。",
   "servers.localHome": "家目录",

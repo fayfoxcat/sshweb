@@ -435,10 +435,11 @@ impl ConfigStore {
                 })
                 .collect();
             // 「本机」设置:同上,只在前端**显式**给出时覆盖。这里不能照抄
-            // `keys` 的"非空才合并"——四项全部清空是合法操作,拿默认值当"没提到"
+            // `keys` 的"非空才合并"——全部清空是合法操作,拿默认值当"没提到"
             // 会把清空操作吃掉,所以请求体里用 `Option` 明确区分两者(`None` =
             // 不改)。
-            if let Some(local) = settings.local {
+            if let Some(mut local) = settings.local {
+                local.name = local.name.trim().chars().take(128).collect();
                 state.settings.local = local;
             }
             // 命令片段:与 `local` 同样的 `Option` 语义(删除最后一条 =

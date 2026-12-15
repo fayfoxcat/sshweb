@@ -404,21 +404,27 @@ export function createSessionRuntime(env: RuntimeEnv) {
         const numbers = { ...s.numbers };
         const pendingNames = [...s.pendingNames];
         const pendingServers = [...s.pendingServers];
-        const defaultTitle = tr("session.tabDefault");
+        const defaultTitle =
+          get(servers).local.name.trim() || tr("session.tabDefault");
         for (const shellId of added) {
           const base = pendingNames.shift() ?? defaultTitle;
+          const server = pendingServers.shift() ?? null;
           baseTitles[shellId] = base;
           // Freeze a per-shell number at creation: the highest number already
           // used by a same-base open shell (incl. shells added earlier in this
-          // batch) + 1. Closing another shell therefore never renumbers.
+          // batch) + 1. Closing another shell therefore never renumbers, and
+          // grouping local shells together keeps numbering unique even if the
+          // user renames `local.name` between openings.
           let maxNo = 0;
           for (const [id] of shells) {
-            if ((baseTitles[id] ?? defaultTitle) === base) {
+            if (
+              (baseTitles[id] ?? defaultTitle) === base ||
+              (server === null && !shellServers[id])
+            ) {
               maxNo = Math.max(maxNo, numbers[id] ?? 0);
             }
           }
           numbers[shellId] = maxNo + 1;
-          const server = pendingServers.shift() ?? null;
           shellServers[shellId] = server;
           if (server) pendingConnects.set(shellId, server.name);
         }

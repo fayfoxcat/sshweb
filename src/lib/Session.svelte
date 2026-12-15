@@ -415,12 +415,23 @@
     return formatLinkTitle($link, (key, vars) => t($lang, key, vars));
   }
 
+  function localTabBase(): string {
+    return $servers.local.name.trim() || t($lang, "session.tabDefault");
+  }
+
+  function localTargetName(): string {
+    return $servers.local.name.trim() || t($lang, "session.localShell");
+  }
+
+  function shellBaseTitle(shellId: number): string {
+    if (!shellServers[shellId]) return localTabBase();
+    return baseTitles[shellId] ?? t($lang, "session.tabDefault");
+  }
+
   function tabTitle(shellId: number): string {
-    const base = baseTitles[shellId] ?? t($lang, "session.tabDefault");
+    const base = shellBaseTitle(shellId);
     const same = shells
-      .filter(
-        ([sid]) => (baseTitles[sid] ?? t($lang, "session.tabDefault")) === base,
-      )
+      .filter(([sid]) => shellBaseTitle(sid) === base)
       .sort(([a], [b]) => a - b);
     if (same.length === 1) return base;
     const n = numbers[shellId];
@@ -523,20 +534,16 @@
       server = $rtState.headlessShells[sid] ?? null;
       if (!server) server = $rtState.shellServers[sid] ?? null;
     }
-    createShell(
-      server ? server.name : t($lang, "session.tabDefault"),
-      server,
-      payload.dir,
-    );
+    createShell(server ? server.name : localTabBase(), server, payload.dir);
   }
 
   function createLocalTerminal() {
-    createShell(t($lang, "session.tabDefault"), null);
+    createShell(localTabBase(), null);
   }
 
   function handleCreateFollowingActive() {
     const server = activeId >= 0 ? (shellServers[activeId] ?? null) : null;
-    createShell(server ? server.name : t($lang, "session.tabDefault"), server);
+    createShell(server ? server.name : localTabBase(), server);
   }
 
   let targetNames = $state<Record<number, string>>({});
@@ -545,6 +552,7 @@
   $effect(() => {
     const names: Record<number, string> = {};
     const keys: Record<number, string> = {};
+    const localName = localTargetName();
     for (const [sid] of shells) {
       const server = shellServers[sid];
       names[sid] = server
@@ -553,7 +561,7 @@
             host: server.host,
             name: server.name,
           })
-        : t($lang, "session.localShell");
+        : localName;
       keys[sid] = serverTargetKey(server ?? null);
     }
     for (const [sid, server] of Object.entries(headlessShells)) {
@@ -625,7 +633,7 @@
       rt.send({ sftpOpen: local[0] });
     } else {
       rt.setPendingLocalSftp(true);
-      createShell(t($lang, "session.tabDefault"), null);
+      createShell(localTabBase(), null);
     }
     fileManager?.prepareBrowse();
     openPanel = "files";
@@ -717,9 +725,7 @@
     payload: DropPayload,
   ) {
     const server = shellServers[shellId] ?? null;
-    const targetName = server
-      ? serverTargetKey(server)
-      : t($lang, "session.localShell");
+    const targetName = server ? serverTargetKey(server) : localTargetName();
     const dropped = await collectDropFiles(payload);
     for (const { file, relPath } of dropped) {
       startUpload({

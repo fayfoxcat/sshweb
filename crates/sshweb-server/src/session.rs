@@ -879,6 +879,11 @@ impl Session {
         // 81)。 远程不动——它的启动目录由前端算出,`~` 交给远程登录 shell
         // 自己展开。
         let local = self.config.local_settings();
+        let label = if server.is_none() && label.is_empty() && !local.name.trim().is_empty() {
+            local.name.trim().to_string()
+        } else {
+            label
+        };
         let cwd = if server.is_none() {
             utils::resolve_local_start_dir(cwd.as_deref(), &local.home)
         } else {

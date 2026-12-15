@@ -419,13 +419,14 @@ fn save_settings_keeps_sections_the_payload_omits() {
     // frontend's encoding select would show blank otherwise).
     assert_eq!(store.local_settings().encoding, "utf-8");
 
-    // 1. A save that carries `local` stores it.
+    // 1. A save that carries `local` stores it (including the custom display name).
     store
         .save_settings(
             Some(&cookie),
             SaveSettingsRequest {
                 servers: Vec::new(),
                 local: Some(LocalSettings {
+                    name: "  生产主控机  ".into(),
                     startup: "export FOO=bar".into(),
                     encoding: "gbk".into(),
                     home: "/data/app".into(),
@@ -435,6 +436,7 @@ fn save_settings_keeps_sections_the_payload_omits() {
             },
         )
         .unwrap();
+    assert_eq!(store.local_settings().name, "生产主控机");
     assert_eq!(store.local_settings().home, "/data/app");
 
     // 2. A save that does NOT mention `local` (what an old tab or the server form
@@ -449,11 +451,12 @@ fn save_settings_keeps_sections_the_payload_omits() {
             },
         )
         .unwrap();
+    assert_eq!(store.local_settings().name, "生产主控机");
     assert_eq!(store.local_settings().home, "/data/app");
     assert_eq!(store.local_settings().startup, "export FOO=bar");
 
-    // 3. Clearing all four fields is a legitimate save, so an explicit (default)
-    //    value must win over the stored one.
+    // 3. Clearing all fields is a legitimate save, so an explicit (default) value
+    //    must win over the stored one.
     store
         .save_settings(
             Some(&cookie),
@@ -464,6 +467,7 @@ fn save_settings_keeps_sections_the_payload_omits() {
             },
         )
         .unwrap();
+    assert_eq!(store.local_settings().name, "");
     assert_eq!(store.local_settings().home, "");
     assert_eq!(store.local_settings().encoding, "utf-8");
 

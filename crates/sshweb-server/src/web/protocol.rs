@@ -416,10 +416,15 @@ pub struct Socks5Tunnel {
 /// 在**创建本地 shell / 打开本机 SFTP** 时读取——前端对本机始终发 `null`
 /// (`serverTargetKey(null) === "local"`),所以这里不需要任何新的 WS 消息。
 ///
-/// 只有这四项:本机没有主机、端口、用户名、认证方式可配。
+/// 包含五项:名称、启动命令、终端编码、家目录与本机直连 SOCKS5 代理(本机没有
+/// 主机、端口、用户名、认证方式可配)。
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSettings {
+    /// 「本机」显示名称(服务器列表标题、默认本机终端标签基名与文件管理目标名)。
+    /// 留空 = 使用前端默认多语言名称(「本机」/「终端」/「本地终端」)。
+    #[serde(default)]
+    pub name: String,
     /// Commands typed into a new local terminal once it starts (one per line,
     /// executed in order as if typed) — same semantics as
     /// [`ServerConfig::startup`].
@@ -448,6 +453,7 @@ impl Default for LocalSettings {
     /// 两份默认值分叉会让前端编码下拉框显示空。
     fn default() -> Self {
         Self {
+            name: String::new(),
             startup: String::new(),
             encoding: default_encoding(),
             home: String::new(),
