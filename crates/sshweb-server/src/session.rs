@@ -301,6 +301,29 @@ impl Session {
             .map(|(_, shell)| f(shell))
     }
 
+    /// Snapshot of visible terminal shells `(sid, target_display)` for the
+    /// Settings active-session manager.
+    pub fn visible_shell_summary(&self) -> Vec<(u32, String)> {
+        self.shells
+            .read()
+            .iter()
+            .filter(|(_, shell)| !shell.hidden)
+            .map(|(sid, shell)| {
+                let target = match &shell.server {
+                    Some(s) => format!("{} ({})", s.name, s.target_key()),
+                    None => {
+                        if shell.label.is_empty() {
+                            "本机".to_string()
+                        } else {
+                            shell.label.clone()
+                        }
+                    }
+                };
+                (sid.0, target)
+            })
+            .collect()
+    }
+
     /// Look up a shell with `f` applied under a write lock.
     fn with_shell_mut<R>(&self, id: Sid, f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
         self.shells
@@ -1275,6 +1298,9 @@ mod tests {
             macs: Vec::new(),
             startup: String::new(),
             startup_dir: String::new(),
+            group: String::new(),
+            env: String::new(),
+            note: String::new(),
             auth_method: None,
             key_id: None,
             private_key: Some("ssh-private-key".into()),

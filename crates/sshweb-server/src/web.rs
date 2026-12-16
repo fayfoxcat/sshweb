@@ -17,6 +17,7 @@ mod auth;
 mod download;
 mod embed;
 mod keys;
+mod ops;
 pub mod protocol;
 mod proxies;
 pub(crate) mod ratelimit;
@@ -40,6 +41,10 @@ struct ErrorPayload {
     /// offer to re-trust instead of showing a bare "Unknown server key".
     #[serde(rename = "hostKeyChanged", skip_serializing_if = "Option::is_none")]
     host_key_changed: Option<HostKeyChangedPayload>,
+    /// Present when password authentication succeeded on a TOTP-enabled server
+    /// and a 6-digit 2FA code must be supplied.
+    #[serde(rename = "totpRequired", skip_serializing_if = "Option::is_none")]
+    totp_required: Option<bool>,
 }
 
 /// The detail behind a host-key mismatch — mirrors
@@ -181,6 +186,38 @@ fn backend() -> Router<Arc<ServerState>> {
         .route("/auth/logout", axum::routing::post(auth::post_auth_logout))
         .route("/config", get(auth::get_config).put(auth::put_config))
         .route("/config/import", axum::routing::post(auth::import_config))
+        .route(
+            "/config/export-file",
+            axum::routing::post(ops::post_export_config),
+        )
+        .route(
+            "/config/import-file",
+            axum::routing::post(ops::post_import_backup)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/totp/setup", get(ops::get_totp_setup))
+        .route("/totp/enable", axum::routing::post(ops::post_totp_enable))
+        .route("/totp/disable", axum::routing::post(ops::post_totp_disable))
+        .route("/audit", get(ops::get_audit))
+        .route("/sessions", get(ops::get_sessions))
+        .route(
+            "/sessions/auth/{id}",
+            axum::routing::delete(ops::delete_auth_session),
+        )
+        .route(
+            "/sessions/term/{name}",
+            axum::routing::delete(ops::delete_term_session),
+        )
+        .route("/ops/batch-exec", axum::routing::post(ops::post_batch_exec))
+        .route(
+            "/ops/health-check",
+            axum::routing::post(ops::post_health_check),
+        )
+        .route(
+            "/forwards",
+            get(ops::list_forwards).post(ops::create_forward),
+        )
+        .route("/forwards/{id}", axum::routing::delete(ops::delete_forward))
         .route("/keys", get(keys::list_keys).post(keys::create_key))
         .route("/keys/install", axum::routing::post(keys::install_key))
         .route(
@@ -265,6 +302,19 @@ fn error_response_detail(
         Json(ErrorPayload {
             error,
             host_key_changed,
+            totp_required: None,
+        }),
+    )
+        .into_response()
+}
+
+pub(crate) fn error_response_totp_required() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorPayload {
+            error: "请输入二次验证（TOTP）动态口令".to_string(),
+            host_key_changed: None,
+            totp_required: Some(true),
         }),
     )
         .into_response()
@@ -398,6 +448,8 @@ async fn get_stats(
     Json(crate::stats::HostStats {
         cpu: sample.cpu,
         memory: sample.memory,
+        disk: sample.disk,
+        load: sample.load,
         up: sample.up,
         down: sample.down,
         time: sample.time,

@@ -252,6 +252,12 @@ pub enum WsServer {
     /// file/directory counts, total byte size, and (for single-path queries)
     /// metadata of the target itself.
     SftpProps(Sid, u32, SftpPropsInfo),
+    /// Reply to a [`WsClient::SftpTail`]: `[sid, req_id, path, bytes,
+    /// file_size, truncated]` carrying the last N bytes of a file without
+    /// reading the whole file into memory.
+    SftpTailResult(Sid, u32, String, Bytes, u64, bool),
+    /// Reply to a [`WsClient::SftpSearch`]: `[sid, req_id, hits, truncated]`.
+    SftpSearchResult(Sid, u32, Vec<SftpSearchHit>, bool),
 }
 
 /// A real-time message sent from the client over WebSocket.
@@ -383,6 +389,14 @@ pub enum WsClient {
     /// opaque client request id echoed back in [`WsServer::SftpProps`] so
     /// stale replies after closing/reopening the dialog are ignored.
     SftpProps(Sid, u32, Vec<String>),
+    /// Change Unix permissions on a path: `[sid, path, mode, recursive]`.
+    SftpChmod(Sid, String, u32, bool),
+    /// Read the tail of a file for live log viewing:
+    /// `[sid, req_id, path, max_bytes]`.
+    SftpTail(Sid, u32, String, u32),
+    /// Recursively search files or file contents under `root`:
+    /// `[sid, req_id, root, query, content_mode, regex_mode]`.
+    SftpSearch(Sid, u32, String, String, bool, bool),
 }
 
 /// A single entry in an SFTP directory listing.
@@ -434,6 +448,18 @@ pub struct SftpPropsInfo {
     /// Unix permission bits (incl. file-type bits) when a single path was
     /// queried; 0 otherwise.
     pub mode: u32,
+}
+
+/// One hit returned by [`WsServer::SftpSearchResult`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpSearchHit {
+    /// Absolute path of the matched file or directory.
+    pub path: String,
+    /// 1-based line number (`0` for filename-only matches).
+    pub line: u32,
+    /// Trimmed matching line preview (empty for filename-only matches).
+    pub text: String,
 }
 
 /// SOCKS5 隧道偏好（入站代理到远程内网）:持久化在服务器配置中,运行时监听由
@@ -563,6 +589,15 @@ pub struct ServerConfig {
     /// 这种情况显示默认图标且不显示架构标签。**不是凭据**,回放不脱敏。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<crate::sysinfo::SystemInfo>,
+    /// Optional server group name for organizing the server list (e.g. "生产").
+    #[serde(default)]
+    pub group: String,
+    /// Environment tag: `""` (default), `"prod"`, `"staging"`, or `"dev"`.
+    #[serde(default)]
+    pub env: String,
+    /// Optional short operator note shown as secondary metadata.
+    #[serde(default)]
+    pub note: String,
 }
 
 impl ServerConfig {

@@ -435,5 +435,24 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
                 Ok(())
             });
         }
+        WsClient::SftpChmod(id, path, mode, recursive) => {
+            spawn_op(session, "修改权限失败", move |s| async move {
+                s.sftp_chmod(id, path, mode, recursive).await?;
+                Ok(())
+            });
+        }
+        WsClient::SftpTail(id, req_id, path, max_bytes) => {
+            spawn_op(session, "读取尾部失败", move |s| async move {
+                s.sftp_tail(id, req_id, path, max_bytes).await?;
+                Ok(())
+            });
+        }
+        WsClient::SftpSearch(id, req_id, root, query, content_mode, regex_mode) => {
+            spawn_op(session, "搜索失败", move |s| async move {
+                s.sftp_search(id, req_id, root, query, content_mode, regex_mode)
+                    .await?;
+                Ok(())
+            });
+        }
     }
 }

@@ -21,12 +21,19 @@
     updateSnippet,
   } from "$lib/connections";
   import { lang, t } from "$lib/i18n";
-  import { matchesQuery, mergeHistory, sessionCommands } from "$lib/snippets";
+  import {
+    matchesQuery,
+    mergeHistory,
+    parseSnippetVars,
+    sessionCommands,
+    type SnippetVar,
+  } from "$lib/snippets";
   import type { Srocket } from "$lib/srocket";
   import { makeToast, toastError } from "$lib/toast";
   import { sidebarResize } from "./dragResize";
   import Sidebar from "./Sidebar.svelte";
   import SnippetDialog from "./SnippetDialog.svelte";
+  import SnippetVarDialog from "./SnippetVarDialog.svelte";
 
   interface Props {
     srocket: Srocket<WsServer, WsClient> | null;
@@ -231,9 +238,16 @@
     return single.length > 40 ? `${single.slice(0, 40)}…` : single;
   }
 
+  let varPrompt = $state<{ command: string; vars: SnippetVar[] } | null>(null);
+
   function typeInto(command: string) {
     if (shellId === null) {
       makeToast({ kind: "info", message: t($lang, "snippet.noTerminal") });
+      return;
+    }
+    const vars = parseSnippetVars(command);
+    if (vars.length > 0) {
+      varPrompt = { command, vars };
       return;
     }
     onTypeIn(command);
@@ -457,6 +471,17 @@
     dialogOpen = false;
     editing = null;
   }}
+/>
+
+<SnippetVarDialog
+  open={varPrompt !== null}
+  command={varPrompt?.command ?? ""}
+  vars={varPrompt?.vars ?? []}
+  onConfirm={(rendered) => {
+    varPrompt = null;
+    onTypeIn(rendered);
+  }}
+  onClose={() => (varPrompt = null)}
 />
 
 <style>

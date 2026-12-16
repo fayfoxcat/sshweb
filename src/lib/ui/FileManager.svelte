@@ -4,6 +4,7 @@
   import { fly, slide } from "svelte/transition";
   import {
     ChevronsUpIcon,
+    FileSearchIcon,
     FolderIcon,
     LocateIcon,
     RefreshCwIcon,
@@ -11,7 +12,12 @@
     XIcon,
   } from "$lib/icons";
 
-  import type { WsClient, WsServer, WsSftpEntry } from "$lib/protocol";
+  import type {
+    WsClient,
+    WsServer,
+    WsSftpEntry,
+    WsSftpSearchHit,
+  } from "$lib/protocol";
   import { makeToast } from "$lib/toast";
   import { hostKeyPrompt, hostKeyPromptFromMessage } from "$lib/hostkey";
   import { lang, t } from "$lib/i18n";
@@ -49,11 +55,13 @@
   import FilePropsDialog, {
     type FilePropsState,
   } from "./FilePropsDialog.svelte";
+  import FileTailDialog from "./FileTailDialog.svelte";
+  import FileSearchDialog from "./FileSearchDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
 
   const dispatch = createEventDispatcher<{
     sshInDir: { dir: string; sid: number | null };
-    openEditor: { path: string; sid: number };
+    openEditor: { path: string; sid: number; line?: number };
     followActive: void;
     /** Bind the panel to the active terminal's server (used by the locate
      *  button when the view currently shows another server, so there is no
@@ -908,7 +916,115 @@
       case "properties":
         openProperties();
         break;
+      case "tail":
+        openTail();
+        break;
+      case "grep":
+        openGrep();
+        break;
     }
+  }
+
+  // ---- Tail viewer & server-side Find/Grep state -------------------------
+  let tailReqSeq = 0;
+  let tailDialog = $state<{
+    reqId: number;
+    sid: number;
+    path: string;
+    loading: boolean;
+    content: string;
+    fileSize: number;
+    truncated: boolean;
+  } | null>(null);
+
+  let grepReqSeq = 0;
+  let grepDialog = $state<{
+    reqId: number;
+    sid: number;
+    rootPath: string;
+    loading: boolean;
+    hits: WsSftpSearchHit[];
+    truncated: boolean;
+  } | null>(null);
+
+  let canTailSelected = $derived.by(() => {
+    if (selected.size !== 1) return false;
+    const name = [...selected][0];
+    const e = entries.find((x) => x.name === name);
+    return Boolean(e && !e.isDir);
+  });
+
+  function openTail() {
+    if (!srocket || viewShellId === null || selected.size !== 1) return;
+    const name = [...selected][0];
+    const e = entries.find((x) => x.name === name);
+    if (!e || e.isDir) return;
+    const targetPath = join(path, e.name);
+    const reqId = ++tailReqSeq;
+    tailDialog = {
+      reqId,
+      sid: viewShellId,
+      path: targetPath,
+      loading: true,
+      content: "",
+      fileSize: e.size,
+      truncated: false,
+    };
+    srocket.send({ sftpTail: [viewShellId, reqId, targetPath, 64 * 1024] });
+  }
+
+  function requestTail(maxBytes: number) {
+    if (!srocket || !tailDialog) return;
+    const reqId = ++tailReqSeq;
+    tailDialog = { ...tailDialog, reqId, loading: true };
+    srocket.send({
+      sftpTail: [tailDialog.sid, reqId, tailDialog.path, maxBytes],
+    });
+  }
+
+  function openGrep() {
+    if (viewShellId === null) return;
+    const root = ctxEntry && ctxEntry.isDir ? join(path, ctxEntry.name) : path;
+    grepDialog = {
+      reqId: 0,
+      sid: viewShellId,
+      rootPath: root,
+      loading: false,
+      hits: [],
+      truncated: false,
+    };
+  }
+
+  function runGrep(
+    root: string,
+    query: string,
+    contentMode: boolean,
+    regexMode: boolean,
+  ) {
+    if (!srocket || !grepDialog) return;
+    const reqId = ++grepReqSeq;
+    grepDialog = {
+      ...grepDialog,
+      reqId,
+      rootPath: root,
+      loading: true,
+      hits: [],
+      truncated: false,
+    };
+    srocket.send({
+      sftpSearch: [grepDialog.sid, reqId, root, query, contentMode, regexMode],
+    });
+  }
+
+  function handleChmod(targetPath: string, mode: number, recursive: boolean) {
+    if (!srocket || viewShellId === null) return;
+    srocket.send({ sftpChmod: [viewShellId, targetPath, mode, recursive] });
+    makeToast({
+      kind: "success",
+      message: t($lang, "file.chmodApplied", {
+        mode: mode.toString(8).padStart(3, "0"),
+      }),
+    });
   }
 
   function openProperties() {
@@ -1302,6 +1418,37 @@
       ) {
         propsDialog = { ...propsDialog, loading: false, stats: info };
       }
+    } else if (message.sftpTailResult) {
+      const [tailShell, reqId, , bytes, fileSize, truncated] =
+        message.sftpTailResult;
+      if (
+        tailDialog &&
+        tailDialog.sid === tailShell &&
+        tailDialog.reqId === reqId
+      ) {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        tailDialog = {
+          ...tailDialog,
+          loading: false,
+          content: text,
+          fileSize,
+          truncated,
+        };
+      }
+    } else if (message.sftpSearchResult) {
+      const [searchShell, reqId, hits, truncated] = message.sftpSearchResult;
+      if (
+        grepDialog &&
+        grepDialog.sid === searchShell &&
+        grepDialog.reqId === reqId
+      ) {
+        grepDialog = {
+          ...grepDialog,
+          loading: false,
+          hits,
+          truncated,
+        };
+      }
     } else if (message.error) {
       applyError(message.error);
     }
@@ -1471,6 +1618,12 @@
     if (message.startsWith("获取属性失败") && propsDialog?.loading) {
       propsDialog = { ...propsDialog, loading: false };
     }
+    if (message.startsWith("尾部预览失败") && tailDialog?.loading) {
+      tailDialog = { ...tailDialog, loading: false };
+    }
+    if (message.startsWith("搜索失败") && grepDialog?.loading) {
+      grepDialog = { ...grepDialog, loading: false };
+    }
   }
 
   onMount(() => {
@@ -1634,6 +1787,19 @@
         : t($lang, "file.searchRegex")}
     >
       .*
+    </button>
+    <button
+      type="button"
+      class="shrink-0 rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-700/60 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
+      onclick={() => {
+        ctxEntry = null;
+        openGrep();
+      }}
+      disabled={viewShellId === null}
+      title={t($lang, "file.titleGrep")}
+      aria-label={t($lang, "file.titleGrep")}
+    >
+      <FileSearchIcon size="13" />
     </button>
     <!-- Locate the current terminal's directory (IDE-style "reveal in
          explorer"): a target-in-crosshair glyph, right-most in the search row.
@@ -1848,6 +2014,7 @@
       canPaste={!!clipboard && clipboard.paths.length > 0}
       pasteMove={clipboard?.mode === "cut"}
       pasteTargetName={ctxEntry?.isDir ? ctxEntry.name : null}
+      canTail={canTailSelected}
       onClose={closeCtxMenu}
       onAction={handleCtxAction}
     />
@@ -1927,7 +2094,41 @@
   on:cancel={() => (overwriteDialog = null)}
 />
 
-<FilePropsDialog state={propsDialog} onClose={() => (propsDialog = null)} />
+<FilePropsDialog
+  state={propsDialog}
+  onClose={() => (propsDialog = null)}
+  onChmod={handleChmod}
+/>
+
+<FileTailDialog
+  open={tailDialog !== null}
+  filePath={tailDialog?.path ?? ""}
+  loading={tailDialog?.loading ?? false}
+  content={tailDialog?.content ?? ""}
+  fileSize={tailDialog?.fileSize ?? 0}
+  truncated={tailDialog?.truncated ?? false}
+  onRequest={requestTail}
+  onClose={() => (tailDialog = null)}
+/>
+
+<FileSearchDialog
+  open={grepDialog !== null}
+  rootPath={grepDialog?.rootPath ?? path}
+  loading={grepDialog?.loading ?? false}
+  hits={grepDialog?.hits ?? []}
+  truncated={grepDialog?.truncated ?? false}
+  onSearch={runGrep}
+  onOpenHit={(hitPath, line) => {
+    if (grepDialog) {
+      dispatch("openEditor", {
+        path: hitPath,
+        sid: grepDialog.sid,
+        line: line > 0 ? line : undefined,
+      });
+    }
+  }}
+  onClose={() => (grepDialog = null)}
+/>
 
 <svelte:window onclick={closeCtxMenu} />
 

@@ -7,11 +7,13 @@
     CopyIcon,
     DownloadIcon,
     FilePlusIcon,
+    FileSearchIcon,
     FolderPlusIcon,
     InfoIcon,
     LinkIcon,
     PlusIcon,
     ScissorsIcon,
+    ScrollTextIcon,
     TerminalIcon,
     TrashIcon,
     TypeIcon,
@@ -33,6 +35,8 @@
     /** When pasting into a specific folder (right-clicked a folder), its name —
      *  shown in the paste tooltip; null pastes into the current directory. */
     pasteTargetName?: string | null;
+    /** True when exactly one regular file is selected (enables Tail viewer). */
+    canTail?: boolean;
     onClose: () => void;
     /** Fired with a menu action id after the menu is closed. */
     onAction: (action: string) => void;
@@ -45,6 +49,7 @@
     canPaste,
     pasteMove,
     pasteTargetName = null,
+    canTail = false,
     onClose,
     onAction,
   }: Props = $props();
@@ -305,6 +310,24 @@
   >
     <TerminalIcon size="14" class="shrink-0" />
     <span>{t($lang, "file.menuSshInDir")}</span>
+  </button>
+  <div class="my-1 border-t border-zinc-800"></div>
+  <button
+    class={menuItemClass(!canTail)}
+    disabled={!canTail}
+    onclick={(event) => stopClick(event, "tail")}
+    title={t($lang, "file.titleTail")}
+  >
+    <ScrollTextIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuTail")}</span>
+  </button>
+  <button
+    class={menuItemClass(false)}
+    onclick={(event) => stopClick(event, "grep")}
+    title={t($lang, "file.titleGrep")}
+  >
+    <FileSearchIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuGrep")}</span>
   </button>
   <div class="my-1 border-t border-zinc-800"></div>
   <button

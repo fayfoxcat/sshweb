@@ -30,9 +30,10 @@
   interface Props {
     state: FilePropsState | null;
     onClose: () => void;
+    onChmod?: (path: string, mode: number, recursive: boolean) => void;
   }
 
-  let { state: propsState, onClose }: Props = $props();
+  let { state: propsState, onClose, onChmod }: Props = $props();
 
   let entries = $derived(propsState?.entries ?? []);
   let isMulti = $derived(entries.length > 1);
@@ -134,6 +135,62 @@
     if (isMulti) return formatTimeRange(entries.map((e) => e.created));
     return formatDateTime(single?.created ?? propsState?.stats?.created);
   });
+
+  // ---- Interactive Unix permission editor (chmod) ------------------------
+  let editBits = $state(0o644);
+  let octalInput = $state("644");
+  let chmodRecursive = $state(false);
+  let chmodInitKey = "";
+
+  $effect(() => {
+    if (!propsState) {
+      chmodInitKey = "";
+      return;
+    }
+    const key = `${propsState.sid}:${propsState.location}:${displayName}:${effectiveMode}`;
+    if (key === chmodInitKey) return;
+    chmodInitKey = key;
+    const bits = effectiveMode
+      ? effectiveMode & 0o7777
+      : isDirSingle
+        ? 0o755
+        : 0o644;
+    editBits = bits;
+    octalInput = bits.toString(8).padStart(3, "0");
+    chmodRecursive = false;
+  });
+
+  let targetPath = $derived.by(() => {
+    if (!propsState || isMulti) return "";
+    if (isCurrentDir) return propsState.location;
+    if (!single) return "";
+    const base = propsState.location.endsWith("/")
+      ? propsState.location
+      : `${propsState.location}/`;
+    return `${base}${single.name}`;
+  });
+
+  let octalValid = $derived(/^[0-7]{3,4}$/.test(octalInput.trim()));
+
+  function togglePermBit(mask: number) {
+    editBits ^= mask;
+    octalInput = (editBits & 0o7777).toString(8).padStart(3, "0");
+  }
+
+  function onOctalInput(val: string) {
+    octalInput = val;
+    const trimmed = val.trim();
+    if (/^[0-7]{3,4}$/.test(trimmed)) {
+      editBits = parseInt(trimmed, 8) & 0o7777;
+    }
+  }
+
+  function applyChmod() {
+    if (!onChmod || !targetPath || !octalValid) return;
+    const mode = parseInt(octalInput.trim(), 8) & 0o7777;
+    onChmod(targetPath, mode, isDirSingle && chmodRecursive);
+    onClose();
+  }
 </script>
 
 <Dialog
@@ -265,6 +322,82 @@
         >
           {t($lang, "file.propsTruncated")}
         </p>
+      {/if}
+
+      {#if !isMulti && onChmod && targetPath}
+        <div class="mt-4 rounded-md border border-zinc-800 bg-zinc-950/60 p-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-medium text-zinc-300">
+              {t($lang, "file.chmodTitle")}
+            </span>
+            <div class="flex items-center gap-1.5">
+              <span class="text-xs text-zinc-500">
+                {t($lang, "file.chmodOctal")}
+              </span>
+              <input
+                type="text"
+                maxlength="4"
+                value={octalInput}
+                oninput={(e) => onOctalInput(e.currentTarget.value)}
+                class="w-16 rounded border bg-zinc-900 px-2 py-0.5 text-center font-mono text-xs text-zinc-100 outline-none {octalValid
+                  ? 'border-zinc-700 focus:border-indigo-500'
+                  : 'border-red-500/70'}"
+              />
+            </div>
+          </div>
+
+          <div class="mt-2.5 grid grid-cols-4 gap-1.5 text-xs text-zinc-400">
+            <div></div>
+            <div class="text-center text-[11px] text-zinc-500">
+              {t($lang, "file.chmodRead")}
+            </div>
+            <div class="text-center text-[11px] text-zinc-500">
+              {t($lang, "file.chmodWrite")}
+            </div>
+            <div class="text-center text-[11px] text-zinc-500">
+              {t($lang, "file.chmodExec")}
+            </div>
+
+            {#each [{ label: t($lang, "file.chmodOwner"), shift: 6 }, { label: t($lang, "file.chmodGroup"), shift: 3 }, { label: t($lang, "file.chmodOther"), shift: 0 }] as row}
+              <div class="text-zinc-300">{row.label}</div>
+              {#each [4, 2, 1] as bit}
+                {@const mask = bit << row.shift}
+                <label class="flex cursor-pointer items-center justify-center">
+                  <input
+                    type="checkbox"
+                    class="h-3.5 w-3.5 accent-indigo-500"
+                    checked={(editBits & mask) !== 0}
+                    onchange={() => togglePermBit(mask)}
+                  />
+                </label>
+              {/each}
+            {/each}
+          </div>
+
+          {#if isDirSingle}
+            <label
+              class="mt-2.5 flex cursor-pointer items-center gap-2 text-xs text-zinc-400"
+            >
+              <input
+                type="checkbox"
+                class="h-3.5 w-3.5 accent-indigo-500"
+                bind:checked={chmodRecursive}
+              />
+              <span>{t($lang, "file.chmodRecursive")}</span>
+            </label>
+          {/if}
+
+          <div class="mt-3 flex justify-end">
+            <button
+              type="button"
+              disabled={!octalValid}
+              class="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-indigo-500 disabled:opacity-40"
+              onclick={applyChmod}
+            >
+              {t($lang, "file.chmodApply")}
+            </button>
+          </div>
+        </div>
       {/if}
 
       <div class="mt-5 flex justify-end">

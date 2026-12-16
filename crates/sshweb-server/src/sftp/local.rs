@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 
 use super::MAX_LIST_ENTRIES;
-use crate::web::protocol::{SftpEntry, SftpPropsInfo};
+use crate::web::protocol::{SftpEntry, SftpPropsInfo, SftpSearchHit};
 
 /// List the **directory names** inside a local directory, for the file
 /// manager's path-bar autocomplete.
@@ -360,6 +360,174 @@ pub fn props_local(paths: &[String]) -> Result<SftpPropsInfo> {
         }
     }
     Ok(info)
+}
+
+/// Maximum tail read size (512 KiB) so tailing a multi-GB log stays instant.
+pub const MAX_TAIL_BYTES: u32 = 512 * 1024;
+/// Maximum search hits returned per `SftpSearch`.
+const MAX_SEARCH_HITS: usize = 200;
+/// Maximum file size scanned during content grep (2 MiB).
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum entries visited during a single local search.
+const MAX_SEARCH_VISITED: u64 = 100_000;
+
+/// Change Unix permission bits (`mode & 0o7777`) on a local file or directory
+/// (optionally recursively, skipping symlinks and capping depth at 32).
+#[cfg(unix)]
+pub fn chmod_local(path: &str, mode: u32, recursive: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let perm_bits = mode & 0o7777;
+    let target = resolve_entry(path);
+    if !recursive {
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perm_bits))
+            .with_context(|| format!("cannot chmod {}", target.display()))?;
+        return Ok(());
+    }
+    walk_local(&target, 0, &mut |entry_path, _meta| {
+        std::fs::set_permissions(entry_path, std::fs::Permissions::from_mode(perm_bits))
+            .with_context(|| format!("cannot chmod {}", entry_path.display()))
+    })
+}
+
+#[cfg(not(unix))]
+pub fn chmod_local(_path: &str, _mode: u32, _recursive: bool) -> Result<()> {
+    anyhow::bail!("chmod is only supported on Unix")
+}
+
+/// Read the last `max_bytes` (clamped to [`MAX_TAIL_BYTES`]) of a local file
+/// without reading the whole file into memory. Returns `(bytes, file_size,
+/// truncated)`.
+pub fn tail_local(path: &str, max_bytes: u32) -> Result<(Bytes, u64, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let target = resolve_entry(path);
+    let mut file = std::fs::File::open(&target)
+        .with_context(|| format!("cannot open {}", target.display()))?;
+    let file_size = file.metadata()?.len();
+    let want = u64::from(max_bytes.clamp(1024, MAX_TAIL_BYTES));
+    let truncated = file_size > want;
+    let start = file_size.saturating_sub(want);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut buf = Vec::with_capacity(file_size.saturating_sub(start) as usize);
+    file.read_to_end(&mut buf)?;
+    Ok((Bytes::from(buf), file_size, truncated))
+}
+
+/// Recursively search filenames or file contents under a local directory.
+pub fn search_local(
+    root: &str,
+    query: &str,
+    content_mode: bool,
+    _regex_mode: bool,
+) -> Result<(Vec<SftpSearchHit>, bool)> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let needle_lower = needle.to_lowercase();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut hits = Vec::new();
+    let mut visited = 0u64;
+    let mut truncated = false;
+
+    fn visit(
+        dir: &Path,
+        depth: u32,
+        needle_lower: &str,
+        content_mode: bool,
+        deadline: Instant,
+        visited: &mut u64,
+        hits: &mut Vec<SftpSearchHit>,
+        truncated: &mut bool,
+    ) {
+        if depth > 16 || *truncated {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for item in rd {
+            if *visited >= MAX_SEARCH_VISITED
+                || hits.len() >= MAX_SEARCH_HITS
+                || Instant::now() >= deadline
+            {
+                *truncated = true;
+                return;
+            }
+            let Ok(entry) = item else { continue };
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            *visited += 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path_str = path.to_string_lossy().into_owned();
+            if !content_mode {
+                if name.to_lowercase().contains(needle_lower) {
+                    hits.push(SftpSearchHit {
+                        path: path_str.clone(),
+                        line: 0,
+                        text: if meta.is_dir() {
+                            "[dir]".into()
+                        } else {
+                            String::new()
+                        },
+                    });
+                }
+            } else if meta.is_file() && meta.len() <= MAX_GREP_FILE_BYTES {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    // Skip obvious binary files (NUL byte in first 4 KiB).
+                    let probe_len = bytes.len().min(4096);
+                    if !bytes[..probe_len].contains(&0) {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for (idx, line) in text.lines().enumerate() {
+                            if line.to_lowercase().contains(needle_lower) {
+                                let preview: String = line.trim().chars().take(180).collect();
+                                hits.push(SftpSearchHit {
+                                    path: path_str.clone(),
+                                    line: (idx + 1) as u32,
+                                    text: preview,
+                                });
+                                if hits.len() >= MAX_SEARCH_HITS {
+                                    *truncated = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if meta.is_dir() {
+                visit(
+                    &path,
+                    depth + 1,
+                    needle_lower,
+                    content_mode,
+                    deadline,
+                    visited,
+                    hits,
+                    truncated,
+                );
+            }
+        }
+    }
+
+    let root_path = resolve_entry(root);
+    visit(
+        &root_path,
+        0,
+        &needle_lower,
+        content_mode,
+        deadline,
+        &mut visited,
+        &mut hits,
+        &mut truncated,
+    );
+    Ok((hits, truncated))
 }
 
 #[cfg(test)]

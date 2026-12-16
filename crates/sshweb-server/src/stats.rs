@@ -39,12 +39,16 @@ impl Counters {
 }
 
 /// One computed sample of the local machine, ready to be published.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Sample {
     /// CPU usage percentage (0.0 to 100.0).
     pub cpu: f64,
     /// Memory usage percentage (0.0 to 100.0).
     pub memory: f64,
+    /// Root filesystem (`/`) disk usage percentage (0.0 to 100.0).
+    pub disk: f64,
+    /// Load average string (`"0.42 0.38 0.35"`), empty if unavailable.
+    pub load: String,
     /// Download (host receive) rate in bytes/second.
     pub down: f64,
     /// Upload (host transmit) rate in bytes/second.
@@ -104,7 +108,10 @@ impl SystemStats {
     /// so callers on the async runtime must wrap it in
     /// `tokio::task::spawn_blocking` (the `/api/stats` handler does).
     pub(crate) fn sample(&self) -> Sample {
-        self.sample_with(|| (Counters::read(), memory_usage()))
+        let mut s = self.sample_with(|| (Counters::read(), memory_usage()));
+        s.disk = disk_usage();
+        s.load = load_average();
+        s
     }
 
     /// [`Self::sample`] with an injectable counter source, so the update
@@ -126,6 +133,8 @@ impl SystemStats {
                 (cur.cpu_busy, cur.cpu_total),
             ),
             memory,
+            disk: 0.0,
+            load: String::new(),
             down,
             up,
             time: cur.time_ms / 1000,
@@ -243,6 +252,28 @@ fn memory_usage() -> f64 {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn disk_usage() -> f64 {
+    let Ok(st) = nix::sys::statvfs::statvfs("/") else {
+        return 0.0;
+    };
+    let total = st.blocks();
+    if total == 0 {
+        return 0.0;
+    }
+    let avail = st.blocks_available();
+    (total.saturating_sub(avail)) as f64 / total as f64 * 100.0
+}
+
+#[cfg(target_os = "linux")]
+fn load_average() -> String {
+    let Ok(text) = std::fs::read_to_string("/proc/loadavg") else {
+        return String::new();
+    };
+    let parts: Vec<&str> = text.split_whitespace().take(3).collect();
+    parts.join(" ")
+}
+
 #[cfg(not(target_os = "linux"))]
 fn cpu_counters() -> (u64, u64) {
     (0, 0)
@@ -258,6 +289,16 @@ fn memory_usage() -> f64 {
     0.0
 }
 
+#[cfg(not(target_os = "linux"))]
+fn disk_usage() -> f64 {
+    0.0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn load_average() -> String {
+    String::new()
+}
+
 // ---- Remote host statistics ----------------------------------------------
 
 /// Combined statistics for one host (local or remote), used by the nav bar
@@ -268,6 +309,12 @@ pub struct HostStats {
     pub cpu: f64,
     /// Memory usage percentage (0.0 to 100.0).
     pub memory: f64,
+    /// Root filesystem (`/`) disk usage percentage (0.0 to 100.0).
+    #[serde(default)]
+    pub disk: f64,
+    /// System load average (`1m 5m 15m`), empty when unavailable.
+    #[serde(default)]
+    pub load: String,
     /// Network download rate in bytes/second (host receive).
     pub down: f64,
     /// Network upload rate in bytes/second (host transmit).
@@ -297,6 +344,8 @@ pub struct RemoteStatsTracker {
     rx: u64,
     tx: u64,
     memory: f64,
+    disk: f64,
+    load: String,
     prev_cpu: Option<(u64, u64)>,
     prev_rx: u64,
     prev_tx: u64,
@@ -335,6 +384,20 @@ impl RemoteStatsTracker {
                 ) {
                     self.rx += rx;
                     self.tx += tx;
+                }
+            }
+            "DK" => {
+                if let Some(pct) = parts
+                    .next()
+                    .and_then(|x| x.trim_end_matches('%').parse::<f64>().ok())
+                {
+                    self.disk = pct.clamp(0.0, 100.0);
+                }
+            }
+            "LD" => {
+                let loads: Vec<&str> = parts.take(3).collect();
+                if !loads.is_empty() {
+                    self.load = loads.join(" ");
                 }
             }
             "TS" => {
@@ -383,6 +446,8 @@ impl RemoteStatsTracker {
         self.stats = HostStats {
             cpu,
             memory: self.memory,
+            disk: self.disk,
+            load: self.load.clone(),
             down,
             up,
             time,
@@ -410,8 +475,10 @@ FILENAME ~ /\/meminfo$/ && /^MemTotal:/ { mt=$2 }
 FILENAME ~ /\/meminfo$/ && /^MemAvailable:/ { printf "MM %d %d\n", mt, $2; has=1 }
 FILENAME ~ /\/meminfo$/ && /^MemFree:/ { free=$2 }
 FILENAME ~ /\/net\/dev$/ && /^ *[A-Za-z0-9_.-]+:/ && $1 != "lo:" && NF >= 10 { printf "NR %s %s\n", $2, $10 }
+FILENAME ~ /\/loadavg$/ { printf "LD %s %s %s\n", $1, $2, $3 }
 END { if (!has) printf "MM %d %d\n", mt, free; printf "TS %d\n", systime() }
-' /proc/stat /proc/meminfo /proc/net/dev 2>/dev/null
+' /proc/stat /proc/meminfo /proc/net/dev /proc/loadavg 2>/dev/null
+df -P / 2>/dev/null | awk 'NR==2 { printf "DK %s\n", $5 }'
 sleep 1
 done"#;
 

@@ -7,6 +7,7 @@ import { clearLegacyServers, readLegacyServers } from "./legacy";
 import { uuid } from "./uuid";
 import type {
   CommandSnippet,
+  DangerGuardConfig,
   WsJumpHost,
   WsProxyConfig,
   WsServerConfig,
@@ -25,6 +26,9 @@ export type ServerConfig = WsServerConfig & {
   macs: string[];
   authMethod: string;
   startupDir: string;
+  group: string;
+  env: string;
+  note: string;
   /** 目标机的架构与发行版(服务端探测,坑 109)。服务器列表用它显示 28px 发行版
    *  图标与架构标签;**服务端加密配置是唯一事实来源**,浏览器只是把它带回来。 */
   system: WsSystemInfo | null;
@@ -68,7 +72,45 @@ export type ServerSettings = {
   /** 命令片段（「命令片段」侧栏里保存的命令）。**全局共享**、不分服务器；
    *  服务端存在加密配置的 `snippets` 段里（`config.rs::CommandSnippet`）。 */
   snippets: CommandSnippet[];
+  /** Whether TOTP 2FA is enabled on the server (read-only flag; managed via `/api/totp/*`). */
+  totpEnabled: boolean;
+  /** High-risk terminal command guard rules (persisted in encrypted config). */
+  dangerGuard: DangerGuardConfig;
 };
+
+/** Built-in high-risk command patterns matching the Rust backend defaults. */
+export function defaultDangerPatterns(): string[] {
+  return [
+    String.raw`\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(/|\*|~|\.\.)`,
+    String.raw`\bmkfs(\.[a-z0-9]+)?\b`,
+    String.raw`\bdd\s+.*\bof=/dev/`,
+    String.raw`\b(reboot|shutdown|poweroff|halt|init\s+[06])\b`,
+    String.raw`\bdrop\s+(database|table|schema)\b`,
+    String.raw`\biptables\s+-F\b`,
+  ];
+}
+
+/** Default DangerGuardConfig matching the server defaults. */
+export function defaultDangerGuard(): DangerGuardConfig {
+  return {
+    enabled: true,
+    prodOnly: false,
+    patterns: defaultDangerPatterns(),
+  };
+}
+
+function normalizeDangerGuard(
+  raw?: Partial<DangerGuardConfig> | null,
+): DangerGuardConfig {
+  if (!raw) return defaultDangerGuard();
+  return {
+    enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
+    prodOnly: typeof raw.prodOnly === "boolean" ? raw.prodOnly : false,
+    patterns: Array.isArray(raw.patterns)
+      ? raw.patterns.filter((p): p is string => typeof p === "string")
+      : defaultDangerPatterns(),
+  };
+}
 
 /** A blank 「本机」设置，matching the server's own defaults. */
 export function defaultLocalSettings(): LocalSettings {
@@ -102,6 +144,8 @@ const serverStore = writable<ServerSettings>({
   servers: [],
   local: defaultLocalSettings(),
   snippets: [],
+  totpEnabled: false,
+  dangerGuard: defaultDangerGuard(),
 });
 
 /** Authenticated server configurations. No SSH secrets are persisted in the browser. */
@@ -113,6 +157,8 @@ export function resetServers(): void {
     servers: [],
     local: defaultLocalSettings(),
     snippets: [],
+    totpEnabled: false,
+    dangerGuard: defaultDangerGuard(),
   });
 }
 
@@ -130,6 +176,9 @@ function serverConfig(values: {
   macs?: string[];
   startup?: string;
   startupDir?: string;
+  group?: string;
+  env?: string;
+  note?: string;
   authMethod?: string | null;
   keyId?: string | null;
   socks5Tunnel?: WsSocks5Tunnel | null;
@@ -148,6 +197,9 @@ function serverConfig(values: {
     macs: values.macs ?? [],
     startup: values.startup ?? "",
     startupDir: values.startupDir ?? "",
+    group: typeof values.group === "string" ? values.group.trim() : "",
+    env: typeof values.env === "string" ? values.env.trim() : "",
+    note: typeof values.note === "string" ? values.note.trim() : "",
     authMethod: values.authMethod || "password",
     keyId: values.keyId ?? undefined,
     socks5Tunnel: values.socks5Tunnel ?? undefined,
@@ -258,6 +310,8 @@ type SettingsPayload = {
   servers?: Array<WsServerConfig & { id: string }>;
   local?: Parameters<typeof localSettings>[0];
   snippets?: CommandSnippet[];
+  totpEnabled?: boolean;
+  dangerGuard?: Partial<DangerGuardConfig> | null;
 };
 
 /** Normalize the settings payload from the API. Every section the store holds
@@ -279,6 +333,8 @@ function normalizeSettings(value: SettingsPayload): ServerSettings {
     servers: configs,
     local: localSettings(value.local),
     snippets,
+    totpEnabled: Boolean(value.totpEnabled),
+    dangerGuard: normalizeDangerGuard(value.dangerGuard),
   };
 }
 
@@ -405,6 +461,9 @@ export async function updateServer(
       macs: input.macs ?? existing.macs,
       startup: input.startup ?? existing.startup,
       startupDir: input.startupDir ?? existing.startupDir ?? "",
+      group: input.group ?? existing.group ?? "",
+      env: input.env ?? existing.env ?? "",
+      note: input.note ?? existing.note ?? "",
       authMethod: input.authMethod || existing.authMethod || "password",
       keyId: input.keyId ?? null,
       socks5Tunnel: input.socks5Tunnel,
@@ -498,6 +557,21 @@ export async function updateLocalSettings(local: LocalSettings): Promise<void> {
     next: { ...current, local },
     result: undefined,
   }));
+}
+
+/** Update the high-risk terminal command guard settings and persist. */
+export async function updateDangerGuard(
+  dangerGuard: DangerGuardConfig,
+): Promise<void> {
+  await mutate((current) => ({
+    next: { ...current, dangerGuard },
+    result: undefined,
+  }));
+}
+
+/** Update the local `totpEnabled` flag after toggling TOTP via `/api/totp/*`. */
+export function setTotpEnabledState(enabled: boolean): void {
+  serverStore.update((current) => ({ ...current, totpEnabled: enabled }));
 }
 
 /** Append a saved command snippet and persist it. The whole store goes back for

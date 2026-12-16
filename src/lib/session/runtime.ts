@@ -366,7 +366,11 @@ export function createSessionRuntime(env: RuntimeEnv) {
         env.onFileMessage(message);
         return;
       }
-      if (message.sftpProps) {
+      if (
+        message.sftpProps ||
+        message.sftpTailResult ||
+        message.sftpSearchResult
+      ) {
         env.onFileMessage(message);
         return;
       }

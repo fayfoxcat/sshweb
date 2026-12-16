@@ -51,10 +51,19 @@
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
   import type { IBuffer, IDecoration, IMarker, Terminal } from "sshx-xterm";
   import type { FitAddon } from "@xterm/addon-fit";
+  import {
+    ChevronDownIcon,
+    ChevronsUpIcon,
+    SearchIcon,
+    XIcon,
+  } from "$lib/icons";
 
   import themes, { isLightTheme } from "./themes";
   import { settings } from "$lib/settings";
   import { copyText, readClipboard } from "$lib/clipboard";
+  import { matchDangerCommand } from "$lib/danger";
+  import { lang, t } from "$lib/i18n";
+  import type { DangerGuardConfig } from "$lib/protocol";
   import { readDropPayload, type DropPayload } from "$lib/upload";
   import {
     COMMAND_TIME_GAP,
@@ -73,6 +82,8 @@
      *  emitted for Shift/Ctrl+Enter or Alt+Enter, which are the newline
      *  escapes, and not on the alternate screen (vim/less/claude). */
     submit: string;
+    /** A high-risk command matched `dangerGuard` before Enter was sent. */
+    dangerCommand: { command: string; pattern: string };
   }>();
 
   interface Props {
@@ -83,6 +94,14 @@
       data: string,
     ) => void; /** Whether this terminal is the visible tab. */
     active: boolean;
+    /** Whether this terminal belongs to a `prod`-tagged server. */
+    isProd?: boolean;
+    /** Current high-risk command guard configuration. */
+    dangerGuard?: DangerGuardConfig;
+    /** Tab title used when naming exported `.log` / `.cast` files. */
+    title?: string;
+    /** Notifies the parent when asciinema `.cast` recording toggles. */
+    onRecordingChange?: (recording: boolean) => void;
   }
 
   let {
@@ -90,6 +109,10 @@
     cols,
     write = $bindable<(data: string) => void>(),
     active,
+    isProd = false,
+    dangerGuard,
+    title = "terminal",
+    onRecordingChange = () => {},
   }: Props = $props();
 
   /** Used to determine Cmd versus Ctrl keyboard shortcuts. */
@@ -220,6 +243,174 @@
     term?.focus();
   }
 
+  /** Re-measure and fit the terminal to its container (used by split pane). */
+  export function refit() {
+    void fit();
+  }
+
+  /** Confirm a previously intercepted high-risk command by sending CR. */
+  export function confirmDangerEnter() {
+    noteSubmit();
+    dispatch("data", new Uint8Array([0x0d]));
+    term?.focus();
+  }
+
+  // ---- Zero-dep terminal buffer search (Ctrl+Shift+F) --------------------
+  type TermMatch = { line: number; col: number; len: number };
+  let searchOpen = $state(false);
+  let searchQuery = $state("");
+  let searchCase = $state(false);
+  let searchRegex = $state(false);
+  let searchInvalid = $state(false);
+  let searchMatches = $state<TermMatch[]>([]);
+  let searchIdx = $state(-1);
+  let searchInputEl = $state<HTMLInputElement>();
+
+  function recomputeSearch(jumpToLast = true) {
+    searchInvalid = false;
+    if (!term || !searchQuery) {
+      searchMatches = [];
+      searchIdx = -1;
+      term?.clearSelection();
+      return;
+    }
+    let re: RegExp;
+    try {
+      const flags = searchCase ? "g" : "gi";
+      const src = searchRegex
+        ? searchQuery
+        : searchQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      re = new RegExp(src, flags);
+    } catch {
+      searchInvalid = true;
+      searchMatches = [];
+      searchIdx = -1;
+      return;
+    }
+    const buf = term.buffer.active;
+    const found: TermMatch[] = [];
+    const MAX_MATCHES = 2000;
+    for (let i = 0; i < buf.length && found.length < MAX_MATCHES; i++) {
+      const lineText = buf.getLine(i)?.translateToString(true) ?? "";
+      if (!lineText) continue;
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(lineText)) !== null) {
+        if (m[0].length === 0) {
+          re.lastIndex++;
+          continue;
+        }
+        found.push({ line: i, col: m.index, len: m[0].length });
+        if (found.length >= MAX_MATCHES) break;
+      }
+    }
+    searchMatches = found;
+    if (found.length === 0) {
+      searchIdx = -1;
+      term.clearSelection();
+      return;
+    }
+    const idx = jumpToLast ? found.length - 1 : 0;
+    selectSearchMatch(idx);
+  }
+
+  function selectSearchMatch(idx: number) {
+    if (!term || searchMatches.length === 0) return;
+    const total = searchMatches.length;
+    const wrapped = ((idx % total) + total) % total;
+    searchIdx = wrapped;
+    const m = searchMatches[wrapped];
+    term.select(m.col, m.line, m.len);
+    term.scrollToLine(Math.max(0, m.line - Math.floor(term.rows / 3)));
+  }
+
+  export function toggleSearch() {
+    searchOpen = !searchOpen;
+    if (searchOpen) {
+      requestAnimationFrame(() => {
+        searchInputEl?.focus();
+        searchInputEl?.select();
+      });
+    } else {
+      term?.clearSelection();
+      term?.focus();
+    }
+  }
+
+  // ---- Export terminal scrollback log (.log) -----------------------------
+  function safeFileSlug(raw: string): string {
+    return (
+      raw
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "terminal"
+    );
+  }
+
+  export function exportLog() {
+    if (!term) return;
+    const buf = term.buffer.active;
+    const lines: string[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      lines.push(buf.getLine(i)?.translateToString(true) ?? "");
+    }
+    // Trim trailing blank screen lines.
+    while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    const blob = new Blob([lines.join("\n") + "\n"], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${safeFileSlug(title)}-${Date.now()}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // ---- Asciinema v2 (.cast) session recording ----------------------------
+  let recording = $state(false);
+  let castStartedAt = 0;
+  let castLines: string[] = [];
+
+  export function isRecording(): boolean {
+    return recording;
+  }
+
+  export function toggleRecording(): boolean {
+    if (!recording) {
+      castStartedAt = performance.now();
+      const header = {
+        version: 2,
+        width: term?.cols ?? cols,
+        height: term?.rows ?? rows,
+        timestamp: Math.floor(Date.now() / 1000),
+        title,
+      };
+      castLines = [JSON.stringify(header)];
+      recording = true;
+      onRecordingChange(true);
+      return true;
+    }
+    recording = false;
+    onRecordingChange(false);
+    const content = castLines.join("\n") + "\n";
+    castLines = [];
+    const blob = new Blob([content], {
+      type: "application/x-asciicast;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${safeFileSlug(title)}-${Date.now()}.cast`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return false;
+  }
+
   onMount(() => {
     const onResize = debounce(() => fit(), 150);
     window.addEventListener("resize", onResize);
@@ -293,6 +484,12 @@
   }
 
   write = (data: string) => {
+    if (recording && data.length > 0) {
+      const elapsed = Number(
+        ((performance.now() - castStartedAt) / 1000).toFixed(6),
+      );
+      castLines.push(JSON.stringify([elapsed, "o", data]));
+    }
     if (!term) {
       // Before the terminal is loaded, push data into a buffer.
       preloadBuffer.push(data);
@@ -634,6 +831,17 @@
         !event.altKey &&
         !event.isComposing
       ) {
+        if (term && term.buffer.active.type === "normal" && dangerGuard) {
+          const buf = term.buffer.active;
+          const rawLine = logicalLineAt(buf, buf.baseY + buf.cursorY);
+          const cmd = commandOnLine(rawLine) || rawLine.trim();
+          const matched = matchDangerCommand(cmd, dangerGuard, isProd);
+          if (matched) {
+            event.preventDefault();
+            dispatch("dangerCommand", { command: cmd, pattern: matched });
+            return false;
+          }
+        }
         noteSubmit();
       }
 
@@ -683,6 +891,14 @@
         }
         if (event.shiftKey) {
           if (event.key === "v" || event.key === "V") {
+            return false;
+          }
+          if (
+            event.type === "keydown" &&
+            (event.key === "f" || event.key === "F")
+          ) {
+            event.preventDefault();
+            toggleSearch();
             return false;
           }
         }
@@ -814,6 +1030,96 @@
     dispatch("dropfiles", { payload });
   }}
 >
+  {#if searchOpen}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="absolute right-3 top-2 z-30 flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900/95 px-2 py-1 text-xs shadow-xl backdrop-blur"
+      onkeydown={(e) => e.stopPropagation()}
+    >
+      <SearchIcon size="12" class="shrink-0 text-zinc-500" />
+      <input
+        bind:this={searchInputEl}
+        type="text"
+        bind:value={searchQuery}
+        oninput={() => recomputeSearch(true)}
+        onkeydown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            toggleSearch();
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (e.shiftKey) selectSearchMatch(searchIdx - 1);
+            else selectSearchMatch(searchIdx + 1);
+          }
+        }}
+        placeholder={t($lang, "xterm.searchPh")}
+        class="w-40 bg-transparent text-xs outline-none placeholder:text-zinc-600 {searchInvalid
+          ? 'text-red-400'
+          : 'text-zinc-100'}"
+      />
+      <span
+        class="min-w-[3.2rem] text-center font-mono text-[10px] text-zinc-400"
+      >
+        {searchMatches.length > 0
+          ? `${searchIdx + 1}/${searchMatches.length}`
+          : searchQuery
+            ? "0/0"
+            : ""}
+      </span>
+      <button
+        type="button"
+        class="rounded px-1 py-0.5 font-mono text-[10px] {searchCase
+          ? 'bg-indigo-600 text-white'
+          : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'}"
+        onclick={() => {
+          searchCase = !searchCase;
+          recomputeSearch(true);
+        }}
+        title="Aa"
+      >
+        Aa
+      </button>
+      <button
+        type="button"
+        class="rounded px-1 py-0.5 font-mono text-[10px] {searchRegex
+          ? 'bg-indigo-600 text-white'
+          : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'}"
+        onclick={() => {
+          searchRegex = !searchRegex;
+          recomputeSearch(true);
+        }}
+        title="Regex"
+      >
+        .*
+      </button>
+      <button
+        type="button"
+        class="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30"
+        disabled={searchMatches.length === 0}
+        onclick={() => selectSearchMatch(searchIdx - 1)}
+        title={t($lang, "xterm.searchPrev")}
+      >
+        <ChevronsUpIcon size="12" />
+      </button>
+      <button
+        type="button"
+        class="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30"
+        disabled={searchMatches.length === 0}
+        onclick={() => selectSearchMatch(searchIdx + 1)}
+        title={t($lang, "xterm.searchNext")}
+      >
+        <ChevronDownIcon size="12" />
+      </button>
+      <button
+        type="button"
+        class="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+        onclick={toggleSearch}
+        title={t($lang, "common.close")}
+      >
+        <XIcon size="12" />
+      </button>
+    </div>
+  {/if}
   {#if fileDragOver}
     <div
       class="pointer-events-none absolute inset-0 z-20 rounded-md border-2 border-dashed border-indigo-400/80 bg-indigo-500/10 transition-opacity duration-150"

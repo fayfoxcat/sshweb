@@ -17,7 +17,9 @@ use utils::Shutdown;
 use crate::state::ServerState;
 use crate::tls::PeerInfo;
 
+mod audit;
 mod config;
+mod forward;
 mod listen;
 mod proxy;
 mod runner;
@@ -29,6 +31,7 @@ mod stats;
 mod sysinfo;
 mod terminal;
 mod tls;
+mod totp;
 mod upgrade;
 mod utils;
 mod web;
@@ -39,8 +42,8 @@ mod web;
 /// encrypted-configuration data model and the SSH/wire types that model embeds
 /// (implementation modules are crate-private).
 pub use config::{
-    CommandSnippet, ConfigStore, KeyInfo, SaveSettingsRequest, ServerRow, ServerSettings, Status,
-    StoredKey, StoredServerConfig,
+    AuthSessionInfo, CommandSnippet, ConfigStore, DangerGuardConfig, KeyInfo, SaveSettingsRequest,
+    ServerRow, ServerSettings, Status, StoredKey, StoredServerConfig,
 };
 pub use state::RestartRequest;
 pub use sysinfo::SystemInfo;

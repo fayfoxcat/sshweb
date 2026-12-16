@@ -10,7 +10,9 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
+use crate::audit::AuditLog;
 use crate::config::ConfigStore;
+use crate::forward::ForwardRegistry;
 use crate::proxy::ProxyRegistry;
 use crate::session::Session;
 use crate::stats::SystemStats;
@@ -69,6 +71,12 @@ pub struct ServerState {
 
     /// SOCKS5 隧道注册表(每台服务器一个入站代理端口)。
     proxies: ProxyRegistry,
+
+    /// SSH 固定端口转发注册表(`-L` 本地转发 / `-R` 远程转发)。
+    forwards: ForwardRegistry,
+
+    /// 操作审计日志(内存环形缓冲 + JSONL 文件)。
+    audit: Arc<AuditLog>,
 
     /// 登录/改密端点按来源 IP 的失败限流(安全审查 M1)。
     auth_limiter: RateLimiter,
@@ -133,11 +141,11 @@ impl ServerState {
     /// Create an empty server state.
     pub fn new(options: ServerOptions) -> Result<Self> {
         let shell_command = options.shell.unwrap_or_else(default_shell);
-        let config = ConfigStore::new(
-            options
-                .config_path
-                .unwrap_or_else(ConfigStore::default_path),
-        )?;
+        let config_path = options
+            .config_path
+            .unwrap_or_else(ConfigStore::default_path);
+        let audit = Arc::new(AuditLog::for_config_path(&config_path));
+        let config = ConfigStore::new(config_path)?;
         Ok(Self {
             shell_command,
             store: DashMap::new(),
@@ -145,7 +153,9 @@ impl ServerState {
             config: Arc::clone(&config),
             session_ttl: Duration::from_secs(options.session_ttl.unwrap_or(SESSION_RECLAIM_SECS)),
             create_gate: Mutex::new(()),
-            proxies: ProxyRegistry::new(Some(config)),
+            proxies: ProxyRegistry::new(Some(Arc::clone(&config))),
+            forwards: ForwardRegistry::new(config),
+            audit,
             auth_limiter: RateLimiter::default(),
             upgrade_busy: AtomicBool::new(false),
             restart_request: Mutex::new(None),
@@ -171,6 +181,49 @@ impl ServerState {
     /// Returns the SOCKS5 tunnel registry.
     pub fn proxies(&self) -> &ProxyRegistry {
         &self.proxies
+    }
+
+    /// Returns the SSH fixed port forward registry (`-L` / `-R`).
+    pub fn forwards(&self) -> &ForwardRegistry {
+        &self.forwards
+    }
+
+    /// Returns the operation audit logger.
+    pub fn audit(&self) -> &Arc<AuditLog> {
+        &self.audit
+    }
+
+    /// Snapshot of all live terminal sessions for the Settings session manager.
+    pub fn list_terminal_sessions(&self) -> Vec<TerminalSessionInfo> {
+        let mut out: Vec<TerminalSessionInfo> = self
+            .store
+            .iter()
+            .map(|entry| {
+                let s = entry.value();
+                let shells = s
+                    .visible_shell_summary()
+                    .into_iter()
+                    .map(|(sid, target)| TerminalShellInfo { sid, target })
+                    .collect();
+                TerminalSessionInfo {
+                    name: s.name().to_string(),
+                    clients: s.client_count(),
+                    shells,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Force-terminate and remove a live terminal session by name.
+    pub fn kill_terminal_session(&self, name: &str) -> bool {
+        if let Some((_, session)) = self.store.remove(name) {
+            session.shutdown();
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the auth-failure rate limiter (login / change-password).
@@ -289,12 +342,36 @@ impl ServerState {
         for entry in &self.store {
             entry.value().shutdown();
         }
-        // Stop every SOCKS5 tunnel (closes their listeners + SSH connections).
+        // Stop every SOCKS5 tunnel and fixed port forward.
         let proxies = self.proxies.clone();
+        let forwards = self.forwards.clone();
         tokio::spawn(async move {
             proxies.shutdown_all().await;
+            forwards.shutdown_all().await;
         });
     }
+}
+
+/// Summary of one live terminal session (for the Settings session manager).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSessionInfo {
+    /// Stable session key (WS `/api/s/<name>`).
+    pub name: String,
+    /// Number of currently connected browser WebSocket clients.
+    pub clients: usize,
+    /// Visible terminal tabs inside this session.
+    pub shells: Vec<TerminalShellInfo>,
+}
+
+/// Summary of one visible shell inside a [`TerminalSessionInfo`].
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalShellInfo {
+    /// Shell id (`Sid`).
+    pub sid: u32,
+    /// Display target (`name (user@host:port)` or local label).
+    pub target: String,
 }
 
 /// The session table is full: [`MAX_SESSIONS`] live sessions already exist, so

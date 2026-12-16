@@ -1,0 +1,249 @@
+/**
+ * @file Typed HTTP client helpers for Ops & Governance endpoints:
+ * batch exec, health check, SSH `-L`/`-R` port forwards, audit log, active
+ * session management, TOTP 2FA, and encrypted config backup export/import.
+ *
+ * Every URL flows through `request()` or `withBase()` so reverse-proxy subpath
+ * deployments (`--base-path`, 已知坑 125) work out of the box.
+ */
+
+import { ApiError, parseError, request } from "./api";
+import { withBase } from "./base";
+
+// ---- Batch command execution -----------------------------------------------
+
+export type BatchExecItem = {
+  id: string;
+  name: string;
+  ok: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  durationMs: number;
+  error?: string;
+};
+
+export async function runBatchExec(
+  targets: string[],
+  command: string,
+  timeoutSecs = 20,
+): Promise<BatchExecItem[]> {
+  // Batch execution can take up to `timeoutSecs` plus SSH handshake time, so
+  // bypass the default 15s API timeout with a dedicated AbortController.
+  const ctrl = new AbortController();
+  const timer = setTimeout(
+    () => ctrl.abort(),
+    Math.max(30, timeoutSecs + 20) * 1000,
+  );
+  try {
+    const response = await fetch(withBase("/api/ops/batch-exec"), {
+      method: "POST",
+      credentials: "same-origin",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targets, command, timeoutSecs }),
+    });
+    if (!response.ok) {
+      throw new ApiError(await parseError(response));
+    }
+    return (await response.json()) as BatchExecItem[];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---- Batch health check ----------------------------------------------------
+
+export type HealthCheckItem = {
+  id: string;
+  name: string;
+  target: string;
+  ok: boolean;
+  latencyMs: number;
+  cpu: number | null;
+  memory: number | null;
+  disk: number | null;
+  load: string;
+  uptime: string;
+  error?: string;
+};
+
+export async function runHealthCheck(
+  targets: string[] = [],
+): Promise<HealthCheckItem[]> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 45000);
+  try {
+    const response = await fetch(withBase("/api/ops/health-check"), {
+      method: "POST",
+      credentials: "same-origin",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targets }),
+    });
+    if (!response.ok) {
+      throw new ApiError(await parseError(response));
+    }
+    return (await response.json()) as HealthCheckItem[];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---- SSH port forwarding (-L / -R) -----------------------------------------
+
+export type ForwardKind = "local" | "remote";
+
+export type ForwardStatus = {
+  id: string;
+  serverId: string;
+  serverName: string;
+  serverKey: string;
+  kind: ForwardKind;
+  localHost: string;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+};
+
+export type CreateForwardInput = {
+  serverId: string;
+  kind: ForwardKind;
+  localHost: string;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+};
+
+export async function listForwards(): Promise<ForwardStatus[]> {
+  return request<ForwardStatus[]>("/api/forwards");
+}
+
+export async function createForward(
+  input: CreateForwardInput,
+): Promise<ForwardStatus> {
+  return request<ForwardStatus>("/api/forwards", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteForward(id: string): Promise<void> {
+  await request<void>(`/api/forwards/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+// ---- Audit log -------------------------------------------------------------
+
+export type AuditEntry = {
+  id: number;
+  time: number;
+  ip: string;
+  action: string;
+  target: string;
+  detail: string;
+  ok: boolean;
+};
+
+export async function fetchAuditLog(limit = 200): Promise<AuditEntry[]> {
+  return request<AuditEntry[]>(`/api/audit?limit=${limit}`);
+}
+
+export function auditDownloadUrl(): string {
+  return withBase("/api/audit?download=1");
+}
+
+// ---- Active login & terminal sessions --------------------------------------
+
+export type AuthSessionInfo = {
+  id: string;
+  createdAt: number;
+  ip: string;
+  userAgent: string;
+  current: boolean;
+};
+
+export type TerminalShellInfo = {
+  sid: number;
+  target: string;
+};
+
+export type TerminalSessionInfo = {
+  name: string;
+  clients: number;
+  shells: TerminalShellInfo[];
+};
+
+export type SessionsOverview = {
+  authSessions: AuthSessionInfo[];
+  terminalSessions: TerminalSessionInfo[];
+};
+
+export async function fetchSessions(): Promise<SessionsOverview> {
+  return request<SessionsOverview>("/api/sessions");
+}
+
+export async function revokeAuthSession(id: string): Promise<void> {
+  await request<void>(`/api/sessions/auth/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function killTermSession(name: string): Promise<void> {
+  await request<void>(`/api/sessions/term/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+}
+
+// ---- TOTP 2FA --------------------------------------------------------------
+
+export type TotpSetupInfo = {
+  enabled: boolean;
+  secret: string;
+  otpauthUri: string;
+};
+
+export async function fetchTotpSetup(): Promise<TotpSetupInfo> {
+  return request<TotpSetupInfo>("/api/totp/setup");
+}
+
+export async function enableTotp(secret: string, code: string): Promise<void> {
+  await request<void>("/api/totp/enable", {
+    method: "POST",
+    body: JSON.stringify({ secret, code }),
+  });
+}
+
+export async function disableTotp(password: string): Promise<void> {
+  await request<void>("/api/totp/disable", {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+}
+
+// ---- Web encrypted config backup export / import ---------------------------
+
+export async function exportEncryptedConfig(password: string): Promise<Blob> {
+  const response = await fetch(withBase("/api/config/export-file"), {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  if (!response.ok) {
+    throw new ApiError(await parseError(response));
+  }
+  return response.blob();
+}
+
+export async function importEncryptedConfig(
+  password: string,
+  content: string,
+): Promise<void> {
+  await request<unknown>("/api/config/import-file", {
+    method: "POST",
+    body: JSON.stringify({ password, content }),
+  });
+}

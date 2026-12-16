@@ -29,6 +29,71 @@ pub struct ServerSettings {
     /// 与 `keys`/`host_keys` 同一个向后兼容约定:缺字段 = 空列表。
     #[serde(default)]
     pub snippets: Vec<CommandSnippet>,
+    /// Optional RFC 6238 TOTP Base32 secret (2FA). Never sent to the browser
+    /// after enrollment (`PublicSettings` only exposes `totp_enabled: bool`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<String>,
+    /// Danger-command guard rules (prompt before submitting destructive
+    /// commands).
+    #[serde(default)]
+    pub danger_guard: DangerGuardConfig,
+}
+
+/// Configuration for the terminal high-risk command guard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DangerGuardConfig {
+    /// Whether the guard is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// When true, only intercept on servers tagged `env == "prod"`.
+    #[serde(default)]
+    pub prod_only: bool,
+    /// Regular expressions matched against submitted commands.
+    #[serde(default = "default_danger_patterns")]
+    pub patterns: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Built-in high-risk command regexes guarded by default.
+pub fn default_danger_patterns() -> Vec<String> {
+    vec![
+        r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(/|\*|~|\.\.)".into(),
+        r"\bmkfs(\.[a-z0-9]+)?\b".into(),
+        r"\bdd\s+.*\bof=/dev/".into(),
+        r"\b(reboot|shutdown|poweroff|halt|init\s+[06])\b".into(),
+        r"(?i)\bdrop\s+(database|table|schema)\b".into(),
+        r"\biptables\s+-F\b".into(),
+    ]
+}
+
+impl Default for DangerGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prod_only: false,
+            patterns: default_danger_patterns(),
+        }
+    }
+}
+
+/// Active browser login session metadata for the Settings session manager.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSessionInfo {
+    /// Opaque session identifier (never the raw cookie token).
+    pub id: String,
+    /// Login Unix timestamp (seconds).
+    pub created_at: u64,
+    /// Client IP address recorded at login.
+    pub ip: String,
+    /// Truncated User-Agent string.
+    pub user_agent: String,
+    /// True if this session is the caller's own cookie.
+    pub current: bool,
 }
 
 /// 一条保存下来的命令片段:自动 id(前端生成 UUID,缺失时服务端补)+ 命令本身。
@@ -65,6 +130,10 @@ pub struct PublicSettings {
     pub local: LocalSettings,
     /// Saved command snippets.
     pub snippets: Vec<CommandSnippet>,
+    /// Whether TOTP two-factor authentication is currently enabled.
+    pub totp_enabled: bool,
+    /// High-risk command guard rules.
+    pub danger_guard: DangerGuardConfig,
 }
 
 impl From<&ServerSettings> for PublicSettings {
@@ -73,6 +142,8 @@ impl From<&ServerSettings> for PublicSettings {
             servers: settings.servers.clone(),
             local: settings.local.clone(),
             snippets: settings.snippets.clone(),
+            totp_enabled: settings.totp_secret.is_some(),
+            danger_guard: settings.danger_guard.clone(),
         }
     }
 }
@@ -95,6 +166,9 @@ pub struct SaveSettingsRequest {
     /// 命令片段;`None` = 不改动已存的值,`Some(vec![])` = **清空**。
     #[serde(default)]
     pub snippets: Option<Vec<CommandSnippet>>,
+    /// 高危命令防护规则;`None` = 不改动已存的值。
+    #[serde(default)]
+    pub danger_guard: Option<DangerGuardConfig>,
 }
 
 /// A persisted SSH keypair (Ed25519). The private key stays server-side inside

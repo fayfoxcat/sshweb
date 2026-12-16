@@ -15,7 +15,7 @@ use openssh_sftp_client::{file::File, fs::Fs, Sftp};
 
 use super::pool::{with_remote, SftpPool};
 use super::MAX_LIST_ENTRIES;
-use crate::web::protocol::{ServerConfig, SftpEntry, SftpPropsInfo};
+use crate::web::protocol::{ServerConfig, SftpEntry, SftpPropsInfo, SftpSearchHit};
 
 /// Combine the permission bits and the file-type bits of a [`MetaData`] into
 /// the `mode` field of an [`SftpEntry`] (which includes the type part, like
@@ -992,4 +992,205 @@ pub async fn props_remote(
         }
     }
     Ok(info)
+}
+
+/// Change Unix permissions on a remote path via SFTP `set_permissions`
+/// (optionally recursively, skipping symlinks and capping depth at 32).
+pub async fn chmod_remote(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    path: &str,
+    mode: u32,
+    recursive: bool,
+) -> Result<()> {
+    let perm_bits = mode & 0o7777;
+    with_remote(pool, server, "SFTP chmod failed", |sftp| async move {
+        let perms = openssh_sftp_client::metadata::Permissions::from((perm_bits & 0o7777) as u16);
+        let result: Result<()> = async {
+            if !recursive {
+                let target = resolve_entry(&sftp, path).await?;
+                let mut fs = sftp.fs();
+                fs.set_permissions(&target, perms).await?;
+                return Ok(());
+            }
+            async fn chmod_tree(
+                client: &Sftp,
+                dir: &str,
+                perms: openssh_sftp_client::metadata::Permissions,
+                depth: u32,
+            ) -> Result<()> {
+                if depth > 32 {
+                    return Ok(());
+                }
+                let meta = {
+                    let mut fs = client.fs();
+                    fs.symlink_metadata(dir).await?
+                };
+                if meta.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                    return Ok(());
+                }
+                {
+                    let mut fs = client.fs();
+                    fs.set_permissions(dir, perms).await?;
+                }
+                if !meta.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    return Ok(());
+                }
+                let children = {
+                    let mut fs = client.fs();
+                    let d = fs.open_dir(dir).await?;
+                    let rd = d.read_dir();
+                    futures_util::pin_mut!(rd);
+                    let mut list = Vec::new();
+                    let base = dir.trim_end_matches('/');
+                    while let Some(item) = rd.next().await {
+                        let Ok(entry) = item else { continue };
+                        let name = name_of(&entry);
+                        if is_safe_child_name(&name) {
+                            list.push(format!("{base}/{name}"));
+                        }
+                    }
+                    list
+                };
+                for child in children {
+                    Box::pin(chmod_tree(client, &child, perms, depth + 1)).await?;
+                }
+                Ok(())
+            }
+            let target = resolve_entry(&sftp, path).await?;
+            chmod_tree(&sftp, &target.to_string_lossy(), perms, 0).await
+        }
+        .await;
+        result
+    })
+    .await
+}
+
+/// Read the last `max_bytes` (clamped to 512 KiB) of a remote file via SFTP
+/// without reading the entire file. Returns `(bytes, file_size, truncated)`.
+pub async fn tail_remote(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    path: &str,
+    max_bytes: u32,
+) -> Result<(Bytes, u64, bool)> {
+    use tokio::io::AsyncSeekExt;
+    let want = u64::from(max_bytes.clamp(1024, super::local::MAX_TAIL_BYTES));
+    with_remote(pool, server, "SFTP tail failed", |sftp| async move {
+        let result: Result<(Bytes, u64, bool)> = async {
+            let mut fs = sftp.fs();
+            let meta = fs.metadata(path).await?;
+            let file_size = meta.len().unwrap_or(0);
+            drop(fs);
+            let truncated = file_size > want;
+            let start = file_size.saturating_sub(want);
+            let remaining = file_size.saturating_sub(start);
+            if remaining == 0 {
+                return Ok((Bytes::new(), file_size, false));
+            }
+            let mut file = sftp.open(path).await?;
+            if start > 0 {
+                file.seek(std::io::SeekFrom::Start(start)).await?;
+            }
+            let mut out = Vec::with_capacity(remaining as usize);
+            let mut left = remaining;
+            while left > 0 {
+                let step = left.min(256 * 1024) as u32;
+                let Some(chunk) = file
+                    .read(step, bytes::BytesMut::with_capacity(step as usize))
+                    .await?
+                else {
+                    break;
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                out.extend_from_slice(&chunk);
+                left = left.saturating_sub(chunk.len() as u64);
+            }
+            let _ = file.close().await;
+            Ok((Bytes::from(out), file_size, truncated))
+        }
+        .await;
+        result
+    })
+    .await
+}
+
+/// Search filenames or file contents under a remote directory using a single
+/// read-only SSH `find` / `grep` command (much faster than walking thousands of
+/// remote files over SFTP). Capped at 200 hits and 15 s timeout.
+pub async fn search_remote(
+    server: &ServerConfig,
+    host_keys: Option<&crate::config::ConfigStore>,
+    root: &str,
+    query: &str,
+    content_mode: bool,
+    regex_mode: bool,
+) -> Result<(Vec<SftpSearchHit>, bool)> {
+    const MAX_HITS: usize = 200;
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let q_root = crate::utils::shell_quote(root);
+    let q_needle = crate::utils::shell_quote(needle);
+    let cmd = if content_mode {
+        let mode_flag = if regex_mode { "-E" } else { "-F" };
+        // `-I` skips binary files, `-n` prints line numbers, `-i` case-insensitive.
+        format!(
+            "LC_ALL=C grep -rnIiH {mode_flag} -m 50 -- '{q_needle}' '{q_root}' 2>/dev/null | head \
+             -n {}",
+            MAX_HITS + 1
+        )
+    } else if regex_mode {
+        format!(
+            "find '{q_root}' -maxdepth 12 -regextype posix-extended -iregex '.*{q_needle}.*' \
+             2>/dev/null | head -n {}",
+            MAX_HITS + 1
+        )
+    } else {
+        format!(
+            "find '{q_root}' -maxdepth 12 -iname '*{q_needle}*' 2>/dev/null | head -n {}",
+            MAX_HITS + 1
+        )
+    };
+    let handle = crate::ssh::connect(server, host_keys).await?;
+    let out = crate::ssh::exec_capture(&handle, &cmd, 128 * 1024, Duration::from_secs(15)).await?;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await;
+
+    let mut hits = Vec::new();
+    let mut truncated = out.truncated;
+    for line in out.stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if hits.len() >= MAX_HITS {
+            truncated = true;
+            break;
+        }
+        if content_mode {
+            // Format: `<path>:<line>:<text>`
+            if let Some((path, rest)) = line.split_once(':') {
+                if let Some((ln, text)) = rest.split_once(':') {
+                    let line_no = ln.parse::<u32>().unwrap_or(1);
+                    let preview: String = text.trim().chars().take(180).collect();
+                    hits.push(SftpSearchHit {
+                        path: path.to_string(),
+                        line: line_no,
+                        text: preview,
+                    });
+                }
+            }
+        } else {
+            hits.push(SftpSearchHit {
+                path: line.to_string(),
+                line: 0,
+                text: String::new(),
+            });
+        }
+    }
+    Ok((hits, truncated))
 }

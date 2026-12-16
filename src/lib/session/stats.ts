@@ -8,6 +8,8 @@ import type { WsServerConfig } from "../protocol";
 export type StatsData = {
   cpu: number;
   memory: number;
+  disk?: number;
+  load?: string;
   up: number;
   down: number;
   time: number;
@@ -94,6 +96,8 @@ export function createStatsPolling() {
         [activeId]: {
           cpu: data.cpu,
           memory: data.memory,
+          disk: typeof data.disk === "number" ? data.disk : undefined,
+          load: typeof data.load === "string" ? data.load : "",
           up: data.up,
           down: data.down,
           time: data.time,

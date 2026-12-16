@@ -44,15 +44,23 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> ByteStream for T {}
 pub struct SshHandler {
     expected: Option<String>,
     seen: Arc<Mutex<Option<String>>>,
+    /// Active `-R` remote-to-local port forward targets keyed by bound remote
+    /// port: `remote_port -> (local_host, local_port)`. Empty on normal SSH
+    /// connections.
+    remote_forwards: Arc<Mutex<std::collections::HashMap<u32, (String, u16)>>>,
 }
 
 impl SshHandler {
-    fn new(expected: Option<String>) -> (Self, Arc<Mutex<Option<String>>>) {
+    fn new(
+        expected: Option<String>,
+        remote_forwards: Arc<Mutex<std::collections::HashMap<u32, (String, u16)>>>,
+    ) -> (Self, Arc<Mutex<Option<String>>>) {
         let seen = Arc::new(Mutex::new(None));
         (
             Self {
                 expected,
                 seen: Arc::clone(&seen),
+                remote_forwards,
             },
             seen,
         )
@@ -137,6 +145,38 @@ impl client::Handler for SshHandler {
             Some(expected) => expected == &fp,
             None => true, // first connect: accept, caller records after auth
         })
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self.remote_forwards.lock().get(&connected_port).cloned();
+        let Some((local_host, local_port)) = target else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let Ok(mut tcp) =
+                tokio::net::TcpStream::connect((local_host.as_str(), local_port)).await
+            else {
+                let _ = channel.close().await;
+                return;
+            };
+            let _ = tcp.set_nodelay(true);
+            let mut stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+        });
+        Ok(())
     }
 }
 
@@ -223,7 +263,100 @@ pub async fn connect(
     server: &ServerConfig,
     host_keys: Option<&ConfigStore>,
 ) -> Result<client::Handle<SshHandler>> {
-    with_connect_timeout(connect_inner(server, host_keys)).await
+    connect_with_forwards(
+        server,
+        host_keys,
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+    )
+    .await
+}
+
+/// Same as [`connect`], attaching a shared remote-to-local (`-R`) forward table
+/// to the [`SshHandler`] so incoming `forwarded-tcpip` channels are bridged.
+pub async fn connect_with_forwards(
+    server: &ServerConfig,
+    host_keys: Option<&ConfigStore>,
+    remote_forwards: Arc<Mutex<std::collections::HashMap<u32, (String, u16)>>>,
+) -> Result<client::Handle<SshHandler>> {
+    with_connect_timeout(connect_inner(server, host_keys, remote_forwards)).await
+}
+
+/// Captured result of running a single bounded command over an SSH exec
+/// channel.
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    /// Exit status code (None if the remote closed without sending
+    /// `exit-status`).
+    pub exit_code: Option<u32>,
+    /// Captured stdout (UTF-8 lossy, capped at `max_bytes`).
+    pub stdout: String,
+    /// Captured stderr (UTF-8 lossy, capped at `max_bytes`).
+    pub stderr: String,
+    /// True if either stream hit `max_bytes`.
+    pub truncated: bool,
+}
+
+/// Execute `command` on an existing SSH `handle` with hard wall-clock and
+/// output byte limits (known pit 124).
+pub async fn exec_capture(
+    handle: &client::Handle<SshHandler>,
+    command: &str,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<ExecOutput> {
+    tokio::time::timeout(timeout, async {
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| anyhow!("打开 exec 通道失败: {e}"))?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| anyhow!("执行命令失败: {e}"))?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_code = None;
+        let mut truncated = false;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    if stdout.len() < max_bytes {
+                        let take = (max_bytes - stdout.len()).min(data.len());
+                        stdout.extend_from_slice(&data[..take]);
+                        if take < data.len() {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                    if stderr.len() < max_bytes {
+                        let take = (max_bytes - stderr.len()).min(data.len());
+                        stderr.extend_from_slice(&data[..take]);
+                        if take < data.len() {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(ExecOutput {
+            exit_code,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            truncated,
+        })
+    })
+    .await
+    .map_err(|_| anyhow!("命令执行超时（{}s）", timeout.as_secs()))?
 }
 
 /// Apply [`SSH_CONNECT_TIMEOUT`] to the establishment future.
@@ -251,11 +384,12 @@ where
 async fn connect_inner(
     server: &ServerConfig,
     host_keys: Option<&ConfigStore>,
+    remote_forwards: Arc<Mutex<std::collections::HashMap<u32, (String, u16)>>>,
 ) -> Result<client::Handle<SshHandler>> {
     let config = Arc::new(make_config(server));
     let target = server.target_key();
     let expected = host_keys.and_then(|c| c.host_key_for(&target));
-    let (handler, seen) = SshHandler::new(expected.clone());
+    let (handler, seen) = SshHandler::new(expected.clone(), remote_forwards);
     tracing::debug!(
         proxy = server.proxy.is_some(),
         jumps = server.hosts.len(),
@@ -454,7 +588,8 @@ async fn ssh_connect_host(
     transport: Option<Box<dyn ByteStream>>,
 ) -> Result<client::Handle<SshHandler>> {
     let config = Arc::new(client::Config::default());
-    let (handler, _seen) = SshHandler::new(None);
+    let (handler, _seen) =
+        SshHandler::new(None, Arc::new(Mutex::new(std::collections::HashMap::new())));
     let mut handle = match transport {
         Some(stream) => client::connect_stream(config, stream, handler)
             .await

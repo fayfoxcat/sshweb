@@ -16,6 +16,9 @@
 
   let cpu = $derived(stats?.cpu ?? 0);
   let memory = $derived(stats?.memory ?? 0);
+  let disk = $derived(stats?.disk);
+  let load = $derived(stats?.load ?? "");
+  let load1m = $derived(load ? load.split(/\s+/)[0] : "-");
   let up = $derived(stats?.up ?? 0);
   let down = $derived(stats?.down ?? 0);
   let time = $derived(stats?.time ?? 0);
@@ -40,6 +43,24 @@
       <span class="label">{t($lang, "stats.mem")}:</span>
       <span class="value">{memory.toFixed(0)}</span>
       <span class="unit">%</span>
+    </div>
+  </div>
+
+  <!-- Disk / Load average (two lines, hidden on very narrow screens) -->
+  <div
+    class="hidden w-[4.75rem] flex-col items-start justify-center gap-[3px] leading-tight whitespace-nowrap xl:flex"
+    title={load
+      ? `${t($lang, "stats.load")}: ${load}`
+      : t($lang, "stats.diskLoad")}
+  >
+    <div class="font-mono text-[10px] text-zinc-300">
+      <span class="label">{t($lang, "stats.disk")}:</span>
+      <span class="value">{disk !== undefined ? disk.toFixed(0) : "-"}</span>
+      <span class="unit">{disk !== undefined ? "%" : ""}</span>
+    </div>
+    <div class="font-mono text-[10px] text-zinc-300">
+      <span class="label">{t($lang, "stats.load")}:</span>
+      <span class="inline-block w-9 text-right text-zinc-300">{load1m}</span>
     </div>
   </div>
 

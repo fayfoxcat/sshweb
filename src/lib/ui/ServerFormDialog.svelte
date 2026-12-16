@@ -9,6 +9,7 @@
     effectivePassword,
     joinProxy,
     joinSocks5Tunnel,
+    servers,
     setServerSystem,
     splitProxy,
     splitSocks5Tunnel,
@@ -146,10 +147,21 @@
       macs: [...MAC_ALGORITHMS],
       startup: "",
       startupDir: "",
+      group: "",
+      env: "",
+      note: "",
       authMethod: "password",
       keyId: "",
     };
   }
+
+  let existingGroups = $derived(
+    [
+      ...new Set(
+        $servers.servers.map((s) => s.group.trim()).filter((g) => g.length > 0),
+      ),
+    ].sort(),
+  );
 
   let form = $state<ServerForm & Record<string, any>>(blankForm());
   let macMenuOpen = $state(false);
@@ -184,6 +196,9 @@
               : [...MAC_ALGORITHMS],
           startup: editing.startup ?? "",
           startupDir: editing.startupDir ?? "",
+          group: editing.group ?? "",
+          env: editing.env ?? "",
+          note: editing.note ?? "",
           authMethod: (editing.authMethod as "password" | "key") || "password",
           keyId: editing.keyId ?? "",
         };
@@ -224,6 +239,9 @@
       macs: form.macs,
       startup: form.startup,
       startupDir: form.startupDir,
+      group: form.group,
+      env: form.env,
+      note: form.note,
       authMethod: form.authMethod,
       keyId: form.keyId,
     };
@@ -484,6 +502,42 @@
           {/if}
         </div>
       {/if}
+
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <label class="field">
+          <span>{t($lang, "servers.labelGroup")}</span>
+          <input
+            class="input-base"
+            type="text"
+            list="sshweb-server-groups"
+            bind:value={form.group}
+            placeholder={t($lang, "servers.phGroup")}
+          />
+          <datalist id="sshweb-server-groups">
+            {#each existingGroups as g}
+              <option value={g}></option>
+            {/each}
+          </datalist>
+        </label>
+        <label class="field">
+          <span>{t($lang, "servers.labelEnv")}</span>
+          <select class="input-base" bind:value={form.env}>
+            <option value="">{t($lang, "servers.envNone")}</option>
+            <option value="prod">{t($lang, "servers.envProd")}</option>
+            <option value="staging">{t($lang, "servers.envStaging")}</option>
+            <option value="dev">{t($lang, "servers.envDev")}</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>{t($lang, "servers.labelNote")}</span>
+          <input
+            class="input-base"
+            type="text"
+            bind:value={form.note}
+            placeholder={t($lang, "servers.phNote")}
+          />
+        </label>
+      </div>
     </div>
 
     <div class="section">

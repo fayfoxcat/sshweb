@@ -33,6 +33,22 @@ export type WsSftpProps = {
   mode: number;
 };
 
+/** One hit returned by server-side recursive SFTP search (`sftpSearchResult`). */
+export type WsSftpSearchHit = {
+  path: string;
+  /** 1-based line number (`0` for filename-only matches). */
+  line: number;
+  /** Trimmed matching line preview (empty for filename-only matches). */
+  text: string;
+};
+
+/** Configuration for the terminal high-risk command guard. */
+export type DangerGuardConfig = {
+  enabled: boolean;
+  prodOnly: boolean;
+  patterns: string[];
+};
+
 /** Server message type, see the Rust version. */
 export type WsServer = {
   hello?: string;
@@ -107,6 +123,10 @@ export type WsServer = {
   /** Reply to a `sftpProps`: `[sid, reqId, info]` with recursive counts, total
    *  byte size, and single-target timestamps/mode. */
   sftpProps?: [Sid, number, WsSftpProps];
+  /** Reply to a `sftpTail`: `[sid, reqId, path, bytes, fileSize, truncated]`. */
+  sftpTailResult?: [Sid, number, string, Uint8Array, number, boolean];
+  /** Reply to a `sftpSearch`: `[sid, reqId, hits, truncated]`. */
+  sftpSearchResult?: [Sid, number, WsSftpSearchHit[], boolean];
   error?: string;
 };
 
@@ -169,6 +189,12 @@ export type WsServerConfig = {
    *  留空或 `~` = SSH 用户主目录;支持绝对路径或相对路径(相对路径以该用户
    *  主目录为基准,如 `project` 即主目录下的 `project`)。 */
   startupDir?: string;
+  /** Optional server group label for sidebar folding and batch selection. */
+  group?: string;
+  /** Optional environment tag: `""` | `"prod"` | `"staging"` | `"dev"`. */
+  env?: string;
+  /** Optional free-form operator note displayed in the server list. */
+  note?: string;
   /** Authentication method: "password" (default) or "key". Serialized by the
    *  server as `Option<String>` with `#[serde(default)]` and **no**
    *  `skip_serializing_if`, so the field is always on the wire and may be
@@ -249,6 +275,13 @@ export type WsClient = {
   /** Compute properties (recursive counts, total size, metadata) for one or
    *  more paths in a shell; `number` is an opaque request id echoed back. */
   sftpProps?: [Sid, number, string[]];
+  /** Change Unix permissions on a path: `[sid, path, mode, recursive]`. */
+  sftpChmod?: [Sid, string, number, boolean];
+  /** Read the tail of a file for live viewing: `[sid, reqId, path, maxBytes]`. */
+  sftpTail?: [Sid, number, string, number];
+  /** Recursively search files or contents under root:
+   *  `[sid, reqId, root, query, contentMode, regexMode]`. */
+  sftpSearch?: [Sid, number, string, string, boolean, boolean];
 };
 
 /** A command saved in the 「命令片段」 sidebar, stored server-side in the

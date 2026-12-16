@@ -89,3 +89,40 @@ export function matchesQuery(text: string, query: string): boolean {
   if (!needle) return true;
   return text.toLowerCase().includes(needle);
 }
+
+/** One template placeholder parsed from a command snippet (`{{name}}` or
+ *  `{{name:default}}`). */
+export type SnippetVar = {
+  name: string;
+  defaultValue: string;
+};
+
+const SNIPPET_VAR_RE =
+  /\{\{\s*([a-zA-Z0-9_.\-\u4e00-\u9fa5]+)(?::([^}]*))?\s*\}\}/g;
+
+/** Extract unique `{{var}}` / `{{var:default}}` placeholders in appearance
+ *  order. Returns an empty array for plain commands with no placeholders. */
+export function parseSnippetVars(command: string): SnippetVar[] {
+  const seen = new Map<string, SnippetVar>();
+  let m: RegExpExecArray | null;
+  SNIPPET_VAR_RE.lastIndex = 0;
+  while ((m = SNIPPET_VAR_RE.exec(command)) !== null) {
+    const name = m[1];
+    const def = m[2] ?? "";
+    if (!seen.has(name)) {
+      seen.set(name, { name, defaultValue: def });
+    }
+  }
+  return Array.from(seen.values());
+}
+
+/** Substitute `{{var}}` / `{{var:default}}` placeholders using `values`. */
+export function renderSnippetTemplate(
+  command: string,
+  values: Record<string, string>,
+): string {
+  return command.replace(SNIPPET_VAR_RE, (_, name: string, def?: string) => {
+    const v = values[name];
+    return v !== undefined ? v : (def ?? "");
+  });
+}

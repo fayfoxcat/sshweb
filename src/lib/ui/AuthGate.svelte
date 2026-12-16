@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import type { Snippet } from "svelte";
 
+  import { ApiError } from "$lib/api";
   import {
     authStatus,
     changeAccessPassword,
@@ -19,8 +20,14 @@
   let ready = $state(false);
   let busy = $state(false);
   let password = $state("");
+  let totpCode = $state("");
+  let needTotp = $state(false);
   let confirmation = $state("");
   let error = $state("");
+
+  let showTotp = $derived(
+    $authStatus.setup && ($authStatus.totpRequired || needTotp),
+  );
 
   onMount(async () => {
     try {
@@ -33,20 +40,31 @@
     }
   });
 
-  /** Login (normal or setup-key) — single password/key field. */
+  /** Login (normal or setup-key) — password/key + optional 6-digit TOTP. */
   async function submitLogin() {
     if (!password) {
       error = t($lang, "auth.empty");
       return;
     }
+    if (showTotp && !totpCode.trim()) {
+      error = t($lang, "auth.totpRequired");
+      return;
+    }
     busy = true;
     error = "";
     try {
-      await login(password);
+      await login(password, showTotp ? totpCode : undefined);
       password = "";
+      totpCode = "";
+      needTotp = false;
       ready = true;
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : "error";
+      if (cause instanceof ApiError && cause.body?.totpRequired) {
+        needTotp = true;
+        error = t($lang, "auth.totpRequired");
+      } else {
+        error = cause instanceof Error ? cause.message : "error";
+      }
     } finally {
       busy = false;
     }
@@ -179,6 +197,20 @@
               bind:value={password}
             />
           </label>
+          {#if showTotp}
+            <label class="field">
+              <span>{t($lang, "auth.totpCode")}</span>
+              <input
+                class="input-auth font-mono tracking-[0.25em]"
+                type="text"
+                inputmode="numeric"
+                maxlength="8"
+                autocomplete="one-time-code"
+                placeholder="000000"
+                bind:value={totpCode}
+              />
+            </label>
+          {/if}
           {#if error}
             <p
               class="rounded-md border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm text-red-300"

@@ -10,7 +10,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{config_error_response, error_response, require_auth_any};
+use super::{
+    config_error_response, error_response, error_response_totp_required, require_auth_any,
+};
 use crate::tls::PeerInfo;
 use crate::ServerState;
 
@@ -22,6 +24,9 @@ pub(crate) struct AuthStatus {
     /// The session logged in with the one-time setup key and must set an
     /// access password before any other use.
     pending_change: bool,
+    /// Whether TOTP 2FA is currently known to be enabled (when the store is
+    /// already unlocked in memory).
+    totp_required: bool,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +38,9 @@ pub(crate) struct PasswordPayload {
     /// Current password, only used by the change-password endpoint.
     #[serde(default)]
     old_password: String,
+    /// Optional 6-digit TOTP code when 2FA is enabled.
+    #[serde(default)]
+    totp_code: String,
 }
 
 pub(crate) fn cookie_header(headers: &HeaderMap) -> Option<&str> {
@@ -71,6 +79,7 @@ pub(crate) async fn get_auth_status(
         setup: config.is_setup(),
         authenticated: config.is_authenticated(cookie_header(&headers)),
         pending_change: token.map(|t| config.is_pending_change(t)).unwrap_or(false),
+        totp_required: config.totp_enabled(),
     })
 }
 
@@ -86,23 +95,36 @@ pub(crate) async fn get_auth_status(
 pub(crate) async fn post_auth_login(
     ConnectInfo(addr): ConnectInfo<PeerInfo>,
     State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
     Json(payload): Json<PasswordPayload>,
 ) -> Response {
     let ip = addr.0.ip();
+    let ip_str = ip.to_string();
     if !state.auth_limiter().try_acquire(ip) {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试");
     }
     let config = state.config();
-    // Argon2 (tens to hundreds of ms of CPU plus 19 MiB) must not run on a
-    // runtime worker: it would stall every other request of this server.
     let password = payload.password;
+    let totp_code = payload.totp_code;
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let attempt = {
         let config = Arc::clone(&config);
-        tokio::task::spawn_blocking(move || config.login(&password)).await
+        let ip_for_meta = ip_str.clone();
+        tokio::task::spawn_blocking(move || {
+            config.login_with_meta(&password, Some(&totp_code), ip_for_meta, ua)
+        })
+        .await
     };
     match attempt {
         Ok(Ok(token)) => {
             state.auth_limiter().clear(ip);
+            state
+                .audit()
+                .record(&ip_str, "auth.login", "web", "登录成功", true);
             Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .header(
@@ -112,9 +134,18 @@ pub(crate) async fn post_auth_login(
                 .body(Body::empty())
                 .expect("valid auth response")
         }
-        Ok(Err(err)) => error_response(StatusCode::UNAUTHORIZED, err.to_string()),
-        // A panicked/cancelled blocking task: never report it as a wrong
-        // password (that would burn a legitimate login attempt).
+        Ok(Err(err)) if err.to_string() == "TOTP_REQUIRED" => {
+            // Password was valid — give back the rate-limit slot and ask the
+            // browser to prompt for the 6-digit TOTP code.
+            state.auth_limiter().clear(ip);
+            error_response_totp_required()
+        }
+        Ok(Err(err)) => {
+            state
+                .audit()
+                .record(&ip_str, "auth.login", "web", err.to_string(), false);
+            error_response(StatusCode::UNAUTHORIZED, err.to_string())
+        }
         Err(err) => {
             tracing::error!(?err, "login task failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "登录失败，请稍后重试")
@@ -159,6 +190,13 @@ pub(crate) async fn post_auth_change_password(
     match attempt {
         Ok(Ok(())) => {
             state.auth_limiter().clear(ip);
+            state.audit().record(
+                ip.to_string(),
+                "auth.password",
+                "web",
+                "修改访问密码成功",
+                true,
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, err.to_string()),

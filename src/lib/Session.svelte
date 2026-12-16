@@ -3,11 +3,18 @@
   import { flip } from "svelte/animate";
   import { cubicOut } from "svelte/easing";
   import {
+    CircleIcon,
+    Columns2Icon,
+    DownloadIcon,
     FolderIcon,
     PlusIcon,
+    RadioIcon,
     ScrollTextIcon,
+    SearchIcon,
     ServerIcon,
     SettingsIcon,
+    ShieldAlertIcon,
+    SquareIcon,
   } from "$lib/icons";
 
   import { get } from "svelte/store";
@@ -65,6 +72,7 @@
   import Servers from "./ui/Servers.svelte";
   import ServerStats from "./ui/ServerStats.svelte";
   import Settings from "./ui/Settings.svelte";
+  import ConfirmDialog from "./ui/ConfirmDialog.svelte";
 
   const decoders = createShellDecoders();
 
@@ -251,10 +259,17 @@
     srocket.send({ sftpRead: [sid, path] });
   }
 
-  function openEditorByPath(filePath: string, sid: number) {
+  function openEditorByPath(filePath: string, sid: number, line?: number) {
     if (!srocket) return;
+    const key = editorKey(sid, filePath);
+    const alreadyOpen = openEditors.includes(key);
     editors.open(filePath, sid);
-    sendRead(sid, filePath);
+    if (!alreadyOpen) {
+      sendRead(sid, filePath);
+    }
+    if (line && line > 0) {
+      void tick().then(() => editorRefs[key]?.jumpToLine(line));
+    }
   }
 
   function reloadEditor(key: string) {
@@ -718,11 +733,101 @@
 
   function handleInput(shellId: number, data: Uint8Array) {
     rt.send({ data: [shellId, data] });
+    if (broadcastMode && broadcastTargets.has(shellId)) {
+      const openIds = new Set(shells.map(([sid]) => sid));
+      for (const targetSid of broadcastTargets) {
+        if (targetSid !== shellId && openIds.has(targetSid)) {
+          rt.send({ data: [targetSid, data] });
+        }
+      }
+    }
   }
 
   function handleResize(shellId: number, rows: number, cols: number) {
-    if (shellId !== activeId) return;
+    if (shellId !== activeId && shellId !== effectiveSplitId) return;
     rt.send({ resize: [shellId, { rows, cols }] });
+  }
+
+  // ---- Split pane, Broadcast input, Recording, Danger guard, Prod env ----
+  let splitShellId = $state<number | null>(null);
+  let broadcastMode = $state(false);
+  let broadcastTargets = $state<Set<number>>(new Set());
+  let recordingShells = $state<Record<number, boolean>>({});
+  let dangerPrompt = $state<{
+    sid: number;
+    command: string;
+    pattern: string;
+  } | null>(null);
+
+  let effectiveSplitId = $derived.by(() => {
+    if (splitShellId === null) return null;
+    if (splitShellId === activeId) return null;
+    return shells.some(([sid]) => sid === splitShellId) ? splitShellId : null;
+  });
+
+  function toggleSplitPane() {
+    if (effectiveSplitId !== null) {
+      splitShellId = null;
+      requestAnimationFrame(() => termRefs[activeId]?.refit());
+      return;
+    }
+    const other = shells.find(([sid]) => sid !== activeId);
+    if (!other) {
+      makeToast({ kind: "info", message: t($lang, "session.splitNeedTwo") });
+      return;
+    }
+    splitShellId = other[0];
+    requestAnimationFrame(() => {
+      termRefs[activeId]?.refit();
+      termRefs[other[0]]?.refit();
+    });
+  }
+
+  function toggleBroadcastMode() {
+    broadcastMode = !broadcastMode;
+    if (broadcastMode) {
+      broadcastTargets = new Set(shells.map(([sid]) => sid));
+    }
+  }
+
+  function toggleBroadcastTarget(sid: number) {
+    const next = new Set(broadcastTargets);
+    if (next.has(sid)) next.delete(sid);
+    else next.add(sid);
+    broadcastTargets = next;
+  }
+
+  function shellEnv(sid: number): string {
+    const cfg = shellServers[sid];
+    if (!cfg) return "";
+    if (cfg.env) return cfg.env;
+    const key = serverTargetKey(cfg);
+    const saved = $servers.servers.find((s) => serverTargetKey(s) === key);
+    return saved?.env ?? "";
+  }
+
+  let activeIsProd = $derived(activeId >= 0 && shellEnv(activeId) === "prod");
+  let activeRecording = $derived(
+    activeId >= 0 && Boolean(recordingShells[activeId]),
+  );
+
+  function toggleActiveRecording() {
+    if (activeId < 0) return;
+    const started = termRefs[activeId]?.toggleRecording();
+    if (started !== undefined) {
+      makeToast({
+        kind: started ? "info" : "success",
+        message: started
+          ? t($lang, "session.castStarted")
+          : t($lang, "session.castSaved"),
+      });
+    }
+  }
+
+  function exportActiveLog() {
+    if (activeId < 0) return;
+    termRefs[activeId]?.exportLog();
+    makeToast({ kind: "success", message: t($lang, "session.logExported") });
   }
 
   // ---- Terminal drop-upload ----------------------------------------------
@@ -837,6 +942,7 @@
       }}
     >
       {#each displayShells as [shellId] (shellId)}
+        {@const tabEnv = shellEnv(shellId)}
         <div
           class="flex shrink-0"
           animate:flip={{ duration: 180, easing: cubicOut }}
@@ -861,6 +967,12 @@
             onActivate={() => rt.setActive(shellId)}
             onClose={() => handleClose(shellId)}
           >
+            {#if tabEnv === "prod"}
+              <span
+                class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+                title="PROD"
+              ></span>
+            {/if}
             <span class="truncate">{tabTitle(shellId)}</span>
           </Tab>
         </div>
@@ -875,7 +987,65 @@
       </button>
     </div>
 
-    <div class="ml-auto flex shrink-0 items-center gap-2 pr-1">
+    <div class="ml-auto flex shrink-0 items-center gap-1.5 pr-1">
+      {#if activeId >= 0 && shells.length > 0}
+        <div class="hidden items-center gap-0.5 md:flex">
+          <button
+            type="button"
+            class="flex h-6 w-6 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+            onclick={() => termRefs[activeId]?.toggleSearch()}
+            title={t($lang, "session.toolSearch")}
+          >
+            <SearchIcon size="14" />
+          </button>
+          <button
+            type="button"
+            class="flex h-6 w-6 items-center justify-center rounded transition-colors {activeRecording
+              ? 'bg-red-950/70 text-red-400 ring-1 ring-red-500/60'
+              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'}"
+            onclick={toggleActiveRecording}
+            title={activeRecording
+              ? t($lang, "session.toolRecordStop")
+              : t($lang, "session.toolRecordStart")}
+          >
+            {#if activeRecording}
+              <SquareIcon size="11" class="fill-current" />
+            {:else}
+              <CircleIcon size="13" />
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="flex h-6 w-6 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+            onclick={exportActiveLog}
+            title={t($lang, "session.toolExportLog")}
+          >
+            <DownloadIcon size="14" />
+          </button>
+          <button
+            type="button"
+            class="flex h-6 w-6 items-center justify-center rounded transition-colors {effectiveSplitId !==
+            null
+              ? 'bg-indigo-600/80 text-white'
+              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'}"
+            onclick={toggleSplitPane}
+            title={t($lang, "session.toolSplit")}
+          >
+            <Columns2Icon size="14" />
+          </button>
+          <button
+            type="button"
+            class="flex h-6 w-6 items-center justify-center rounded transition-colors {broadcastMode
+              ? 'bg-violet-600/80 text-white'
+              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'}"
+            onclick={toggleBroadcastMode}
+            title={t($lang, "session.toolBroadcast")}
+          >
+            <RadioIcon size="14" />
+          </button>
+        </div>
+        <div class="hidden h-4 border-l border-zinc-800 md:block"></div>
+      {/if}
       <ServerStats stats={$statsByShellStore[activeId] ?? null} />
       <!-- Connection light: green → yellow → orange → red by the round trip a
            keystroke actually travels (browser↔server + server↔SSH target), and
@@ -930,55 +1100,166 @@
       open={fileManagerOpen}
       {replaySettled}
       on:openEditor={(event) =>
-        openEditorByPath(event.detail.path, event.detail.sid)}
+        openEditorByPath(
+          event.detail.path,
+          event.detail.sid,
+          event.detail.line,
+        )}
       on:sshInDir={(event) => openShellInDir(event.detail)}
       on:locateActive={followActiveServer}
       on:followActive={followActiveServer}
     />
-    <div class="relative flex-1 overflow-hidden">
-      {#if exitReason !== null}
+    <div class="relative flex flex-1 flex-col overflow-hidden">
+      {#if activeIsProd}
         <div
-          class="absolute inset-0 flex items-center justify-center px-6 text-center text-red-400"
+          class="flex shrink-0 items-center gap-2 border-b border-red-800/70 bg-red-950/75 px-3 py-1 text-xs text-red-200"
         >
-          {exitReason}
+          <ShieldAlertIcon size="14" class="shrink-0 text-red-400" />
+          <span class="font-semibold uppercase tracking-wide">PROD</span>
+          <span class="truncate">{t($lang, "session.prodBanner")}</span>
         </div>
-      {:else if shells.length === 0}
+      {/if}
+      {#if broadcastMode && shells.length > 0}
         <div
-          class="absolute inset-0 flex flex-col items-center justify-center gap-4 text-zinc-400"
+          class="flex shrink-0 flex-wrap items-center gap-2 border-b border-violet-800/60 bg-violet-950/60 px-3 py-1 text-xs text-violet-200"
         >
-          <p>{t($lang, "session.noTerminal")}</p>
+          <RadioIcon size="13" class="shrink-0 text-violet-400" />
+          <span class="font-medium">{t($lang, "session.broadcastActive")}</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#each displayShells as [sid] (sid)}
+              <label
+                class="inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] {broadcastTargets.has(
+                  sid,
+                )
+                  ? 'border-violet-500/70 bg-violet-900/60 text-white'
+                  : 'border-zinc-700 bg-zinc-900/70 text-zinc-400'}"
+              >
+                <input
+                  type="checkbox"
+                  class="h-3 w-3 accent-violet-500"
+                  checked={broadcastTargets.has(sid)}
+                  onchange={() => toggleBroadcastTarget(sid)}
+                />
+                <span class="max-w-[110px] truncate">{tabTitle(sid)}</span>
+              </label>
+            {/each}
+          </div>
           <button
-            class="rounded-full bg-pink-700 px-6 py-2 font-medium text-white transition-colors hover:bg-pink-600 disabled:opacity-50"
-            onclick={createLocalTerminal}
-            disabled={!connected}
+            type="button"
+            class="ml-auto rounded bg-violet-800/70 px-2 py-0.5 text-[11px] text-violet-100 hover:bg-violet-700"
+            onclick={() => (broadcastMode = false)}
           >
-            {t($lang, "session.newTerminal")}
+            {t($lang, "common.close")}
           </button>
         </div>
-      {:else}
-        {#each shells as [shellId, winsize] (shellId)}
-          <div
-            class="absolute inset-0 p-3"
-            style:background={themeBg}
-            style:visibility={shellId === activeId ? "visible" : "hidden"}
-          >
-            <XTerm
-              bind:this={termRefs[shellId]}
-              rows={winsize.rows}
-              cols={winsize.cols}
-              active={shellId === activeId}
-              bind:write={writers[shellId]}
-              on:data={({ detail: data }) => handleInput(shellId, data)}
-              on:resize={({ detail }) =>
-                handleResize(shellId, detail.rows, detail.cols)}
-              on:dropfiles={({ detail }) =>
-                handleTerminalDrop(shellId, detail.payload)}
-              on:submit={({ detail: command }) =>
-                recordSessionCommand(shellId, command)}
-            />
-          </div>
-        {/each}
       {/if}
+      {#if effectiveSplitId !== null}
+        <div
+          class="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-3 py-1 text-[11px] text-zinc-400"
+        >
+          <span class="truncate">
+            {t($lang, "session.splitLeft")}:
+            <strong class="text-zinc-200">{tabTitle(activeId)}</strong>
+          </span>
+          <div class="flex items-center gap-2">
+            <span>{t($lang, "session.splitRight")}:</span>
+            <select
+              class="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[11px] text-zinc-200 outline-none"
+              value={effectiveSplitId}
+              onchange={(e) => {
+                splitShellId = Number(e.currentTarget.value);
+                requestAnimationFrame(() =>
+                  termRefs[splitShellId ?? -1]?.refit(),
+                );
+              }}
+            >
+              {#each displayShells.filter(([sid]) => sid !== activeId) as [sid] (sid)}
+                <option value={sid}>{tabTitle(sid)}</option>
+              {/each}
+            </select>
+            <button
+              type="button"
+              class="rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-700"
+              onclick={toggleSplitPane}
+            >
+              {t($lang, "session.splitExit")}
+            </button>
+          </div>
+        </div>
+      {/if}
+      <div class="relative flex-1 overflow-hidden">
+        {#if exitReason !== null}
+          <div
+            class="absolute inset-0 flex items-center justify-center px-6 text-center text-red-400"
+          >
+            {exitReason}
+          </div>
+        {:else if shells.length === 0}
+          <div
+            class="absolute inset-0 flex flex-col items-center justify-center gap-4 text-zinc-400"
+          >
+            <p>{t($lang, "session.noTerminal")}</p>
+            <button
+              class="rounded-full bg-pink-700 px-6 py-2 font-medium text-white transition-colors hover:bg-pink-600 disabled:opacity-50"
+              onclick={createLocalTerminal}
+              disabled={!connected}
+            >
+              {t($lang, "session.newTerminal")}
+            </button>
+          </div>
+        {:else}
+          {#each shells as [shellId, winsize] (shellId)}
+            {@const isPrimary = shellId === activeId}
+            {@const isSecondary =
+              effectiveSplitId !== null && shellId === effectiveSplitId}
+            {@const visible = isPrimary || isSecondary}
+            <div
+              class="absolute p-3 {isSecondary
+                ? 'border-l border-zinc-800'
+                : ''}"
+              style:top="0"
+              style:bottom="0"
+              style:left={effectiveSplitId !== null && isSecondary
+                ? "50%"
+                : "0"}
+              style:width={effectiveSplitId !== null && visible
+                ? "50%"
+                : "100%"}
+              style:background={themeBg}
+              style:visibility={visible ? "visible" : "hidden"}
+              style:z-index={visible ? 1 : 0}
+            >
+              <XTerm
+                bind:this={termRefs[shellId]}
+                rows={winsize.rows}
+                cols={winsize.cols}
+                active={isPrimary}
+                isProd={shellEnv(shellId) === "prod"}
+                dangerGuard={$servers.dangerGuard}
+                title={tabTitle(shellId)}
+                onRecordingChange={(rec) => {
+                  recordingShells = { ...recordingShells, [shellId]: rec };
+                }}
+                bind:write={writers[shellId]}
+                on:data={({ detail: data }) => handleInput(shellId, data)}
+                on:resize={({ detail }) =>
+                  handleResize(shellId, detail.rows, detail.cols)}
+                on:dropfiles={({ detail }) =>
+                  handleTerminalDrop(shellId, detail.payload)}
+                on:submit={({ detail: command }) =>
+                  recordSessionCommand(shellId, command)}
+                on:dangerCommand={({ detail }) => {
+                  dangerPrompt = {
+                    sid: shellId,
+                    command: detail.command,
+                    pattern: detail.pattern,
+                  };
+                }}
+              />
+            </div>
+          {/each}
+        {/if}
+      </div>
     </div>
   </div>
 
@@ -1053,4 +1334,24 @@
       onClose={() => closeEditor(key)}
     />
   {/each}
+  <ConfirmDialog
+    open={dangerPrompt !== null}
+    title={t($lang, "session.dangerTitle")}
+    message={dangerPrompt
+      ? t($lang, "session.dangerMsg", { cmd: dangerPrompt.command })
+      : ""}
+    danger
+    confirmText={t($lang, "session.dangerRunAnyway")}
+    on:confirm={() => {
+      if (dangerPrompt) {
+        termRefs[dangerPrompt.sid]?.confirmDangerEnter();
+      }
+      dangerPrompt = null;
+    }}
+    on:cancel={() => {
+      const sid = dangerPrompt?.sid;
+      dangerPrompt = null;
+      if (sid !== undefined) termRefs[sid]?.focus();
+    }}
+  />
 </main>

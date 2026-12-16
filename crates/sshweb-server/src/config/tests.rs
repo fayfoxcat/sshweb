@@ -81,6 +81,7 @@ fn saved_settings_are_immediately_visible_and_newest_wins() {
             servers: Vec::new(),
             local: Some(local),
             snippets: None,
+            danger_guard: None,
         };
         store.save_settings(Some(&cookie), request)
     };
@@ -306,6 +307,7 @@ fn save_settings_merges_snippets_like_a_local_section() {
                 servers: Vec::new(),
                 local: None,
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -332,6 +334,7 @@ fn save_settings_merges_snippets_like_a_local_section() {
                         command: "   ".into(),
                     },
                 ]),
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -349,6 +352,7 @@ fn save_settings_merges_snippets_like_a_local_section() {
                 servers: Vec::new(),
                 local: None,
                 snippets: Some(Vec::new()),
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -383,6 +387,7 @@ fn snippets_survive_a_restart() {
                     id: "x".into(),
                     command: "tail -f /var/log/syslog".into(),
                 }]),
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -433,6 +438,7 @@ fn save_settings_keeps_sections_the_payload_omits() {
                     socks5_tunnel: None,
                 }),
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -448,6 +454,7 @@ fn save_settings_keeps_sections_the_payload_omits() {
                 servers: Vec::new(),
                 local: None,
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -464,6 +471,7 @@ fn save_settings_keeps_sections_the_payload_omits() {
                 servers: Vec::new(),
                 local: Some(LocalSettings::default()),
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -480,6 +488,7 @@ fn save_settings_keeps_sections_the_payload_omits() {
                 servers: Vec::new(),
                 local: None,
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -536,6 +545,9 @@ fn save_settings_keeps_a_servers_probed_system_info() {
             macs: Vec::new(),
             startup: String::new(),
             startup_dir: String::new(),
+            group: String::new(),
+            env: String::new(),
+            note: String::new(),
             auth_method: None,
             key_id: None,
             private_key: None,
@@ -551,6 +563,7 @@ fn save_settings_keeps_a_servers_probed_system_info() {
                 servers: vec![row(None)],
                 local: None,
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -566,6 +579,7 @@ fn save_settings_keeps_a_servers_probed_system_info() {
                 servers: vec![row(None)],
                 local: None,
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -583,6 +597,7 @@ fn save_settings_keeps_a_servers_probed_system_info() {
                 servers: vec![row(Some(other.clone()))],
                 local: None,
                 snippets: None,
+                danger_guard: None,
             },
         )
         .unwrap();
@@ -633,4 +648,83 @@ fn public_settings_never_exposes_private_keys_and_logout_clears_pending() {
         !json.contains("PRIVATE KEY") && !json.contains("\"keys\""),
         "PublicSettings must never serialize stored SSH private keys"
     );
+}
+
+#[test]
+fn totp_enable_login_disable_and_danger_guard_merge() {
+    let scratch = Scratch::new("totp-danger");
+    let path = scratch.path();
+    let store = ConfigStore::new(path.clone()).unwrap();
+    let token = store.setup("123456", "123456").unwrap();
+    let cookie = format!("{COOKIE_NAME}={token}");
+
+    // Enable TOTP with a fresh secret and a valid code for now.
+    let secret = crate::totp::generate_secret();
+    let raw_key = crate::totp::base32_decode(&secret).unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = crate::totp::code_at(&raw_key, now_secs);
+    store
+        .enable_totp(Some(&cookie), &secret, &code)
+        .expect("enable totp");
+    assert!(store.totp_enabled());
+    let pub_json = serde_json::to_string(&PublicSettings::from(
+        &store.settings(Some(&cookie)).unwrap(),
+    ))
+    .unwrap();
+    assert!(
+        !pub_json.contains(&secret),
+        "PublicSettings must never expose totp_secret"
+    );
+
+    // Login without TOTP code must fail with TOTP_REQUIRED; login with valid code
+    // succeeds.
+    let err = store
+        .login_with_meta("123456", None, "127.0.0.1".into(), "test".into())
+        .unwrap_err();
+    assert!(err.to_string().contains("TOTP_REQUIRED"));
+    let _tok2 = store
+        .login_with_meta("123456", Some(&code), "127.0.0.1".into(), "test".into())
+        .expect("login with totp");
+
+    // Partial merge of danger_guard preserves it when omitted.
+    let custom_guard = DangerGuardConfig {
+        enabled: true,
+        prod_only: true,
+        patterns: vec![r"\brm\s+-rf\b".into()],
+    };
+    store
+        .save_settings(
+            Some(&cookie),
+            SaveSettingsRequest {
+                servers: Vec::new(),
+                local: None,
+                snippets: None,
+                danger_guard: Some(custom_guard.clone()),
+            },
+        )
+        .unwrap();
+    store
+        .save_settings(
+            Some(&cookie),
+            SaveSettingsRequest {
+                servers: Vec::new(),
+                local: None,
+                snippets: None,
+                danger_guard: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.settings(Some(&cookie)).unwrap().danger_guard,
+        custom_guard
+    );
+
+    // Disable TOTP requires current password.
+    assert!(store.disable_totp(Some(&cookie), "wrongpass").is_err());
+    store.disable_totp(Some(&cookie), "123456").unwrap();
+    assert!(!store.totp_enabled());
+    assert!(store.login("123456").is_ok());
 }

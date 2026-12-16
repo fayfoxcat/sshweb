@@ -236,6 +236,19 @@
     }
   }
 
+  /** Scroll and place the cursor at 1-based `lineNumber`. */
+  export function jumpToLine(lineNumber: number) {
+    if (!view || lineNumber < 1) return;
+    const total = view.state.doc.lines;
+    const clamped = Math.min(Math.max(1, Math.floor(lineNumber)), total);
+    const info = view.state.doc.line(clamped);
+    view.dispatch({
+      selection: { anchor: info.from, head: info.to },
+      scrollIntoView: true,
+    });
+    view.focus();
+  }
+
   // ---- Diff decorations --------------------------------------------------
   function refreshDecorations() {
     if (!view || !Decoration || lightMode) return;

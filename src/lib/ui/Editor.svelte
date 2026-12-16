@@ -262,6 +262,7 @@
   });
 
   let pendingBytes = $state<Uint8Array | null>(null);
+  let pendingJumpLine = $state<number | null>(null);
   let loading = $state(true);
   /** Non-null while a large file (> 256 KiB) is streaming chunks in the
    *  background after the first screen has already rendered. */
@@ -377,6 +378,11 @@
     editor?.setDoc(text, lightMode);
     restoreDraft();
     suppressingClear = false;
+    if (pendingJumpLine !== null) {
+      const target = pendingJumpLine;
+      pendingJumpLine = null;
+      requestAnimationFrame(() => editor?.jumpToLine(target));
+    }
   }
 
   /** Progressive chunk handler for files > 256 KiB (`sftpDataChunk`):
@@ -423,6 +429,11 @@
     editor?.appendStream(chunkText);
     if (done) {
       finalizeStream();
+      if (pendingJumpLine !== null) {
+        const target = pendingJumpLine;
+        pendingJumpLine = null;
+        requestAnimationFrame(() => editor?.jumpToLine(target));
+      }
     } else {
       streamState = {
         loaded: streamBytes,
@@ -575,6 +586,16 @@
   /** Called when this editor's tab is closed: discard any unsaved draft. */
   export function markClosed() {
     clearDraft();
+  }
+
+  /** Jump cursor & viewport to 1-based `line` (deferred if still loading/streaming). */
+  export function jumpToLine(line: number) {
+    if (line < 1) return;
+    if (loading || streamState !== null) {
+      pendingJumpLine = line;
+      return;
+    }
+    requestAnimationFrame(() => editor?.jumpToLine(line));
   }
 
   // ---- Undo / redo ------------------------------------------------------

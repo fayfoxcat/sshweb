@@ -10,15 +10,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{bail, Context, Result};
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use parking_lot::{Mutex, RwLock};
 pub use types::{
-    CommandSnippet, KeyInfo, PublicSettings, SaveSettingsRequest, ServerRow, ServerSettings,
-    Status, StoredKey, StoredServerConfig,
+    AuthSessionInfo, CommandSnippet, DangerGuardConfig, KeyInfo, PublicSettings,
+    SaveSettingsRequest, ServerRow, ServerSettings, Status, StoredKey, StoredServerConfig,
 };
 
 use self::crypto::{
@@ -44,6 +44,16 @@ struct Unlocked {
     salt: [u8; SALT_BYTES],
 }
 
+/// Per-session metadata stored alongside the opaque cookie token.
+#[derive(Debug, Clone)]
+struct SessionRecord {
+    id: String,
+    created: Instant,
+    created_at: u64,
+    ip: String,
+    user_agent: String,
+}
+
 /// Persistent encrypted configuration store and in-memory authentication state.
 pub struct ConfigStore {
     path: PathBuf,
@@ -51,7 +61,7 @@ pub struct ConfigStore {
     /// it from its own task (see [`PersistTarget`]).
     encrypted: Arc<Mutex<Option<EncryptedFile>>>,
     unlocked: RwLock<Option<Unlocked>>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, SessionRecord>>,
     /// Sessions that logged in with the one-time setup key and MUST change the
     /// access password before any other use (首次启动安装密钥,见 H1).
     pending_change: Mutex<HashSet<String>>,
@@ -150,15 +160,24 @@ impl ConfigStore {
 
     fn is_session_valid(&self, token: &str) -> bool {
         let mut sessions = self.sessions.lock();
-        let Some(&created) = sessions.get(token) else {
+        let Some(rec) = sessions.get(token) else {
             return false;
         };
-        if Instant::now().saturating_duration_since(created) >= SESSION_TTL {
+        if Instant::now().saturating_duration_since(rec.created) >= SESSION_TTL {
             sessions.remove(token);
             self.pending_change.lock().remove(token);
             return false;
         }
         true
+    }
+
+    /// Whether TOTP two-factor authentication is enabled (only known once the
+    /// encrypted config has been decrypted into memory).
+    pub fn totp_enabled(&self) -> bool {
+        self.unlocked
+            .read()
+            .as_ref()
+            .is_some_and(|u| u.settings.totp_secret.is_some())
     }
 
     /// Whether the given session logged in with the setup key and still must
@@ -195,10 +214,22 @@ impl ConfigStore {
         Ok(self.create_session())
     }
 
-    /// Authenticate with the configured access password. When the store is not
-    /// set up yet, the one-time setup key is the only accepted credential and
-    /// the resulting session is forced to change the password first.
+    /// Authenticate with the configured access password (and optional TOTP
+    /// code when 2FA is enabled). Kept as a thin wrapper for callers/tests
+    /// without HTTP peer metadata.
     pub fn login(&self, password: &str) -> Result<String> {
+        self.login_with_meta(password, None, String::new(), String::new())
+    }
+
+    /// Authenticate with password, optional TOTP code, and client metadata
+    /// (source IP + User-Agent) for the active-session manager.
+    pub fn login_with_meta(
+        &self,
+        password: &str,
+        totp_code: Option<&str>,
+        ip: String,
+        user_agent: String,
+    ) -> Result<String> {
         if !self.is_setup() {
             // First-boot: the only credential is the one-time setup key printed
             // at startup. Hold the lock across verification + consumption so
@@ -213,17 +244,166 @@ impl ConfigStore {
                 }
                 *guard = None;
             }
-            let token = self.create_session();
+            let token = self.create_session_with_meta(ip, user_agent);
             self.pending_change.lock().insert(token.clone());
             return Ok(token);
         }
         let (salt, key, settings) = self.decrypt_with_key(password)?;
+        if let Some(secret) = settings.totp_secret.as_deref() {
+            let code = totp_code.unwrap_or("").trim();
+            if code.is_empty() {
+                bail!("TOTP_REQUIRED");
+            }
+            if !crate::totp::verify_now(secret, code)? {
+                bail!("二次验证动态口令错误");
+            }
+        }
         *self.unlocked.write() = Some(Unlocked {
             settings,
             key,
             salt,
         });
-        Ok(self.create_session())
+        Ok(self.create_session_with_meta(ip, user_agent))
+    }
+
+    /// Enable TOTP 2FA for an authenticated session after verifying `code`
+    /// against `secret`.
+    pub fn enable_totp(&self, cookie_header: Option<&str>, secret: &str, code: &str) -> Result<()> {
+        let secret = secret.trim().to_ascii_uppercase();
+        if !crate::totp::verify_now(&secret, code)? {
+            bail!("动态口令校验失败，请确认设备时间准确后重试");
+        }
+        self.with_state_mut(cookie_header, |state| {
+            state.settings.totp_secret = Some(secret);
+            Ok(((), true))
+        })
+    }
+
+    /// Disable TOTP 2FA after re-verifying the current access password.
+    pub fn disable_totp(&self, cookie_header: Option<&str>, password: &str) -> Result<()> {
+        self.verify_current_password(cookie_header, password)?;
+        self.with_state_mut(cookie_header, |state| {
+            let changed = state.settings.totp_secret.take().is_some();
+            Ok(((), changed))
+        })
+    }
+
+    /// Verify `password` against the currently unlocked encryption key outside
+    /// the write lock (used by TOTP disable and Web encrypted backup export).
+    fn verify_current_password(&self, cookie_header: Option<&str>, password: &str) -> Result<()> {
+        self.require_auth(cookie_header)?;
+        let (salt, key) = {
+            let guard = self.unlocked.read();
+            let state = guard.as_ref().ok_or_else(|| anyhow::anyhow!(STALE_AUTH))?;
+            (state.salt, state.key)
+        };
+        let derived = derive_key(password, &salt)?;
+        if !constant_time_eq(&derived, &key) {
+            bail!("当前访问密码错误");
+        }
+        Ok(())
+    }
+
+    /// List all currently valid browser login sessions (newest first).
+    pub fn list_auth_sessions(&self, cookie_header: Option<&str>) -> Result<Vec<AuthSessionInfo>> {
+        self.require_auth(cookie_header)?;
+        let current_token = cookie_value(cookie_header, COOKIE_NAME).unwrap_or("");
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|t, rec| {
+            let alive = now.saturating_duration_since(rec.created) < SESSION_TTL;
+            if !alive {
+                self.pending_change.lock().remove(t);
+            }
+            alive
+        });
+        let mut list: Vec<AuthSessionInfo> = sessions
+            .iter()
+            .map(|(token, rec)| AuthSessionInfo {
+                id: rec.id.clone(),
+                created_at: rec.created_at,
+                ip: rec.ip.clone(),
+                user_agent: rec.user_agent.clone(),
+                current: token == current_token,
+            })
+            .collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(list)
+    }
+
+    /// Revoke a specific login session by its opaque `id`.
+    pub fn revoke_auth_session(&self, cookie_header: Option<&str>, id: &str) -> Result<bool> {
+        self.require_auth(cookie_header)?;
+        let mut sessions = self.sessions.lock();
+        let target = sessions
+            .iter()
+            .find(|(_, rec)| rec.id == id)
+            .map(|(token, _)| token.clone());
+        let Some(token) = target else {
+            return Ok(false);
+        };
+        sessions.remove(&token);
+        self.pending_change.lock().remove(&token);
+        let empty = sessions.is_empty();
+        drop(sessions);
+        if empty {
+            *self.unlocked.write() = None;
+        }
+        Ok(true)
+    }
+
+    /// Authenticated web export of the encrypted `config.enc` bytes after
+    /// re-verifying the current access password.
+    pub fn export_backup_authed(
+        &self,
+        cookie_header: Option<&str>,
+        password: &str,
+    ) -> Result<Vec<u8>> {
+        self.verify_current_password(cookie_header, password)?;
+        self.export_backup()
+    }
+
+    /// Authenticated web import of an encrypted `config.enc` backup: verifies
+    /// the backup can be decrypted with `backup_password`, replaces the file
+    /// atomically, and updates the live unlocked state in place so the session
+    /// stays usable without kicking the user out.
+    pub fn import_backup_authed(
+        &self,
+        cookie_header: Option<&str>,
+        backup_password: &str,
+        bytes: &[u8],
+    ) -> Result<ServerSettings> {
+        self.require_auth(cookie_header)?;
+        let file: EncryptedFile =
+            serde_json::from_slice(bytes).context("备份文件不是有效的加密配置文件")?;
+        if file.version != FILE_VERSION {
+            bail!("不支持的配置版本 {}", file.version);
+        }
+        let salt = decode_fixed::<SALT_BYTES>(&file.salt)?;
+        let nonce = decode_fixed::<NONCE_BYTES>(&file.nonce)?;
+        let key = derive_key(backup_password, &salt)?;
+        let ciphertext = BASE64_STANDARD
+            .decode(&file.ciphertext)
+            .context("备份文件密文损坏")?;
+        let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256 key has fixed size");
+        let plaintext = cipher
+            .decrypt(
+                &Nonce::from(nonce),
+                aes_gcm::aead::Payload {
+                    msg: &ciphertext,
+                    aad: ASSOCIATED_DATA,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("备份文件解密失败：备份密码错误"))?;
+        let settings: ServerSettings =
+            serde_json::from_slice(&plaintext).context("备份文件内容无效")?;
+        self.persist_target().replace_file(file, bytes)?;
+        *self.unlocked.write() = Some(Unlocked {
+            settings: settings.clone(),
+            key,
+            salt,
+        });
+        Ok(settings)
     }
 
     /// Decrypt the config with `password` and return the derived salt, key and
@@ -446,6 +626,16 @@ impl ConfigStore {
             // 显式空列表)。
             if let Some(snippets) = settings.snippets {
                 state.settings.snippets = normalize_snippets(snippets)?;
+            }
+            if let Some(mut danger) = settings.danger_guard {
+                danger.patterns = danger
+                    .patterns
+                    .into_iter()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .take(100)
+                    .collect();
+                state.settings.danger_guard = danger;
             }
             // `settings` is moved into the closure, so the borrow of
             // `settings.snippets` above is the last use.
@@ -836,13 +1026,30 @@ impl ConfigStore {
         Ok(value)
     }
 
+    #[cfg(test)]
     fn create_session(&self) -> String {
+        self.create_session_with_meta(String::new(), String::new())
+    }
+
+    fn create_session_with_meta(&self, ip: String, user_agent: String) -> String {
         let bytes = random_array::<32>();
         let token = BASE64_STANDARD.encode(bytes);
         let now = Instant::now();
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ua: String = user_agent.chars().take(120).collect();
+        let rec = SessionRecord {
+            id: sshweb_core::rand_alphanumeric(12),
+            created: now,
+            created_at,
+            ip,
+            user_agent: ua,
+        };
         let mut sessions = self.sessions.lock();
-        sessions.retain(|t, created| {
-            let alive = now.saturating_duration_since(*created) < SESSION_TTL;
+        sessions.retain(|t, r| {
+            let alive = now.saturating_duration_since(r.created) < SESSION_TTL;
             if !alive {
                 self.pending_change.lock().remove(t);
             }
@@ -851,7 +1058,7 @@ impl ConfigStore {
         while sessions.len() >= MAX_AUTH_SESSIONS {
             let Some(oldest) = sessions
                 .iter()
-                .min_by_key(|(_, created)| *created)
+                .min_by_key(|(_, r)| r.created)
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -859,7 +1066,7 @@ impl ConfigStore {
             sessions.remove(&oldest);
             self.pending_change.lock().remove(&oldest);
         }
-        sessions.insert(token.clone(), now);
+        sessions.insert(token.clone(), rec);
         token
     }
 

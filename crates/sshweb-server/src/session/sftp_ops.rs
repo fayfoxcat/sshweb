@@ -398,6 +398,97 @@ impl Session {
         Ok(())
     }
 
+    /// Change Unix permission bits on a file or directory (optionally
+    /// recursively) and acknowledge with [`WsServer::SftpOk`].
+    pub async fn sftp_chmod(
+        &self,
+        id: Sid,
+        path: String,
+        mode: u32,
+        recursive: bool,
+    ) -> Result<()> {
+        self.run_path_op(
+            id,
+            path,
+            "chmod task",
+            move |pool, server, rp| async move {
+                sftp::chmod_remote(&pool, &server, &rp, mode, recursive).await
+            },
+            move |lp| sftp::chmod_local(&lp, mode, recursive),
+            None,
+        )
+        .await
+    }
+
+    /// Read the last `max_bytes` of a file for live log tailing and reply with
+    /// [`WsServer::SftpTailResult`].
+    pub async fn sftp_tail(
+        &self,
+        id: Sid,
+        req_id: u32,
+        path: String,
+        max_bytes: u32,
+    ) -> Result<()> {
+        let path_for_send = path.clone();
+        let (bytes, file_size, truncated) = self
+            .run_path_ret(
+                id,
+                &path_for_send,
+                "tail task",
+                move |pool, server, rp| async move {
+                    sftp::tail_remote(&pool, &server, &rp, max_bytes).await
+                },
+                move |lp| sftp::tail_local(&lp, max_bytes),
+            )
+            .await?;
+        self.send(WsServer::SftpTailResult(
+            id,
+            req_id,
+            path_for_send,
+            bytes,
+            file_size,
+            truncated,
+        ));
+        Ok(())
+    }
+
+    /// Recursively search filenames or file contents under `root` and reply
+    /// with [`WsServer::SftpSearchResult`].
+    pub async fn sftp_search(
+        &self,
+        id: Sid,
+        req_id: u32,
+        root: String,
+        query: String,
+        content_mode: bool,
+        regex_mode: bool,
+    ) -> Result<()> {
+        let config = self.config();
+        let (hits, truncated) = match self.shell_target(id) {
+            Some(ShellTarget::Remote(server, _pool)) => {
+                sftp::search_remote(
+                    &server,
+                    Some(&config),
+                    &root,
+                    &query,
+                    content_mode,
+                    regex_mode,
+                )
+                .await?
+            }
+            Some(ShellTarget::Local) => {
+                Self::run_local(
+                    move || sftp::search_local(&root, &query, content_mode, regex_mode),
+                    "search task",
+                )
+                .await?
+            }
+            None => bail!("终端不存在"),
+        };
+        self.send(WsServer::SftpSearchResult(id, req_id, hits, truncated));
+        Ok(())
+    }
+
     /// Read a file for a shell.
     ///
     /// Files up to [`EDITOR_STREAM_THRESHOLD`] (256 KiB) are sent in a single
