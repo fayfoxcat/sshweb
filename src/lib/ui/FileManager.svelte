@@ -92,12 +92,31 @@
   let forward = $state<string[]>([]);
 
   let searchQuery = $state("");
-  let query = $derived(searchQuery.trim().toLowerCase());
-  let filtered = $derived(
-    query
-      ? entries.filter((e) => e.name.toLowerCase().includes(query))
-      : entries,
+  let searchRegex = $state(false);
+  let searchTrimmed = $derived(searchQuery.trim());
+  let searchResult = $derived.by(
+    (): { items: WsSftpEntry[]; invalid: boolean } => {
+      if (!searchTrimmed) return { items: entries, invalid: false };
+      if (searchRegex) {
+        try {
+          const re = new RegExp(searchTrimmed, "i");
+          return {
+            items: entries.filter((e) => re.test(e.name)),
+            invalid: false,
+          };
+        } catch {
+          return { items: [], invalid: true };
+        }
+      }
+      const q = searchTrimmed.toLowerCase();
+      return {
+        items: entries.filter((e) => e.name.toLowerCase().includes(q)),
+        invalid: false,
+      };
+    },
   );
+  let filtered = $derived(searchResult.items);
+  let searchRegexInvalid = $derived(searchResult.invalid);
   let visibleEntries = $derived(filtered.slice(0, MAX_FILE_ROWS));
 
   let pathBar: FilePathBar | undefined;
@@ -1572,13 +1591,18 @@
     <SearchIcon size="13" class="shrink-0 text-zinc-500" />
     <input
       bind:value={searchQuery}
-      class="min-w-0 flex-1 bg-transparent text-xs text-zinc-300 outline-none placeholder:text-zinc-600"
+      class="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-zinc-600 {searchRegexInvalid
+        ? 'text-red-400'
+        : 'text-zinc-300'}"
       placeholder={entries.length > MAX_FILE_ROWS
         ? t($lang, "file.searchN", { n: entries.length })
         : t($lang, "file.searchHint", {
             target:
               targetNames[viewShellId ?? -1] ?? t($lang, "file.currentSession"),
           })}
+      title={searchRegexInvalid
+        ? t($lang, "file.searchRegexInvalid")
+        : undefined}
       onkeydown={(event) => {
         if (event.key === "Escape") {
           event.stopPropagation();
@@ -1588,6 +1612,7 @@
     />
     {#if searchQuery}
       <button
+        type="button"
         class="shrink-0 text-zinc-500 transition-colors hover:text-zinc-200"
         onclick={() => (searchQuery = "")}
         title={t($lang, "file.titleClearSearch")}
@@ -1595,6 +1620,21 @@
         <XIcon size="12" />
       </button>
     {/if}
+    <button
+      type="button"
+      class="shrink-0 rounded px-1 py-0.5 font-mono text-[11px] leading-none transition-colors {searchRegexInvalid
+        ? 'bg-red-900/60 text-red-200 ring-1 ring-red-500/60'
+        : searchRegex
+          ? 'bg-indigo-600 text-white'
+          : 'text-zinc-500 hover:bg-zinc-700/60 hover:text-zinc-200'}"
+      onclick={() => (searchRegex = !searchRegex)}
+      aria-pressed={searchRegex}
+      title={searchRegexInvalid
+        ? t($lang, "file.searchRegexInvalid")
+        : t($lang, "file.searchRegex")}
+    >
+      .*
+    </button>
     <!-- Locate the current terminal's directory (IDE-style "reveal in
          explorer"): a target-in-crosshair glyph, right-most in the search row.
          Disabled when there is no terminal to ask or the replay has not settled

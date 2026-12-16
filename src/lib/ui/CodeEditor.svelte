@@ -401,10 +401,20 @@
       findNext(view);
     });
 
+    const searchActions = document.createElement("div");
+    searchActions.className =
+      "sshweb-search-actions sshweb-search-actions--find";
+    searchActions.append(caseBtn, regexBtn, prevBtn, nextBtn);
+
+    const replaceActions = document.createElement("div");
+    replaceActions.className =
+      "sshweb-search-actions sshweb-search-actions--replace";
+    replaceActions.append(replaceOne, replaceAllBtn);
+
     const searchRow = document.createElement("div");
     searchRow.className = "sshweb-search-row";
-    searchRow.append(searchInput, caseBtn, regexBtn, prevBtn, nextBtn);
-    replaceRow.append(replaceInput, replaceOne, replaceAllBtn);
+    searchRow.append(searchInput, searchActions);
+    replaceRow.append(replaceInput, replaceActions);
     dom.append(searchRow, replaceRow);
 
     return {
@@ -695,28 +705,49 @@
       align-items: center;
       gap: 6px;
     }
+    .sshweb-search-actions {
+      display: grid;
+      gap: 4px;
+      width: 148px;
+      flex-shrink: 0;
+    }
+    .sshweb-search-actions--find {
+      grid-template-columns: repeat(4, 1fr);
+    }
+    .sshweb-search-actions--replace {
+      grid-template-columns: 1fr 1.45fr;
+    }
     .sshweb-search-panel input[type="text"] {
       flex: 1;
       min-width: 0;
+      height: 26px;
+      box-sizing: border-box;
       background: #1c1c1c;
       color: #e4e4e7;
       border: 1px solid #52525b;
       border-radius: 4px;
-      padding: 4px 8px;
+      padding: 0 8px;
       font-size: 12px;
+      line-height: 24px;
       outline: none;
     }
     .sshweb-search-panel input[type="text"]:focus {
       border-color: #818cf8;
     }
     .sshweb-search-panel button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 26px;
+      box-sizing: border-box;
       background: #262626;
       color: #a1a1aa;
       border: 1px solid #3f3f46;
       border-radius: 4px;
-      padding: 3px 8px;
+      padding: 0 6px;
       font-size: 12px;
       line-height: 1;
+      white-space: nowrap;
       cursor: pointer;
     }
     .sshweb-search-panel button:hover {

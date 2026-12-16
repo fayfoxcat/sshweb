@@ -151,6 +151,8 @@ const zh = {
   "file.titleRefresh": "刷新",
   "file.titleEditPath": "点击编辑路径",
   "file.titleClearSearch": "清除搜索",
+  "file.searchRegex": "正则表达式搜索",
+  "file.searchRegexInvalid": "正则表达式无效",
   "file.titleLocate": "定位到当前终端所在目录",
   "file.scrollToTop": "返回顶部",
   "file.toastLocatedFail":

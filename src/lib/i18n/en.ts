@@ -147,6 +147,8 @@ const en = {
   "file.titleRefresh": "Refresh",
   "file.titleEditPath": "Click to edit path",
   "file.titleClearSearch": "Clear search",
+  "file.searchRegex": "Regular expression search",
+  "file.searchRegexInvalid": "Invalid regular expression",
   "file.titleLocate": "Jump to the current terminal directory",
   "file.scrollToTop": "Back to top",
   "file.toastLocatedFail":
