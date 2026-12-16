@@ -2,9 +2,13 @@ name: ci
 
 on:
   push:
-    branches: [master]
+    branches: [master, dev]
     tags: ["v*"]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,11 +52,31 @@ jobs:
     name: Build release binaries
     runs-on: ubuntu-latest
     needs: check
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/dev'
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve release target
+        id: meta
+        run: |
+          if [ "${GITHUB_REF}" = "refs/heads/dev" ]; then
+            echo "tag=beta" >> "$GITHUB_OUTPUT"
+            echo "is_beta=true" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "is_beta=false" >> "$GITHUB_OUTPUT"
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+              echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+              echo "make_latest=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -93,9 +117,11 @@ jobs:
           build-std=std,panic_abort --bin sshweb
 
       - name: Stage & compress release binary with UPX
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p dist
-          ASSET="dist/sshweb-${GITHUB_REF_NAME}-x86_64-linux"
+          ASSET="dist/sshweb-${RELEASE_TAG}-x86_64-linux"
           cp target/x86_64-unknown-linux-musl/release/sshweb "${ASSET}"
           chmod +x "${ASSET}"
           echo "Before UPX:"
@@ -111,51 +137,84 @@ jobs:
           fi
 
       - name: Smoke test static binary
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          ASSET="./dist/sshweb-${GITHUB_REF_NAME}-x86_64-linux"
+          ASSET="./dist/sshweb-${RELEASE_TAG}-x86_64-linux"
           "${ASSET}" version
           "${ASSET}" --help
 
-      # The release notes are the annotated tag's message (see 开发记录文档 §三
-      # 「发布流程」), so what a release says lives in the tag, not in this file.
-      # A lightweight tag has no message: the body is then only the changelog
-      # link computed below.
-      - name: Release notes from the tag annotation
+      # For stable `v*` tags, the release notes come from the annotated tag's
+      # message (see 开发记录文档 §三「发布流程」). For `dev` pushes (`beta`),
+      # notes are generated from the current commit + changelog since the latest
+      # stable `v*` tag.
+      - name: Prepare release notes
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_BETA: ${{ steps.meta.outputs.is_beta }}
         run: |
-          # actions/checkout leaves a *lightweight* tag ref (it fetches the commit
-          # SHA, not the tag object), whose %(contents) is the commit message.
-          # Re-fetch the tag by name to get the annotated object.
-          git fetch --force --no-recurse-submodules origin \
-            "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-          PREV=$(git ls-remote --tags --refs origin \
-            | sed 's#.*refs/tags/##' | sort -V \
-            | awk -v cur="${GITHUB_REF_NAME}" '$0 == cur { print prev } { prev = $0 }')
-          {
-            git tag -l --format='%(contents)' "${GITHUB_REF_NAME}"
-            if [ -n "${PREV}" ]; then
-              printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
-                "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${PREV}" "${GITHUB_REF_NAME}"
-            fi
-          } > RELEASE_NOTES.md
+          if [ "${IS_BETA}" = "true" ]; then
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            BUILD_TIME=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S +08:00')
+            SUBJECT=$(git log -1 --format='%s')
+            LATEST_V=$(git ls-remote --tags --refs origin \
+              | sed 's#.*refs/tags/##' | grep '^v' | sort -V | tail -n 1 || true)
+            {
+              printf 'Beta pre-release built automatically from `dev` (`%s`).\n\n' "${SHORT_SHA}"
+              printf -- '- **Commit**: `%s` %s\n' "${SHORT_SHA}" "${SUBJECT}"
+              printf -- '- **Built at**: %s\n' "${BUILD_TIME}"
+              if [ -n "${LATEST_V}" ]; then
+                printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
+                  "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${LATEST_V}" "${SHORT_SHA}"
+              fi
+            } > RELEASE_NOTES.md
+          else
+            # actions/checkout leaves a *lightweight* tag ref (it fetches the commit
+            # SHA, not the tag object), whose %(contents) is the commit message.
+            # Re-fetch the tag by name to get the annotated object.
+            git fetch --force --no-recurse-submodules origin \
+              "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+            PREV=$(git ls-remote --tags --refs origin \
+              | sed 's#.*refs/tags/##' | grep '^v' | sort -V \
+              | awk -v cur="${RELEASE_TAG}" '$0 == cur { print prev } { prev = $0 }')
+            {
+              git tag -l --format='%(contents)' "${RELEASE_TAG}"
+              if [ -n "${PREV}" ]; then
+                printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
+                  "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${PREV}" "${RELEASE_TAG}"
+              fi
+            } > RELEASE_NOTES.md
+          fi
 
       # Remove any stale release for this tag (including old-named assets such as
       # `*-x86_64-unknown-linux-musl`) and any untagged draft release left behind
-      # after deleting a previous tag with the same name.
+      # after deleting a previous tag with the same name. For rolling `beta`,
+      # also delete the old `beta` git tag so the new release re-tags the latest
+      # `dev` commit cleanly without re-triggering CI (tags trigger is `v*` only).
       - name: Clean stale release and old assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_BETA: ${{ steps.meta.outputs.is_beta }}
         run: |
           IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
-            --jq ".[] | select(.tag_name == \"${GITHUB_REF_NAME}\" or (.draft and (.name == \"${GITHUB_REF_NAME}\" or .name == \"\"))) | .id")
+            --jq ".[] | select(.tag_name == \"${RELEASE_TAG}\" or (.draft and (.name == \"${RELEASE_TAG}\" or .name == \"\"))) | .id")
           for id in ${IDS}; do
             echo "Deleting stale release id=${id}"
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}" || true
           done
+          if [ "${IS_BETA}" = "true" ]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" || true
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          make_latest: ${{ steps.meta.outputs.make_latest }}
           files: dist/*
           body_path: RELEASE_NOTES.md
         env:
@@ -164,7 +223,8 @@ jobs:
       # softprops does not refresh the body of a release that already exists
       # (re-pushing a tag updates assets only), so set it explicitly — this is
       # also what makes the run idempotent.
-      - name: Make sure the release body matches the tag annotation
+      - name: Make sure the release body matches the release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${GITHUB_REF_NAME}" --notes-file RELEASE_NOTES.md
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: gh release edit "${RELEASE_TAG}" --notes-file RELEASE_NOTES.md
