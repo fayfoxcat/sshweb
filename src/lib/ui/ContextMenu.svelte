@@ -8,6 +8,7 @@
     DownloadIcon,
     FilePlusIcon,
     FolderPlusIcon,
+    InfoIcon,
     LinkIcon,
     PlusIcon,
     ScissorsIcon,
@@ -304,6 +305,15 @@
   >
     <TerminalIcon size="14" class="shrink-0" />
     <span>{t($lang, "file.menuSshInDir")}</span>
+  </button>
+  <div class="my-1 border-t border-zinc-800"></div>
+  <button
+    class={menuItemClass(false)}
+    onclick={(event) => stopClick(event, "properties")}
+    title={t($lang, "file.titleProperties")}
+  >
+    <InfoIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuProperties")}</span>
   </button>
 </div>
 

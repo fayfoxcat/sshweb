@@ -1,12 +1,13 @@
 //! Local filesystem operations (the server's own host).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 
 use super::MAX_LIST_ENTRIES;
-use crate::web::protocol::SftpEntry;
+use crate::web::protocol::{SftpEntry, SftpPropsInfo};
 
 /// List the **directory names** inside a local directory, for the file
 /// manager's path-bar autocomplete.
@@ -252,6 +253,115 @@ where
     Ok(())
 }
 
+/// Cap on entries inspected during a single local properties summary so a huge
+/// tree (e.g. `/`) cannot monopolise a blocking thread.
+const MAX_LOCAL_PROPS_ENTRIES: u64 = 200_000;
+/// Wall-clock budget for a local properties walk before returning a partial
+/// (`truncated = true`) summary.
+const LOCAL_PROPS_BUDGET: Duration = Duration::from_secs(10);
+
+/// Walk the children of `dir` for [`props_local`], skipping symlinks and
+/// capping recursion depth at 32 (已知坑 15/17). Unreadable nested
+/// subdirectories are skipped so a partial-permission tree still reports its
+/// readable contents.
+fn walk_local_props(
+    dir: &Path,
+    depth: u32,
+    deadline: Instant,
+    visited: &mut u64,
+    info: &mut SftpPropsInfo,
+) {
+    if depth > 32 || info.truncated {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for item in rd {
+        if *visited >= MAX_LOCAL_PROPS_ENTRIES || Instant::now() >= deadline {
+            info.truncated = true;
+            return;
+        }
+        let Ok(entry) = item else { continue };
+        let child_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        *visited += 1;
+        if meta.is_dir() {
+            info.dir_count += 1;
+            walk_local_props(&child_path, depth + 1, deadline, visited, info);
+        } else if meta.is_file() {
+            info.file_count += 1;
+            info.total_size = info.total_size.saturating_add(meta.len());
+        }
+    }
+}
+
+/// Compute properties (recursive file/folder counts, total byte size, and
+/// single-target metadata) for one or more local paths.
+pub fn props_local(paths: &[String]) -> Result<SftpPropsInfo> {
+    let deadline = Instant::now() + LOCAL_PROPS_BUDGET;
+    let mut visited = 0u64;
+    let mut info = SftpPropsInfo::default();
+
+    if paths.len() == 1 {
+        let target = resolve_entry(&paths[0]);
+        let link_meta = std::fs::symlink_metadata(&target)
+            .with_context(|| format!("cannot stat {}", target.display()))?;
+        let meta = if link_meta.file_type().is_symlink() {
+            std::fs::metadata(&target).unwrap_or(link_meta)
+        } else {
+            link_meta
+        };
+        info.modified = unix_secs(meta.modified().ok());
+        info.created = unix_secs(meta.created().ok());
+        info.mode = entry_mode(&meta);
+        if meta.is_dir() {
+            walk_local_props(&target, 1, deadline, &mut visited, &mut info);
+        } else if meta.is_file() {
+            info.file_count = 1;
+            info.total_size = meta.len();
+        }
+        return Ok(info);
+    }
+
+    for path in paths {
+        if visited >= MAX_LOCAL_PROPS_ENTRIES || Instant::now() >= deadline {
+            info.truncated = true;
+            break;
+        }
+        let target = resolve_entry(path);
+        let Ok(link_meta) = std::fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if link_meta.file_type().is_symlink() {
+            visited += 1;
+            if let Ok(tmd) = std::fs::metadata(&target) {
+                if tmd.is_dir() {
+                    info.dir_count += 1;
+                } else if tmd.is_file() {
+                    info.file_count += 1;
+                    info.total_size = info.total_size.saturating_add(tmd.len());
+                }
+            }
+            continue;
+        }
+        visited += 1;
+        if link_meta.is_dir() {
+            info.dir_count += 1;
+            walk_local_props(&target, 1, deadline, &mut visited, &mut info);
+        } else if link_meta.is_file() {
+            info.file_count += 1;
+            info.total_size = info.total_size.saturating_add(link_meta.len());
+        }
+    }
+    Ok(info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +449,35 @@ mod tests {
 
         let missing = scratch.0.join("missing.txt");
         assert_eq!(resolve_entry(missing.to_str().unwrap()), missing);
+    }
+
+    #[test]
+    fn props_local_summarises_single_dir_and_multiple_targets() {
+        let scratch = Scratch::new("props");
+        let sub = scratch.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let f1 = scratch.0.join("a.bin");
+        let f2 = sub.join("b.bin");
+        std::fs::write(&f1, b"12345").unwrap();
+        std::fs::write(&f2, b"1234567890").unwrap();
+
+        // Single directory: counts its contents (2 files, 1 subdir, 15 bytes).
+        let dir_props = props_local(&[scratch.0.to_str().unwrap().to_string()]).unwrap();
+        assert_eq!(dir_props.file_count, 2);
+        assert_eq!(dir_props.dir_count, 1);
+        assert_eq!(dir_props.total_size, 15);
+        assert!(!dir_props.truncated);
+        assert!(dir_props.modified.is_some());
+
+        // Multi-select: file + subdir (counts the selected dir itself too).
+        let multi = props_local(&[
+            f1.to_str().unwrap().to_string(),
+            sub.to_str().unwrap().to_string(),
+        ])
+        .unwrap();
+        assert_eq!(multi.file_count, 2);
+        assert_eq!(multi.dir_count, 1);
+        assert_eq!(multi.total_size, 15);
+        assert!(!multi.truncated);
     }
 }

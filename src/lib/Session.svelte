@@ -186,6 +186,15 @@
       }
       return false;
     },
+    routeEditorChunk: (sid, path, offset, total, data, done) => {
+      const key = editorKey(sid, path);
+      if (pendingReads.has(key) && openEditors.includes(key)) {
+        editorRefs[key]?.loadFileChunk(offset, total, data, done);
+        if (done) pendingReads.delete(key);
+        return true;
+      }
+      return false;
+    },
     routeEditorSave: (sid, path) => {
       const key = editorKey(sid, path);
       if (editorShellForKey(key) === sid && editorPathForKey(key) === path) {
@@ -776,7 +785,7 @@
 <main class="flex h-screen flex-col overflow-hidden" style:background={themeBg}>
   <!-- Tab bar -->
   <header
-    class="flex shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-2 py-[0.32rem]"
+    class="flex shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-2 py-[0.34rem]"
   >
     <button
       class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"

@@ -11,7 +11,33 @@
   import AuthGate from "$lib/ui/AuthGate.svelte";
 
   let { children }: { children?: Snippet } = $props();
+
+  /** Prevent browser-wide `Ctrl+A` / `Cmd+A` from selecting UI chrome
+   *  (sidebars, tooltips, unfocused inputs, server list, dialog labels).
+   *  Allowed only when focus is in an active editable field, CodeMirror,
+   *  xterm, or the SFTP file list (which handles its own select-all). */
+  function onGlobalKeydown(event: KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    if (event.key !== "a" && event.key !== "A") return;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement
+    ) {
+      return;
+    }
+    if (
+      active instanceof HTMLElement &&
+      (active.isContentEditable ||
+        active.closest(".cm-editor, .xterm, .fm-list"))
+    ) {
+      return;
+    }
+    event.preventDefault();
+  }
 </script>
+
+<svelte:window onkeydown={onGlobalKeydown} />
 
 <ToastContainer />
 

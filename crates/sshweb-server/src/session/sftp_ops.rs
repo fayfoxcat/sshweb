@@ -24,6 +24,16 @@ use crate::web::protocol::{ServerConfig, WsServer};
 /// client. The chunk size is `sftp/zip.rs::ARCHIVE_CHUNK` (64 KiB).
 const ARCHIVE_QUEUE_CAP: usize = 8;
 
+/// Size of the very first chunk in a streaming editor read (64 KiB) so the
+/// browser paints the first screen as fast as possible while subsequent chunks
+/// stream at the full 256 KiB stride.
+const EDITOR_FIRST_CHUNK: u32 = 64 * 1024;
+
+/// Threshold above which [`Session::sftp_read`] switches from a single
+/// [`WsServer::SftpData`] frame to progressive [`WsServer::SftpDataChunk`]
+/// streaming via [`sftp::DownloadReader`]'s sliding window (64 KiB).
+const EDITOR_STREAM_THRESHOLD: u64 = 64 * 1024;
+
 /// Largest file the **editor** will open through `sftpRead`.
 ///
 /// The editor read is a whole-file read delivered as a single `SftpData`
@@ -363,25 +373,58 @@ impl Session {
         self.send(WsServer::SftpSuggest(id, dir_for_send, prefix, matches));
     }
 
+    /// Compute properties (recursive file/dir counts, total size, and
+    /// single-target metadata) for one or more paths, replying with
+    /// [`WsServer::SftpProps`].
+    pub async fn sftp_props(&self, id: Sid, req_id: u32, paths: Vec<String>) -> Result<()> {
+        if paths.is_empty() {
+            bail!("未指定路径");
+        }
+        if paths.len() > MAX_BATCH_PATHS {
+            bail!("一次最多统计 {MAX_BATCH_PATHS} 项");
+        }
+        let remote_paths = paths.clone();
+        let info = self
+            .run_target(
+                id,
+                move |pool, server| async move {
+                    sftp::props_remote(&pool, &server, &remote_paths).await
+                },
+                move || sftp::props_local(&paths),
+                "props task",
+            )
+            .await?;
+        self.send(WsServer::SftpProps(id, req_id, info));
+        Ok(())
+    }
+
     /// Read a file for a shell.
+    ///
+    /// Files up to [`EDITOR_STREAM_THRESHOLD`] (256 KiB) are sent in a single
+    /// [`WsServer::SftpData`] frame. Larger files (up to [`MAX_EDITOR_BYTES`])
+    /// stream through [`Self::download_reader`] — reusing the 16 × 256 KiB
+    /// remote sliding window instead of stop-and-wait `fs.read` — and emit
+    /// [`WsServer::SftpDataChunk`] frames so the editor renders the first
+    /// screen immediately while the rest loads in the background.
     pub async fn sftp_read(&self, id: Sid, path: String) -> Result<()> {
         let path_for_send = path.clone();
-        // Stat first so an oversized file is refused **without** reading it.
-        // A failed stat is not fatal: the read below enforces the same limit on
-        // the bytes it actually got, which is also what catches a file that
-        // grew between the two calls.
-        match self.download_size(id, &path).await {
+        // Stat first so an oversized file is refused **without** reading it,
+        // and so we know whether to stream in chunks.
+        let stat_size = match self.download_size(id, &path).await {
             Ok(size) if size > MAX_EDITOR_BYTES => {
-                // The editor gets the whole file in one `SftpData` message, so
-                // a multi-GB log would allocate that much on both ends (and
-                // produce a CBOR frame no client can decode).
                 anyhow::bail!(
                     "文件过大（{}），编辑器无法打开，请下载后查看",
                     format_size(size)
                 );
             }
-            Ok(_) | Err(_) => {}
+            Ok(size) => Some(size),
+            Err(_) => None,
+        };
+
+        if let Some(total) = stat_size.filter(|&s| s > EDITOR_STREAM_THRESHOLD) {
+            return self.sftp_read_stream(id, path_for_send, total).await;
         }
+
         let data = self.read_file(id, &path).await?;
         if data.len() as u64 > MAX_EDITOR_BYTES {
             anyhow::bail!(
@@ -391,6 +434,72 @@ impl Session {
         }
         self.send(WsServer::SftpData(id, path_for_send, data));
         Ok(())
+    }
+
+    /// Stream an editor file over [`Self::download_reader`] — 64 KiB first
+    /// chunk flushed immediately for instant first-screen paint, followed by
+    /// 256 KiB sliding-window chunks — enforcing [`MAX_EDITOR_BYTES`] on the
+    /// actual bytes read (in case the file grew after the initial `stat`).
+    async fn sftp_read_stream(&self, id: Sid, path: String, total: u64) -> Result<()> {
+        const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        let mut reader = self
+            .download_reader(id, &path, 0, MAX_EDITOR_BYTES + 1)
+            .await?;
+        reader.set_first_piece(EDITOR_FIRST_CHUNK);
+        let mut offset: u64 = 0;
+
+        loop {
+            let next = match tokio::time::timeout(CHUNK_TIMEOUT, reader.next_chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(err)) => {
+                    reader.close().await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    reader.close().await;
+                    anyhow::bail!("读取文件超时（{CHUNK_TIMEOUT:?}）");
+                }
+            };
+            match next {
+                Some(chunk) => {
+                    let len = chunk.len() as u64;
+                    let next_total = offset.saturating_add(len);
+                    if next_total > MAX_EDITOR_BYTES {
+                        reader.close().await;
+                        anyhow::bail!(
+                            "文件过大（{}），编辑器无法打开，请下载后查看",
+                            format_size(next_total)
+                        );
+                    }
+                    let advertised = total.max(next_total);
+                    self.send(WsServer::SftpDataChunk(
+                        id,
+                        path.clone(),
+                        offset,
+                        advertised,
+                        chunk,
+                        false,
+                    ));
+                    offset = next_total;
+                }
+                None => {
+                    if offset == 0 {
+                        self.send(WsServer::SftpData(id, path, Bytes::new()));
+                    } else {
+                        self.send(WsServer::SftpDataChunk(
+                            id,
+                            path,
+                            offset,
+                            offset,
+                            Bytes::new(),
+                            true,
+                        ));
+                    }
+                    reader.close().await;
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Read a whole file for a shell (remote SFTP or local fs).

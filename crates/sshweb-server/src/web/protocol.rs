@@ -154,8 +154,14 @@ pub enum WsServer {
     /// acks instead of bytes, can leave the file short without any write
     /// failing). See `sftp_upload_finish`.
     SftpUploadOk(Sid, String, u64),
-    /// SFTP file read data (editor reads).
+    /// SFTP file read data (editor reads, whole-file single frame for small
+    /// files).
     SftpData(Sid, String, Bytes),
+    /// Streaming chunk of an editor read for larger files:
+    /// `[sid, path, offset, total_size, bytes, done]`. Delivered sequentially
+    /// from a `DownloadReader` sliding window so the browser renders the first
+    /// screen immediately while the remaining chunks arrive in the background.
+    SftpDataChunk(Sid, String, u64, u64, Bytes, bool),
     /// Alert the client of an application error.
     Error(String),
     /// Announces the sid of a headless SFTP shell (no terminal tab).
@@ -242,6 +248,10 @@ pub enum WsServer {
     /// The frontend persists it into the saved server config so the list keeps
     /// the distro icon and the arch chip across reloads.
     ServerInfo(Sid, crate::sysinfo::SystemInfo),
+    /// Reply to a [`WsClient::SftpProps`]: `[sid, req_id, info]` with recursive
+    /// file/directory counts, total byte size, and (for single-path queries)
+    /// metadata of the target itself.
+    SftpProps(Sid, u32, SftpPropsInfo),
 }
 
 /// A real-time message sent from the client over WebSocket.
@@ -368,6 +378,11 @@ pub enum WsClient {
     /// roughly one reading in ten. A plain `f64` rejects those messages and the
     /// sample silently vanishes (see the helper's doc).
     Ping(#[serde(deserialize_with = "de_f64_from_number")] f64),
+    /// Compute properties (recursive file/dir counts, total size, and
+    /// single-target metadata) for one or more paths in a shell. `u32` is an
+    /// opaque client request id echoed back in [`WsServer::SftpProps`] so
+    /// stale replies after closing/reopening the dialog are ignored.
+    SftpProps(Sid, u32, Vec<String>),
 }
 
 /// A single entry in an SFTP directory listing.
@@ -392,6 +407,32 @@ pub struct SftpEntry {
     /// Unix permission bits including the file-type part (0o040000 directory,
     /// 0o120000 symlink, 0o100000 regular file). 0 when unknown. Never
     /// follows symlinks: `/bin` on disk shows up as a `l` entry.
+    pub mode: u32,
+}
+
+/// Aggregated properties for one or more SFTP paths (file/folder counts, total
+/// byte size, and single-target timestamps/mode).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpPropsInfo {
+    /// Cumulative size in bytes of all regular files counted.
+    pub total_size: u64,
+    /// Number of regular files counted (inside the directory for a single
+    /// directory query; across all targets and descendants for multi-select).
+    pub file_count: u64,
+    /// Number of directories counted (subdirectories inside the directory for
+    /// a single directory query; all selected directories and subdirectories
+    /// for multi-select).
+    pub dir_count: u64,
+    /// True when the walk hit the entry cap or time budget and returned a
+    /// partial summary instead of exhausting the tree or timing out.
+    pub truncated: bool,
+    /// Last modification time (Unix seconds) when a single path was queried.
+    pub modified: Option<u64>,
+    /// Creation time (Unix seconds) when a single path was queried.
+    pub created: Option<u64>,
+    /// Unix permission bits (incl. file-type bits) when a single path was
+    /// queried; 0 otherwise.
     pub mode: u32,
 }
 

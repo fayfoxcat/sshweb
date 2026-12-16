@@ -151,6 +151,24 @@ export function decodeBytes(data: Uint8Array, enc: string): string {
   }
 }
 
+/** Create a stateful streaming decoder for progressive file reads so multi-byte
+ *  characters split across chunk boundaries (64 KiB first chunk, 256 KiB after)
+ *  decode cleanly. */
+export function createStreamDecoder(
+  enc: string,
+): (chunk: Uint8Array, done: boolean) => string {
+  if (enc === "latin1") {
+    return (chunk) => decodeBytes(chunk, "latin1");
+  }
+  let decoder: TextDecoder;
+  try {
+    decoder = new TextDecoder(enc);
+  } catch {
+    decoder = new TextDecoder("utf-8");
+  }
+  return (chunk, done) => decoder.decode(chunk, { stream: !done });
+}
+
 /** Encode text into bytes using the given encoding. */
 export function encodeText(text: string, enc: string): Uint8Array {
   if (enc === "utf-8") return new TextEncoder().encode(text);

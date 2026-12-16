@@ -22,6 +22,17 @@ export type WsSftpEntry = {
   mode: number;
 };
 
+/** Aggregated properties for one or more SFTP paths, see the Rust version. */
+export type WsSftpProps = {
+  totalSize: number;
+  fileCount: number;
+  dirCount: number;
+  truncated: boolean;
+  modified?: number | null;
+  created?: number | null;
+  mode: number;
+};
+
 /** Server message type, see the Rust version. */
 export type WsServer = {
   hello?: string;
@@ -38,6 +49,9 @@ export type WsServer = {
    *  here). Only this means the file is complete — see `upload.ts`. */
   sftpUploadOk?: [Sid, string, number];
   sftpData?: [Sid, string, Uint8Array];
+  /** Streaming chunk of an editor read for files > 64 KiB (64 KiB first
+   *  chunk, 256 KiB subsequent chunks): `[sid, path, offset, totalSize, bytes, done]`. */
+  sftpDataChunk?: [Sid, string, number, number, Uint8Array, boolean];
   sftpShell?: Sid;
   /** Result of an `sftpOpen` / `sftpConnect` probe: [sid to browse, initial
    *  directory, effective user, optional notice explaining a fallback]. */
@@ -90,6 +104,9 @@ export type WsServer = {
    *  connection that was opened for that shell. Persisted into the saved
    *  server config so the list keeps its distro icon across reloads. */
   serverInfo?: [Sid, WsSystemInfo];
+  /** Reply to a `sftpProps`: `[sid, reqId, info]` with recursive counts, total
+   *  byte size, and single-target timestamps/mode. */
+  sftpProps?: [Sid, number, WsSftpProps];
   error?: string;
 };
 
@@ -229,6 +246,9 @@ export type WsClient = {
    *  number is `performance.now()` — opaque to the server. Not tied to a shell:
    *  it measures the shared browser↔server socket only. */
   ping?: number;
+  /** Compute properties (recursive counts, total size, metadata) for one or
+   *  more paths in a shell; `number` is an opaque request id echoed back. */
+  sftpProps?: [Sid, number, string[]];
 };
 
 /** A command saved in the 「命令片段」 sidebar, stored server-side in the

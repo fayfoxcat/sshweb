@@ -429,5 +429,11 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
                 Ok(())
             });
         }
+        WsClient::SftpProps(id, req_id, paths) => {
+            spawn_op(session, "获取属性失败", move |s| async move {
+                s.sftp_props(id, req_id, paths).await?;
+                Ok(())
+            });
+        }
     }
 }

@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { createEventDispatcher, onDestroy, onMount } from "svelte";
+  import { createEventDispatcher, onDestroy, onMount, tick } from "svelte";
   import { cubicOut } from "svelte/easing";
   import { fly, slide } from "svelte/transition";
   import {
+    ChevronsUpIcon,
     FolderIcon,
     LocateIcon,
     RefreshCwIcon,
@@ -45,6 +46,9 @@
   import UploadPanel from "./UploadPanel.svelte";
   import FileTooltip from "./FileTooltip.svelte";
   import FilePathBar from "./FilePathBar.svelte";
+  import FilePropsDialog, {
+    type FilePropsState,
+  } from "./FilePropsDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
 
   const dispatch = createEventDispatcher<{
@@ -113,6 +117,8 @@
   let hoverY = $state(0);
 
   let deleteTarget = $state<string[] | null>(null);
+  let propsDialog = $state<FilePropsState | null>(null);
+  let nextPropsReqId = 0;
   let promptDialog = $state<{ kind: "file" | "dir"; title: string } | null>(
     null,
   );
@@ -167,6 +173,7 @@
   function applyBrowse(key: string, sid: number, targetPath: string) {
     const serverChanged = currentKey !== key;
     navDir = "fade";
+    restoreScrollOnLoad = false;
     viewShellId = sid;
     currentKey = key;
     path = targetPath;
@@ -392,12 +399,52 @@
   }
 
   const MAX_NAV_HISTORY = 200;
+  const MAX_SCROLL_SNAPSHOTS = 100;
+
+  /** Per-directory scroll snapshot (`serverKey:path` → `{ scrollTop, signature }`)
+   *  saved when leaving a directory so returning to a parent restores the exact
+   *  scroll position whenever its listing is unchanged. */
+  let scrollSnapshots = new Map<
+    string,
+    { scrollTop: number; signature: string }
+  >();
+  let restoreScrollOnLoad = false;
+
+  function listingSignature(list: WsSftpEntry[]): string {
+    return list.map((e) => `${e.isDir ? "d" : "f"}:${e.name}`).join("\0");
+  }
+
+  function scrollSnapshotKey(dirPath: string): string {
+    return `${currentKey ?? ""}:${dirPath}`;
+  }
+
+  function isAncestorDir(ancestor: string, descendant: string): boolean {
+    if (ancestor === descendant) return false;
+    if (ancestor === "/") return descendant.startsWith("/");
+    return descendant.startsWith(`${ancestor}/`);
+  }
+
+  function saveScrollSnapshot() {
+    if (!listEl || currentKey === null || searchQuery.trim() !== "") return;
+    const key = scrollSnapshotKey(path);
+    scrollSnapshots.delete(key);
+    scrollSnapshots.set(key, {
+      scrollTop: listEl.scrollTop,
+      signature: listingSignature(entries),
+    });
+    if (scrollSnapshots.size > MAX_SCROLL_SNAPSHOTS) {
+      const oldest = scrollSnapshots.keys().next().value;
+      if (oldest !== undefined) scrollSnapshots.delete(oldest);
+    }
+  }
 
   function navigateTo(
     newPath: string,
     pushTo: "history" | "forward",
     dir: "in" | "out" | "fade" = "fade",
   ) {
+    saveScrollSnapshot();
+    restoreScrollOnLoad = dir === "out" || isAncestorDir(newPath, path);
     if (pushTo === "history") {
       history.push(path);
       if (history.length > MAX_NAV_HISTORY) history.shift();
@@ -493,6 +540,16 @@
    *  on a file the user could not see (and could delete the wrong one). */
   let focusIndex = $state(-1);
   let listEl = $state<HTMLDivElement>();
+  const SCROLL_TOP_THRESHOLD = 160;
+  let showScrollTop = $state(false);
+
+  function onListScroll() {
+    showScrollTop = (listEl?.scrollTop ?? 0) > SCROLL_TOP_THRESHOLD;
+  }
+
+  function scrollToTop() {
+    listEl?.scrollTo({ top: 0, behavior: "smooth" });
+  }
 
   /** Reset the keyboard cursor whenever the rendered rows change (a new listing,
    *  a search-filter edit, truncation), so an index from the previous rows is
@@ -829,7 +886,67 @@
       case "sshInDir":
         sshInCurrentDir();
         break;
+      case "properties":
+        openProperties();
+        break;
     }
+  }
+
+  function openProperties() {
+    if (viewShellId === null) return;
+    const selectedEntries = [...selected]
+      .map((name) => entries.find((x) => x.name === name))
+      .filter((e): e is WsSftpEntry => Boolean(e));
+
+    // Single regular file: all metadata is already in the listing.
+    if (selectedEntries.length === 1 && !selectedEntries[0].isDir) {
+      propsDialog = {
+        reqId: null,
+        sid: viewShellId,
+        location: path,
+        entries: selectedEntries,
+        loading: false,
+        stats: null,
+      };
+      return;
+    }
+
+    // Multiple files with no directories: total size & count are known locally.
+    if (selectedEntries.length > 1 && selectedEntries.every((e) => !e.isDir)) {
+      const totalSize = selectedEntries.reduce((sum, e) => sum + e.size, 0);
+      propsDialog = {
+        reqId: null,
+        sid: viewShellId,
+        location: path,
+        entries: selectedEntries,
+        loading: false,
+        stats: {
+          totalSize,
+          fileCount: selectedEntries.length,
+          dirCount: 0,
+          truncated: false,
+          mode: 0,
+        },
+      };
+      return;
+    }
+
+    // Single folder, current directory, or multi-select containing folders:
+    // ask the server for recursive counts and total size.
+    const reqId = ++nextPropsReqId;
+    const targetPaths =
+      selectedEntries.length === 0
+        ? [path]
+        : selectedEntries.map((e) => join(path, e.name));
+    propsDialog = {
+      reqId,
+      sid: viewShellId,
+      location: path,
+      entries: selectedEntries,
+      loading: Boolean(srocket),
+      stats: null,
+    };
+    srocket?.send({ sftpProps: [viewShellId, reqId, targetPaths] });
   }
 
   // ---- Drag & drop move -------------------------------------------------
@@ -1157,6 +1274,15 @@
       if (suggestShell === viewShellId) {
         pathBar?.applySuggestions(suggestDir, suggestPrefix, names);
       }
+    } else if (message.sftpProps) {
+      const [propsShell, reqId, info] = message.sftpProps;
+      if (
+        propsDialog &&
+        propsDialog.sid === propsShell &&
+        propsDialog.reqId === reqId
+      ) {
+        propsDialog = { ...propsDialog, loading: false, stats: info };
+      }
     } else if (message.error) {
       applyError(message.error);
     }
@@ -1170,13 +1296,35 @@
     const loc = `${viewShellId ?? -1}:${listPath}`;
     const moved = renderedLocation !== "" && renderedLocation !== loc;
     renderedLocation = loc;
-    entries = sortEntries(list);
+    const sorted = sortEntries(list);
+    entries = sorted;
     listTruncated = truncated;
     loading = false;
     focusIndex = -1;
     if (moved) {
       listEpoch += 1;
-      if (listEl) listEl.scrollTop = 0;
+      const shouldRestore = restoreScrollOnLoad;
+      restoreScrollOnLoad = false;
+      const snap = shouldRestore
+        ? scrollSnapshots.get(scrollSnapshotKey(listPath))
+        : undefined;
+      if (snap && snap.signature === listingSignature(sorted)) {
+        // Restore after Svelte flushes the new rows into DOM; setting scrollTop
+        // synchronously would clamp against the old (possibly shorter) child list.
+        const targetTop = snap.scrollTop;
+        const epoch = listEpoch;
+        void tick().then(() => {
+          if (listEl && listEpoch === epoch) {
+            listEl.scrollTop = targetTop;
+            showScrollTop = targetTop > SCROLL_TOP_THRESHOLD;
+          }
+        });
+      } else if (listEl) {
+        listEl.scrollTop = 0;
+        showScrollTop = false;
+      }
+    } else {
+      restoreScrollOnLoad = false;
     }
     if (pendingList && pendingList.path === listPath) {
       resolvePendingList(list);
@@ -1300,6 +1448,9 @@
     if (message.startsWith("重命名失败") || message.startsWith("复制失败")) {
       moveCopyBatch = null;
       copyBytesByFrom = new Map();
+    }
+    if (message.startsWith("获取属性失败") && propsDialog?.loading) {
+      propsDialog = { ...propsDialog, loading: false };
     }
   }
 
@@ -1473,159 +1624,176 @@
   {/if}
 
   <!-- File list -->
-  <div
-    class="fm-list no-scrollbar relative flex-1 overflow-y-auto outline-none transition-opacity duration-150"
-    class:opacity-60={loading}
-    bind:this={listEl}
-    tabindex="0"
-    role="listbox"
-    aria-label={t($lang, "file.list")}
-    onkeydown={onKeydown}
-    onclick={onListClick}
-    onmousedown={onMouseNav}
-    onmouseup={onMouseNav}
-    onauxclick={onMouseNav}
-    ondragenter={onSidebarDragEnter}
-    ondragover={onSidebarDragOver}
-    ondragleave={onSidebarDragLeave}
-    ondrop={onSidebarDrop}
-    oncontextmenu={(event) => {
-      ctxEntry = null;
-      openCtxMenu(event);
-    }}
-  >
-    {#if externalDragOver}
-      <div class="pointer-events-none sticky top-0 z-20 h-0">
-        <div
-          class="mx-2 mt-1 rounded-md border-2 border-dashed border-indigo-400/80 bg-indigo-500/15 px-3 py-1.5 text-center text-xs text-indigo-200 backdrop-blur-sm"
-          transition:fly={{ y: -6, duration: 140, easing: cubicOut }}
-        >
-          {t($lang, "file.titleUploadMenu")}
+  <div class="relative flex min-h-0 flex-1 flex-col">
+    <div
+      class="fm-list relative flex-1 overflow-y-auto outline-none transition-opacity duration-150"
+      class:opacity-60={loading}
+      bind:this={listEl}
+      tabindex="0"
+      role="listbox"
+      aria-label={t($lang, "file.list")}
+      onscroll={onListScroll}
+      onkeydown={onKeydown}
+      onclick={onListClick}
+      onmousedown={onMouseNav}
+      onmouseup={onMouseNav}
+      onauxclick={onMouseNav}
+      ondragenter={onSidebarDragEnter}
+      ondragover={onSidebarDragOver}
+      ondragleave={onSidebarDragLeave}
+      ondrop={onSidebarDrop}
+      oncontextmenu={(event) => {
+        ctxEntry = null;
+        openCtxMenu(event);
+      }}
+    >
+      {#if externalDragOver}
+        <div class="pointer-events-none sticky top-0 z-20 h-0">
+          <div
+            class="mx-2 mt-1 rounded-md border-2 border-dashed border-indigo-400/80 bg-indigo-500/15 px-3 py-1.5 text-center text-xs text-indigo-200 backdrop-blur-sm"
+            transition:fly={{ y: -6, duration: 140, easing: cubicOut }}
+          >
+            {t($lang, "file.titleUploadMenu")}
+          </div>
         </div>
-      </div>
-    {/if}
-    {#if loading && entries.length === 0}
-      <div class="flex items-center gap-2 px-3 py-2 text-xs text-zinc-500">
-        <RefreshCwIcon size="12" class="animate-spin" />
-        {t($lang, "file.loading")}
-      </div>
-    {/if}
-    {#key listEpoch}
-      <div class="fm-dir-{navDir}">
-        {#if path !== "/"}
-          <div
-            class="flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm text-zinc-400 transition-colors hover:bg-zinc-800 {dropUpActive
-              ? 'bg-indigo-600/40 shadow-[inset_3px_0_0_0_#818cf8]'
-              : ''}"
-            role="button"
-            tabindex="-1"
-            ondblclick={goUp}
-            onkeydown={noop}
-            use:droppable={{
-              onDragOver: onUpRowDragOver,
-              onDrop: onUpRowDrop,
-              onDragLeave: onUpRowDragLeave,
-            }}
-            title={t($lang, "file.upDir")}
-          >
-            <FolderIcon size="16" class="shrink-0 text-amber-400" />
-            <span class="flex-1 truncate font-mono">...</span>
-          </div>
-        {/if}
-
-        {#each visibleEntries as entry, idx (entry.name)}
-          {@const type = fileType(entry.name)}
-          {@const isDragged = dragSourceNames.includes(entry.name)}
-          <div
-            data-idx={idx}
-            role="option"
-            tabindex="-1"
-            aria-selected={selected.has(entry.name)}
-            draggable="true"
-            class="group flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm transition-all duration-150 {selected.has(
-              entry.name,
-            )
-              ? 'bg-[#2A4371] text-zinc-100 shadow-[inset_3px_0_0_0_#60a5fa]'
-              : 'text-zinc-300 hover:bg-zinc-800'} {dropTargetName ===
-            entry.name
-              ? 'bg-sky-600/40 shadow-[inset_3px_0_0_0_#7dd3fc]'
-              : ''} {isDragged ? 'opacity-40' : ''}"
-            onkeydown={noop}
-            use:draggable={{
-              key: entry.name,
-              onStart: onEntryDragStart,
-              onEnd: onEntryDragEnd,
-            }}
-            use:droppable={{
-              onDragOver: (event) => onDropTargetDragOver(entry, event),
-              onDrop: (event) => onDropTargetDrop(entry, event),
-              onDragLeave: onDropTargetDragLeave,
-            }}
-            onclick={(event) => {
-              if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
-              else if (event.shiftKey) rangeSelect(entry.name);
-              else selectOnly(entry.name);
-            }}
-            oncontextmenu={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
-              else if (event.shiftKey) rangeSelect(entry.name);
-              else if (!isSelected(entry.name)) selectOnly(entry.name);
-              ctxEntry = entry;
-              openCtxMenu(event);
-            }}
-            ondblclick={() => {
-              if (entry.isDir) enterDir(entry.name);
-              else openEditor(entry);
-            }}
-            onmousemove={(e) => showHover(e, entry)}
-            onmouseleave={hideHover}
-          >
-            {#if entry.isDir}
+      {/if}
+      {#if loading && entries.length === 0}
+        <div class="flex items-center gap-2 px-3 py-2 text-xs text-zinc-500">
+          <RefreshCwIcon size="12" class="animate-spin" />
+          {t($lang, "file.loading")}
+        </div>
+      {/if}
+      {#key listEpoch}
+        <div class="fm-dir-{navDir}">
+          {#if path !== "/"}
+            <div
+              class="flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm text-zinc-400 transition-colors hover:bg-zinc-800 {dropUpActive
+                ? 'bg-indigo-600/40 shadow-[inset_3px_0_0_0_#818cf8]'
+                : ''}"
+              role="button"
+              tabindex="-1"
+              ondblclick={goUp}
+              onkeydown={noop}
+              use:droppable={{
+                onDragOver: onUpRowDragOver,
+                onDrop: onUpRowDrop,
+                onDragLeave: onUpRowDragLeave,
+              }}
+              title={t($lang, "file.upDir")}
+            >
               <FolderIcon size="16" class="shrink-0 text-amber-400" />
-            {:else}
-              {@const Icon = type.icon}
-              <Icon size="16" class={`shrink-0 ${type.color}`} />
-            {/if}
+              <span class="flex-1 truncate font-mono">...</span>
+            </div>
+          {/if}
 
-            {#if renamingName === entry.name}
-              <input
-                bind:this={renameInput}
-                bind:value={renameValue}
-                class="flex-1 rounded border border-indigo-500 bg-zinc-900 px-1 py-0.5 text-sm text-zinc-100 outline-none"
-                use:enterEscape={{
-                  onEnter: commitRename,
-                  onEscape: cancelRename,
-                  stopPropagation: true,
-                }}
-                onclick={(event) => event.stopPropagation()}
-                onblur={commitRename}
-              />
-            {:else}
+          {#each visibleEntries as entry, idx (entry.name)}
+            {@const type = fileType(entry.name)}
+            {@const isDragged = dragSourceNames.includes(entry.name)}
+            <div
+              data-idx={idx}
+              role="option"
+              tabindex="-1"
+              aria-selected={selected.has(entry.name)}
+              draggable="true"
+              class="group flex cursor-pointer select-none items-center gap-2 px-3 py-1.5 text-sm transition-all duration-150 {selected.has(
+                entry.name,
+              )
+                ? 'bg-[#2A4371] text-zinc-100 shadow-[inset_3px_0_0_0_#60a5fa]'
+                : 'text-zinc-300 hover:bg-zinc-800'} {dropTargetName ===
+              entry.name
+                ? 'bg-sky-600/40 shadow-[inset_3px_0_0_0_#7dd3fc]'
+                : ''} {isDragged ? 'opacity-40' : ''}"
+              onkeydown={noop}
+              use:draggable={{
+                key: entry.name,
+                onStart: onEntryDragStart,
+                onEnd: onEntryDragEnd,
+              }}
+              use:droppable={{
+                onDragOver: (event) => onDropTargetDragOver(entry, event),
+                onDrop: (event) => onDropTargetDrop(entry, event),
+                onDragLeave: onDropTargetDragLeave,
+              }}
+              onclick={(event) => {
+                if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
+                else if (event.shiftKey) rangeSelect(entry.name);
+                else selectOnly(entry.name);
+              }}
+              oncontextmenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.ctrlKey || event.metaKey) toggleSelect(entry.name);
+                else if (event.shiftKey) rangeSelect(entry.name);
+                else if (!isSelected(entry.name)) selectOnly(entry.name);
+                ctxEntry = entry;
+                openCtxMenu(event);
+              }}
+              ondblclick={() => {
+                if (entry.isDir) enterDir(entry.name);
+                else openEditor(entry);
+              }}
+              onmousemove={(e) => showHover(e, entry)}
+              onmouseleave={hideHover}
+            >
+              {#if entry.isDir}
+                <FolderIcon size="16" class="shrink-0 text-amber-400" />
+              {:else}
+                {@const Icon = type.icon}
+                <Icon size="16" class={`shrink-0 ${type.color}`} />
+              {/if}
+
+              {#if renamingName === entry.name}
+                <input
+                  bind:this={renameInput}
+                  bind:value={renameValue}
+                  class="flex-1 rounded border border-indigo-500 bg-zinc-900 px-1 py-0.5 text-sm text-zinc-100 outline-none"
+                  use:enterEscape={{
+                    onEnter: commitRename,
+                    onEscape: cancelRename,
+                    stopPropagation: true,
+                  }}
+                  onclick={(event) => event.stopPropagation()}
+                  onblur={commitRename}
+                />
+              {:else}
+                <span
+                  class="min-w-0 flex-1 truncate"
+                  class:text-sky-300={entry.isLink}
+                >
+                  {entry.name}
+                </span>
+              {/if}
+
+              {#if !entry.isDir}
+                <span
+                  class="fm-size shrink-0 whitespace-nowrap text-right text-xs tabular-nums text-zinc-500"
+                >
+                  {formatSize(entry.size)}
+                </span>
+              {/if}
+
               <span
-                class="min-w-0 flex-1 truncate"
-                class:text-sky-300={entry.isLink}
+                class="fm-mode w-16 shrink-0 text-right font-mono text-[10px] text-zinc-600"
               >
-                {entry.name}
+                {formatMode(entry.mode)}
               </span>
-            {/if}
-
-            <span
-              class="fm-mode w-16 shrink-0 ml-1.5 font-mono text-[10px] text-zinc-600"
-            >
-              {formatMode(entry.mode)}
-            </span>
-
-            <span
-              class="fm-size w-20 shrink-0 text-right text-xs text-zinc-500"
-            >
-              {entry.isDir ? "" : formatSize(entry.size)}
-            </span>
-          </div>
-        {/each}
-      </div>
-    {/key}
+            </div>
+          {/each}
+        </div>
+      {/key}
+    </div>
+    {#if showScrollTop}
+      <button
+        type="button"
+        class="absolute bottom-3 right-3 z-20 flex h-7 w-7 items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900/90 text-zinc-300 shadow-lg backdrop-blur-sm transition-colors hover:border-zinc-500 hover:bg-zinc-800 hover:text-zinc-100"
+        onclick={scrollToTop}
+        title={t($lang, "file.scrollToTop")}
+        aria-label={t($lang, "file.scrollToTop")}
+        transition:fly={{ y: 8, duration: 140, easing: cubicOut }}
+      >
+        <ChevronsUpIcon size="15" />
+      </button>
+    {/if}
   </div>
 
   {#if hoverEntry}
@@ -1718,6 +1886,8 @@
   }}
   on:cancel={() => (overwriteDialog = null)}
 />
+
+<FilePropsDialog state={propsDialog} onClose={() => (propsDialog = null)} />
 
 <svelte:window onclick={closeCtxMenu} />
 

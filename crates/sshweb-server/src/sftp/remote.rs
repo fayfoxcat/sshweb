@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use openssh_sftp_client::{file::File, fs::Fs, Sftp};
 
 use super::pool::{with_remote, SftpPool};
 use super::MAX_LIST_ENTRIES;
-use crate::web::protocol::{ServerConfig, SftpEntry};
+use crate::web::protocol::{ServerConfig, SftpEntry, SftpPropsInfo};
 
 /// Combine the permission bits and the file-type bits of a [`MetaData`] into
 /// the `mode` field of an [`SftpEntry`] (which includes the type part, like
@@ -835,4 +836,160 @@ where
     }
     progress(total);
     Ok(())
+}
+
+/// Cap on entries inspected during a single remote properties summary.
+const MAX_REMOTE_PROPS_ENTRIES: u64 = 100_000;
+/// Wall-clock budget for a remote properties walk: stays comfortably below the
+/// 30 s `remote_timeout` (已知坑 20) so a huge remote tree returns a clean
+/// partial summary (`truncated = true`) instead of invalidating the SFTP pool.
+const REMOTE_PROPS_BUDGET: Duration = Duration::from_secs(20);
+
+/// Recursively walk a remote directory for [`props_remote`].
+///
+/// Uses `DirEntry::metadata()` directly from `read_dir` instead of issuing a
+/// separate `lstat` per child (avoiding O(N) extra round trips), closes each
+/// directory handle before descending into its subdirectories so we never hold
+/// dozens of concurrent SFTP dir handles open, skips symlinks and caps depth
+/// at 32 (已知坑 15/17).
+async fn walk_remote_props(
+    client: &Sftp,
+    dir_path: &str,
+    depth: u32,
+    deadline: Instant,
+    visited: &mut u64,
+    info: &mut SftpPropsInfo,
+) {
+    if depth > 32 || info.truncated {
+        return;
+    }
+    let subdirs = {
+        let mut fs = client.fs();
+        let Ok(dir) = fs.open_dir(dir_path).await else {
+            return;
+        };
+        let rd = dir.read_dir();
+        futures_util::pin_mut!(rd);
+        let mut subs = Vec::new();
+        let base = dir_path.trim_end_matches('/');
+        while let Some(item) = rd.next().await {
+            if *visited >= MAX_REMOTE_PROPS_ENTRIES || Instant::now() >= deadline {
+                info.truncated = true;
+                break;
+            }
+            let Ok(entry) = item else { continue };
+            let name = name_of(&entry);
+            if !is_safe_child_name(&name) {
+                continue;
+            }
+            let md = entry.metadata();
+            if md.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                continue;
+            }
+            *visited += 1;
+            if md.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                info.dir_count += 1;
+                if depth < 32 {
+                    subs.push(format!("{base}/{name}"));
+                }
+            } else {
+                info.file_count += 1;
+                info.total_size = info.total_size.saturating_add(md.len().unwrap_or(0));
+            }
+        }
+        subs
+    };
+    for sub in subdirs {
+        if info.truncated {
+            break;
+        }
+        Box::pin(walk_remote_props(
+            client,
+            &sub,
+            depth + 1,
+            deadline,
+            visited,
+            info,
+        ))
+        .await;
+    }
+}
+
+/// Compute properties (recursive file/folder counts, total byte size, and
+/// single-target metadata) for one or more remote paths.
+pub async fn props_remote(
+    pool: &SftpPool,
+    server: &ServerConfig,
+    paths: &[String],
+) -> Result<SftpPropsInfo> {
+    let sftp = pool.client(server).await?;
+    let deadline = Instant::now() + REMOTE_PROPS_BUDGET;
+    let mut visited = 0u64;
+    let mut info = SftpPropsInfo::default();
+
+    if paths.len() == 1 {
+        let mut fs = sftp.fs();
+        let link_meta = fs
+            .symlink_metadata(&paths[0])
+            .await
+            .with_context(|| format!("SFTP stat failed: {}", paths[0]))?;
+        let is_link = link_meta
+            .file_type()
+            .map(|t| t.is_symlink())
+            .unwrap_or(false);
+        let meta = if is_link {
+            fs.metadata(&paths[0]).await.unwrap_or(link_meta)
+        } else {
+            link_meta
+        };
+        drop(fs);
+        info.mode = entry_mode(&meta);
+        info.modified = meta.modified().map(|t| t.into_raw() as u64);
+        // SFTP v3 exposes no creation time.
+        info.created = None;
+        if meta.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            walk_remote_props(&sftp, &paths[0], 1, deadline, &mut visited, &mut info).await;
+        } else {
+            info.file_count = 1;
+            info.total_size = meta.len().unwrap_or(0);
+        }
+        return Ok(info);
+    }
+
+    for path in paths {
+        if visited >= MAX_REMOTE_PROPS_ENTRIES || Instant::now() >= deadline {
+            info.truncated = true;
+            break;
+        }
+        let mut fs = sftp.fs();
+        let Ok(link_meta) = fs.symlink_metadata(path).await else {
+            continue;
+        };
+        let is_link = link_meta
+            .file_type()
+            .map(|t| t.is_symlink())
+            .unwrap_or(false);
+        if is_link {
+            visited += 1;
+            if let Ok(tmd) = fs.metadata(path).await {
+                if tmd.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    info.dir_count += 1;
+                } else {
+                    info.file_count += 1;
+                    info.total_size = info.total_size.saturating_add(tmd.len().unwrap_or(0));
+                }
+            }
+            continue;
+        }
+        drop(fs);
+        visited += 1;
+        if link_meta.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            info.dir_count += 1;
+            walk_remote_props(&sftp, path, 1, deadline, &mut visited, &mut info).await;
+        } else {
+            info.file_count += 1;
+            info.total_size = info.total_size.saturating_add(link_meta.len().unwrap_or(0));
+        }
+    }
+    Ok(info)
 }

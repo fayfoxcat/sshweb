@@ -46,6 +46,20 @@
 @layer base {
     body {
         color-scheme: dark;
+        user-select: none;
+        -webkit-user-select: none;
+    }
+
+    /* Only allow text selection in focused inputs/textareas, the CodeMirror
+       editor, and xterm terminal output; UI chrome (sidebars, tooltips,
+       path display, server cards, dialog labels) stays unselectable. */
+    input:focus,
+    textarea:focus,
+    [contenteditable="true"]:focus,
+    .cm-editor .cm-content,
+    .xterm {
+        user-select: text;
+        -webkit-user-select: text;
     }
 }
 
@@ -116,34 +130,38 @@
     }
 }
 
-/* Thin, translucent scrollbar shared by the terminal (xterm) and the
-   CodeMirror editor (previously duplicated in XTerm.svelte and
-   CodeEditor.svelte). The editor's extra `height` is harmless for xterm's
-   vertical-only scrollbar, so both look identical. */
+/* Thin, translucent scrollbar shared by the terminal (xterm), the CodeMirror
+   editor, and the SFTP file list (.fm-list). The editor's extra `height` is
+   harmless for vertical-only scrollbars, so all three look identical. */
 .xterm-viewport,
-.cm-editor .cm-scroller {
+.cm-editor .cm-scroller,
+.fm-list {
     scrollbar-width: thin;
     scrollbar-color: rgba(255, 255, 255, 0.15) transparent;
 }
 
 .xterm-viewport::-webkit-scrollbar,
-.cm-editor .cm-scroller::-webkit-scrollbar {
+.cm-editor .cm-scroller::-webkit-scrollbar,
+.fm-list::-webkit-scrollbar {
     width: 6px;
     height: 6px;
 }
 
 .xterm-viewport::-webkit-scrollbar-track,
-.cm-editor .cm-scroller::-webkit-scrollbar-track {
+.cm-editor .cm-scroller::-webkit-scrollbar-track,
+.fm-list::-webkit-scrollbar-track {
     background: transparent;
 }
 
 .xterm-viewport::-webkit-scrollbar-thumb,
-.cm-editor .cm-scroller::-webkit-scrollbar-thumb {
+.cm-editor .cm-scroller::-webkit-scrollbar-thumb,
+.fm-list::-webkit-scrollbar-thumb {
     background: rgba(255, 255, 255, 0.15);
     border-radius: 3px;
 }
 
 .xterm-viewport::-webkit-scrollbar-thumb:hover,
-.cm-editor .cm-scroller::-webkit-scrollbar-thumb:hover {
+.cm-editor .cm-scroller::-webkit-scrollbar-thumb:hover,
+.fm-list::-webkit-scrollbar-thumb:hover {
     background: rgba(255, 255, 255, 0.25);
 }

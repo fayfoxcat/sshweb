@@ -23,7 +23,7 @@
 </script>
 
 <aside
-  class="relative flex shrink-0 flex-col overflow-hidden border-r border-zinc-800 bg-zinc-900/60"
+  class="relative flex shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/60"
   class:transition-[width]={!dragging}
   class:duration-200={!dragging}
   class:ease-out={!dragging}
@@ -31,11 +31,16 @@
   style:width={widthCss}
   class:cursor-col-resize={dragging}
 >
-  {@render children?.()}
+  <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+    {@render children?.()}
+  </div>
   {#if showHandle}
+    <!-- Positioned just outside the right border (1px overlap on the border
+         line, extending 4px into the adjacent pane) so the resize hit-target
+         never overlaps the sidebar's internal 6px vertical scrollbar. -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="absolute inset-y-0 right-0 w-1.5 cursor-col-resize transition-colors hover:bg-indigo-500/40 active:bg-indigo-500/60"
+      class="absolute inset-y-0 left-full z-20 -ml-[1px] w-[5px] cursor-col-resize transition-colors hover:bg-indigo-500/40 active:bg-indigo-500/60"
       class:bg-indigo-500={dragging}
       onpointerdown={resize.onStart}
       onpointermove={resize.onMove}

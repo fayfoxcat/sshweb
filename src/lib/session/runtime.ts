@@ -109,6 +109,15 @@ type RuntimeEnv = {
   /** Editor-read interception: true when the `sftpData` was consumed. `sid` is
    *  the shell the editor belongs to (a path may exist on several servers). */
   routeEditorData: (sid: number, path: string, data: Uint8Array) => boolean;
+  /** Streaming editor-read chunk for larger files (`sftpDataChunk`). */
+  routeEditorChunk: (
+    sid: number,
+    path: string,
+    offset: number,
+    total: number,
+    data: Uint8Array,
+    done: boolean,
+  ) => boolean;
   /** A save (`sftpWrite`) was acknowledged: reset the editor's diff baseline
    *  and clear its "modified" indicator for `sid:path`. */
   routeEditorSave: (sid: number, path: string) => void;
@@ -300,6 +309,11 @@ export function createSessionRuntime(env: RuntimeEnv) {
         env.routeEditorData(sid, name, bytes);
         return;
       }
+      if (message.sftpDataChunk) {
+        const [sid, name, offset, total, bytes, done] = message.sftpDataChunk;
+        env.routeEditorChunk(sid, name, offset, total, bytes, done);
+        return;
+      }
       if (message.shellsMeta) {
         // Reconnect replay: restore tab titles (empty labels keep the default).
         const meta = message.shellsMeta;
@@ -349,6 +363,10 @@ export function createSessionRuntime(env: RuntimeEnv) {
         // Path-bar autocomplete reply: same sidebar, same router. It is a
         // *suggestion* reply (never an error), so it must not be mistaken for
         // a listing by the upload/bookkeeping paths above.
+        env.onFileMessage(message);
+        return;
+      }
+      if (message.sftpProps) {
         env.onFileMessage(message);
         return;
       }

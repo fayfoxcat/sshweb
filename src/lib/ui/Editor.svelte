@@ -125,6 +125,7 @@
     CornerUpLeftIcon,
     CornerUpRightIcon,
     MinusIcon,
+    RefreshCwIcon,
     RotateCcwIcon,
     SaveIcon,
     SearchIcon,
@@ -136,6 +137,7 @@
   import { makeToast } from "$lib/toast";
   import type { Srocket } from "$lib/srocket";
   import {
+    createStreamDecoder,
     decodeBytes,
     encodeText,
     ENCODINGS,
@@ -186,10 +188,11 @@
   let encodingMenu = $state(false);
 
   let edited = $state(false);
-  /** Light mode (big file: no highlighting / diff / search, 坑 5). Decided from
-   *  the **decoded text** as soon as the bytes arrive — `CodeEditor` cannot
-   *  decide this itself: it mounts before the read reply and its content is
-   *  handed over afterwards. `null` = no content decoded yet. */
+  /** Light mode (big file: no highlighting / diff, search stays enabled, 坑 5).
+   *  Decided from the **decoded text** as soon as the bytes arrive —
+   *  `CodeEditor` cannot decide this itself: it mounts before the read reply
+   *  and its content is handed over afterwards. `null` = no content decoded
+   *  yet. */
   let lightMode = $state<boolean | null>(null);
   let cursorLine = $state(1);
   let cursorCol = $state(1);
@@ -259,6 +262,33 @@
   });
 
   let pendingBytes = $state<Uint8Array | null>(null);
+  let loading = $state(true);
+  /** Non-null while a large file (> 256 KiB) is streaming chunks in the
+   *  background after the first screen has already rendered. */
+  let streamState = $state<{ loaded: number; total: number } | null>(null);
+  let streamChunks: Uint8Array[] = [];
+  let streamBytes = 0;
+  let streamLineCount = 1;
+  let streamDecode: ((chunk: Uint8Array, done: boolean) => string) | null =
+    null;
+
+  /** Files larger than 512 KiB start directly in light mode on chunk 0 so we
+   *  never build a full-mode view only to tear it down mid-stream. */
+  const STREAM_LIGHT_BYTES = 512 * 1024;
+
+  /** Fast newline counter without allocating a `split("\n")` array. */
+  function countNewlinesUpTo(text: string, stopAt: number): number {
+    let count = 0;
+    let idx = -1;
+    while ((idx = text.indexOf("\n", idx + 1)) !== -1) {
+      if (++count >= stopAt) return count;
+    }
+    return count;
+  }
+
+  function exceedsLineLimit(text: string, limit: number): boolean {
+    return countNewlinesUpTo(text, limit) >= limit;
+  }
 
   // ---- Unsaved-draft persistence (survives a browser refresh) -----------
   // The table itself lives in this component's **module script** (shared by
@@ -331,15 +361,89 @@
 
   // ---- Load content ------------------------------------------------------
   function loadContent(data: Uint8Array) {
+    loading = false;
+    streamState = null;
+    streamChunks = [];
+    streamBytes = 0;
+    streamDecode = null;
     pendingBytes = data;
     const text = decodeBytes(data, encoding);
-    // Decide the editor mode **before** handing the text over: the content of
-    // a restored/reloaded tab arrives after `CodeEditor` mounted, so a check
-    // made there would always see the empty document and never downgrade.
-    lightMode = text.split("\n").length > LIGHT_MODE_LINE_LIMIT;
+    // Decide the editor mode **before** handing the text over: passing
+    // `lightMode` into `setDoc` ensures `CodeEditor` never dispatches a big
+    // file into a full-mode view right before rebuilding in light mode.
+    lightMode = exceedsLineLimit(text, LIGHT_MODE_LINE_LIMIT);
     suppressingClear = true;
     setEdited(false);
-    editor?.setDoc(text);
+    editor?.setDoc(text, lightMode);
+    restoreDraft();
+    suppressingClear = false;
+  }
+
+  /** Progressive chunk handler for files > 256 KiB (`sftpDataChunk`):
+   *  renders the first chunk immediately and appends remaining chunks in the
+   *  background, unlocking save once the final chunk arrives. */
+  function loadChunk(
+    offset: number,
+    total: number,
+    chunk: Uint8Array,
+    done: boolean,
+  ) {
+    if (offset === 0) {
+      loading = false;
+      pendingBytes = null;
+      streamChunks = [chunk];
+      streamBytes = chunk.length;
+      streamDecode = createStreamDecoder(encoding);
+      const firstText = streamDecode(chunk, done);
+      streamLineCount = 1 + countNewlinesUpTo(firstText, LIGHT_MODE_LINE_LIMIT);
+      lightMode =
+        total > STREAM_LIGHT_BYTES || streamLineCount > LIGHT_MODE_LINE_LIMIT;
+      suppressingClear = true;
+      setEdited(false);
+      editor?.beginStream(firstText, lightMode);
+      if (done) {
+        finalizeStream();
+      } else {
+        streamState = { loaded: chunk.length, total };
+      }
+      return;
+    }
+
+    if (!streamDecode) return;
+    streamChunks.push(chunk);
+    streamBytes += chunk.length;
+    const chunkText = streamDecode(chunk, done);
+    if (!lightMode) {
+      streamLineCount += countNewlinesUpTo(
+        chunkText,
+        LIGHT_MODE_LINE_LIMIT + 1 - streamLineCount,
+      );
+      if (streamLineCount > LIGHT_MODE_LINE_LIMIT) lightMode = true;
+    }
+    editor?.appendStream(chunkText);
+    if (done) {
+      finalizeStream();
+    } else {
+      streamState = {
+        loaded: streamBytes,
+        total: Math.max(total, streamBytes),
+      };
+    }
+  }
+
+  function finalizeStream() {
+    const merged = new Uint8Array(streamBytes);
+    let pos = 0;
+    for (const part of streamChunks) {
+      merged.set(part, pos);
+      pos += part.length;
+    }
+    pendingBytes = merged;
+    streamChunks = [];
+    streamBytes = 0;
+    streamDecode = null;
+    streamState = null;
+    editor?.finishStream();
     restoreDraft();
     suppressingClear = false;
   }
@@ -445,6 +549,11 @@
     clearDraft();
     savePending = false;
     saveText = "";
+    loading = true;
+    streamState = null;
+    streamChunks = [];
+    streamBytes = 0;
+    streamDecode = null;
     setEdited(false);
     onReload();
     makeToast({ kind: "info", message: t($lang, "editor.reloaded") });
@@ -504,6 +613,15 @@
     loadContent(data);
   }
 
+  export function loadFileChunk(
+    offset: number,
+    total: number,
+    chunk: Uint8Array,
+    done: boolean,
+  ) {
+    loadChunk(offset, total, chunk, done);
+  }
+
   /** Reset the diff baseline and clear the "modified" indicator when the
    *  server acknowledges a save (`sftpOk`). */
   let savePending = false;
@@ -526,7 +644,11 @@
 
   /** File size in human form; `-` until the content bytes have arrived. */
   let fileSizeText = $derived(
-    pendingBytes ? formatSize(pendingBytes.length) : "-",
+    pendingBytes
+      ? formatSize(pendingBytes.length)
+      : streamState
+        ? formatSize(streamState.total)
+        : "-",
   );
 </script>
 
@@ -599,6 +721,7 @@
           class="icon-btn flex items-center gap-1"
           onclick={() => (encodingMenu = !encodingMenu)}
           onpointerdown={(e) => e.stopPropagation()}
+          disabled={streamState !== null}
           title={t($lang, "editor.encoding")}
         >
           <span class="text-xs uppercase">{encoding}</span>
@@ -643,17 +766,17 @@
         class="icon-btn"
         onclick={revert}
         onpointerdown={(e) => e.stopPropagation()}
+        disabled={streamState !== null}
         title={t($lang, "editor.revert")}
       >
         <RotateCcwIcon size="16" />
       </button>
       <button
-        class="icon-btn disabled:opacity-40"
+        class="icon-btn"
         class:bg-zinc-700={searchOpen}
         class:text-zinc-100={searchOpen}
         onclick={() => editor?.toggleSearch()}
         onpointerdown={(e) => e.stopPropagation()}
-        disabled={lightMode === true}
         title={t($lang, "editor.search")}
       >
         <SearchIcon size="16" />
@@ -662,7 +785,7 @@
         class="icon-btn flex items-center gap-1 text-emerald-400 hover:bg-emerald-900/40 disabled:opacity-40"
         onclick={save}
         onpointerdown={(e) => e.stopPropagation()}
-        disabled={!edited}
+        disabled={!edited || streamState !== null}
         title={t($lang, "editor.save")}
       >
         <SaveIcon size="16" />
@@ -690,7 +813,20 @@
       class="flex items-center gap-4 border-t border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-400"
     >
       <span class="max-w-[520px] truncate">{filePath}</span>
-      {#if lightMode}
+      {#if streamState}
+        <span class="inline-flex items-center gap-1 text-indigo-300">
+          <RefreshCwIcon size="11" class="animate-spin" />
+          {t($lang, "editor.loadingProgress", {
+            loaded: formatSize(streamState.loaded),
+            total: formatSize(streamState.total),
+          })}
+        </span>
+      {:else if loading && pendingBytes === null}
+        <span class="inline-flex items-center gap-1 text-zinc-400">
+          <RefreshCwIcon size="11" class="animate-spin" />
+          {t($lang, "editor.loading")}
+        </span>
+      {:else if lightMode}
         <span class="text-amber-400">{t($lang, "editor.lightStatus")}</span>
       {/if}
       <div class="flex-1"></div>

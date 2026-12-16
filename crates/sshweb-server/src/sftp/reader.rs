@@ -44,6 +44,9 @@ enum ReaderInner {
         file: tokio::fs::File,
         /// Number of bytes left to send in this range.
         remaining: u64,
+        /// Optional smaller size for the very first chunk (e.g. 64 KiB for
+        /// fast editor first-screen rendering) before switching to 256 KiB.
+        first_piece: Option<u32>,
     },
     /// Reading from a remote SFTP file over a continuous single-handle sliding
     /// window.
@@ -55,6 +58,10 @@ enum ReaderInner {
         /// Bytes requested per read; shrunk if the server returns a short
         /// reply.
         piece: u32,
+        /// Optional smaller size for the very first SFTP read request so the
+        /// first chunk returns faster while subsequent window slots pipeline
+        /// full `piece` (256 KiB) reads.
+        first_piece: Option<u32>,
         /// Offset of the next read request to submit.
         requested: u64,
         /// End of the requested range (exclusive).
@@ -88,11 +95,26 @@ impl DownloadReader {
         DownloadReader(ReaderInner::Remote {
             file: Some(file),
             piece: READ_PIECE_BYTES,
+            first_piece: None,
             requested: offset.min(end),
             end,
             inflight: VecDeque::with_capacity(MAX_INFLIGHT_READS),
             remainder: None,
         })
+    }
+
+    /// Use a smaller size for the very first chunk (e.g. 64 KiB) before
+    /// continuing at the default 256 KiB stride. Must be called before the
+    /// first read.
+    pub(crate) fn set_first_piece(&mut self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        match &mut self.0 {
+            ReaderInner::Local { first_piece, .. } | ReaderInner::Remote { first_piece, .. } => {
+                *first_piece = Some(bytes);
+            }
+        }
     }
 
     /// Pop the next prefetched piece without copying (remote variant; returns
@@ -102,6 +124,7 @@ impl DownloadReader {
             ReaderInner::Remote {
                 file,
                 piece,
+                first_piece,
                 requested,
                 end,
                 inflight,
@@ -113,10 +136,11 @@ impl DownloadReader {
                 let Some(file) = file.as_ref() else {
                     return Ok(None);
                 };
-                next_piece(file, piece, requested, end, inflight).await
+                next_piece(file, piece, first_piece, requested, end, inflight).await
             }
-            ReaderInner::Local { .. } => {
-                let mut buf = vec![0u8; READ_PIECE_BYTES as usize];
+            ReaderInner::Local { first_piece, .. } => {
+                let want = first_piece.take().unwrap_or(READ_PIECE_BYTES) as usize;
+                let mut buf = vec![0u8; want];
                 let n = self.read(&mut buf).await?;
                 if n == 0 {
                     Ok(None)
@@ -145,7 +169,9 @@ impl DownloadReader {
     /// Read up to `buf.len()` bytes, returning the number read (0 = EOF).
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         match &mut self.0 {
-            ReaderInner::Local { file, remaining } => {
+            ReaderInner::Local {
+                file, remaining, ..
+            } => {
                 use tokio::io::AsyncReadExt;
                 let want = (*remaining).min(buf.len() as u64) as usize;
                 if want == 0 {
@@ -158,6 +184,7 @@ impl DownloadReader {
             ReaderInner::Remote {
                 file,
                 piece,
+                first_piece,
                 requested,
                 end,
                 inflight,
@@ -169,7 +196,7 @@ impl DownloadReader {
                     let Some(file) = file.as_ref() else {
                         return Ok(0);
                     };
-                    match next_piece(file, piece, requested, end, inflight).await? {
+                    match next_piece(file, piece, first_piece, requested, end, inflight).await? {
                         Some(chunk) => chunk,
                         None => return Ok(0),
                     }
@@ -215,13 +242,15 @@ async fn abort_and_drain(inflight: &mut VecDeque<InflightRead>) {
 fn refill_window(
     file: &openssh_sftp_client::file::File,
     piece: u32,
+    first_piece: &mut Option<u32>,
     requested: &mut u64,
     end: u64,
     inflight: &mut VecDeque<InflightRead>,
 ) {
     while inflight.len() < MAX_INFLIGHT_READS && *requested < end {
+        let step = first_piece.take().unwrap_or(piece);
         let offset = *requested;
-        let want = (end - offset).min(u64::from(piece)) as u32;
+        let want = (end - offset).min(u64::from(step)) as u32;
         let mut handle = file.clone();
         let task = tokio::spawn(async move {
             use tokio::io::AsyncSeekExt;
@@ -249,11 +278,12 @@ fn refill_window(
 async fn next_piece(
     file: &openssh_sftp_client::file::File,
     piece: &mut u32,
+    first_piece: &mut Option<u32>,
     requested: &mut u64,
     end: &mut u64,
     inflight: &mut VecDeque<InflightRead>,
 ) -> Result<Option<Bytes>> {
-    refill_window(file, *piece, requested, *end, inflight);
+    refill_window(file, *piece, first_piece, requested, *end, inflight);
     let Some(entry) = inflight.pop_front() else {
         return Ok(None);
     };
@@ -289,7 +319,7 @@ async fn next_piece(
         *piece = got as u32;
         *requested = entry.offset + got;
     }
-    refill_window(file, *piece, requested, *end, inflight);
+    refill_window(file, *piece, first_piece, requested, *end, inflight);
     Ok(Some(data.freeze()))
 }
 
@@ -303,6 +333,7 @@ pub async fn reader_local(path: &str, offset: u64, length: u64) -> Result<Downlo
     Ok(DownloadReader(ReaderInner::Local {
         file,
         remaining: length,
+        first_piece: None,
     }))
 }
 

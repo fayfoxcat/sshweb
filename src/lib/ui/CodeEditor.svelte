@@ -12,10 +12,11 @@
 
   interface Props {
     filePath?: string;
-    /** Light mode (big file): no language grammar, no highlighting, no search
-     *  panel and no line diff. Decided by the **parent** from the decoded text
-     *  before the content is handed over, because a big file's content arrives
-     *  after this component mounts — see `Editor.svelte::loadContent`. */
+    /** Light mode (big file): no language grammar, no highlighting and no line
+     *  diff (search/replace stays available). Decided by the **parent** from
+     *  the decoded text before the content is handed over, because a big file's
+     *  content arrives after this component mounts — see
+     *  `Editor.svelte::loadContent`. */
     light?: boolean;
     /** Called on doc change with the current edited/dirty state. */
     onEditedChange?: (dirty: boolean) => void;
@@ -53,12 +54,25 @@
   let lightMode = $state(false);
   /** Bumped on every (re)build so an older, slower build can bail out. */
   let buildSeq = 0;
+  /** True while `build()` is awaiting async imports so `appendStream` buffers
+   *  into `docText` instead of dispatching to the soon-to-be-replaced view. */
+  let rebuilding = false;
+  /** True while progressive file chunks are still arriving (editor is
+   *  read-only so the user can browse/search the first screen without editing
+   *  a half-loaded buffer). */
+  let streaming = false;
+  /** Tracks a trailing `\r` across chunk boundaries so split `\r\n` never
+   *  turns into `\n\n`. */
+  let streamEndedWithCR = false;
+  /** Suppresses `applyDocChanges` during programmatic `setDoc`/stream appends. */
+  let suppressingDiff = false;
 
   // Diff decoration state (module refs set during setup).
   let Decoration: any;
   let RangeSet: any;
   let updateDecorations: any;
   let RangeSetBuilder: any;
+  let readOnlyComp: any = null;
   let undoCmd: any;
   let redoCmd: any;
   let openSearchPanelCmd: any;
@@ -82,9 +96,12 @@
   }
 
   /** Replace the document content, resetting the diff baseline to the new
-   *  text (a fresh load from disk). */
-  export function setDoc(text: string) {
-    applyText(text, true);
+   *  text (a fresh load from disk). Passing `targetLight` avoids dispatching a
+   *  large file into a full-mode view right before the light-mode rebuild. */
+  export function setDoc(text: string, targetLight?: boolean) {
+    streaming = false;
+    streamEndedWithCR = false;
+    applyText(text, true, targetLight);
   }
 
   /** Replace the document content, keeping the diff baseline intact. Used to
@@ -94,18 +111,94 @@
     applyText(text, false);
   }
 
+  /** Start a progressive stream with the first decoded chunk: renders the first
+   *  screen immediately in read-only mode while remaining chunks arrive. */
+  export function beginStream(firstText: string, targetLight: boolean) {
+    streaming = true;
+    streamEndedWithCR = firstText.endsWith("\r");
+    const normalized = normalizeText(firstText);
+    docText = normalized;
+    setBaselineText(normalized);
+    if (view && !rebuilding && lightMode === targetLight) {
+      suppressingDiff = true;
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: normalized },
+        effects:
+          readOnlyComp && loaded
+            ? readOnlyComp.reconfigure(loaded.EditorState.readOnly.of(true))
+            : undefined,
+      });
+      suppressingDiff = false;
+      if (!lightMode) refreshDecorations();
+    }
+  }
+
+  /** Append a subsequent decoded chunk to the end of the streaming document
+   *  (O(log N) rope insert; keeps scroll position and cursor intact). */
+  export function appendStream(chunkText: string) {
+    let raw = chunkText;
+    if (streamEndedWithCR && raw.startsWith("\n")) {
+      raw = raw.slice(1);
+    }
+    streamEndedWithCR = raw.endsWith("\r");
+    const normalized = normalizeText(raw);
+    if (!normalized) return;
+    docText += normalized;
+    originalText = docText;
+    originalLength = docText.length;
+    if (view && !rebuilding) {
+      suppressingDiff = true;
+      view.dispatch({
+        changes: { from: view.state.doc.length, insert: normalized },
+      });
+      suppressingDiff = false;
+    }
+  }
+
+  /** Finalize the progressive stream and unlock editing without rebuilding the
+   *  view. */
+  export function finishStream() {
+    streaming = false;
+    streamEndedWithCR = false;
+    originalText = docText;
+    originalLength = docText.length;
+    lineFlags = new Map();
+    if (view && !rebuilding && readOnlyComp && loaded) {
+      view.dispatch({
+        effects: readOnlyComp.reconfigure(
+          loaded.EditorState.readOnly.of(false),
+        ),
+      });
+    }
+  }
+
   /** Apply `text` to the document. `resetBaseline` also resets the diff
    *  baseline; see [`Self::setDoc`] / [`Self::replaceDoc`]. */
-  function applyText(text: string, resetBaseline: boolean) {
+  function applyText(
+    text: string,
+    resetBaseline: boolean,
+    targetLight?: boolean,
+  ) {
     text = normalizeText(text);
     docText = text;
     if (resetBaseline) {
       setBaselineText(text);
     }
-    if (view) {
+    // Mode is about to flip: skip dispatching into the old view (which would
+    // parse the grammar and compute diffs on a big file only to destroy it).
+    if (targetLight !== undefined && targetLight !== lightMode) return;
+    if (view && !rebuilding) {
+      suppressingDiff = resetBaseline;
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: text },
+        effects:
+          readOnlyComp && loaded
+            ? readOnlyComp.reconfigure(
+                loaded.EditorState.readOnly.of(streaming),
+              )
+            : undefined,
       });
+      suppressingDiff = false;
       if (!lightMode) refreshDecorations();
     }
   }
@@ -132,11 +225,11 @@
     redoCmd?.(view);
   }
 
-  /** Toggle the search/replace panel on and off. A no-op in light mode: the
-   *  panel is not part of the light-mode view at all. */
+  /** Toggle the search/replace panel on and off (available in both normal and
+   *  light mode). */
   export function toggleSearch() {
     view?.focus();
-    if (view && searchMod && !lightMode) {
+    if (view && searchMod) {
       if (searchMod.searchPanelOpen(view.state))
         searchMod.closeSearchPanel(view);
       else openSearchPanelCmd?.(view);
@@ -175,9 +268,10 @@
     } = viewMod;
     Decoration = viewMod.Decoration;
     const stateMod = await import("@codemirror/state");
-    const { EditorState, StateEffect, StateField } = stateMod;
+    const { Compartment, EditorState, StateEffect, StateField } = stateMod;
     RangeSet = stateMod.RangeSet;
     RangeSetBuilder = stateMod.RangeSetBuilder;
+    readOnlyComp = new Compartment();
     const commandsMod = await import("@codemirror/commands");
     const { history, defaultKeymap, historyKeymap, undo, redo } = commandsMod;
     const searchMod_ = await import("@codemirror/search");
@@ -220,49 +314,34 @@
     const dom = document.createElement("div");
     dom.className = "sshweb-search-panel";
 
+    const SEARCH_DEBOUNCE_MS = 150;
+    let commitTimer: ReturnType<typeof setTimeout> | null = null;
+
     const searchInput = document.createElement("input");
     searchInput.setAttribute("main-field", "true");
     searchInput.type = "text";
     searchInput.placeholder = tr("editor.findPlaceholder");
     searchInput.value = getSearchQuery(view.state).search;
-    searchInput.addEventListener("input", () => {
-      view.dispatch({
-        effects: setSearchQuery.of(
-          new SearchQuery({
-            search: searchInput.value,
-            caseSensitive: caseBtn.classList.contains("active"),
-            regexp: regexBtn.classList.contains("active"),
-          }),
-        ),
-      });
-    });
-    searchInput.addEventListener("keydown", (e: KeyboardEvent) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        findNext(view);
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        closeSearchPanel(view);
-      }
-    });
 
     const caseBtn = makeToggleBtn(tr("editor.caseSensitive"), "Aa");
     const regexBtn = makeToggleBtn(tr("editor.regexp"), ".*");
-    caseBtn.addEventListener("click", () => {
-      caseBtn.classList.toggle("active");
-      searchInput.dispatchEvent(new Event("input"));
-    });
-    regexBtn.addEventListener("click", () => {
-      regexBtn.classList.toggle("active");
-      searchInput.dispatchEvent(new Event("input"));
-    });
 
     const replaceRow = document.createElement("div");
     replaceRow.className = "sshweb-search-row";
     const replaceInput = document.createElement("input");
     replaceInput.type = "text";
     replaceInput.placeholder = tr("editor.replacePlaceholder");
-    replaceInput.addEventListener("input", () => {
+    replaceInput.value = getSearchQuery(view.state).replace;
+
+    function clearCommitTimer() {
+      if (commitTimer !== null) {
+        clearTimeout(commitTimer);
+        commitTimer = null;
+      }
+    }
+
+    function commitQuery() {
+      clearCommitTimer();
       view.dispatch({
         effects: setSearchQuery.of(
           new SearchQuery({
@@ -273,17 +352,54 @@
           }),
         ),
       });
+    }
+
+    function scheduleQuery() {
+      clearCommitTimer();
+      commitTimer = setTimeout(commitQuery, SEARCH_DEBOUNCE_MS);
+    }
+
+    searchInput.addEventListener("input", scheduleQuery);
+    searchInput.addEventListener("keydown", (e: KeyboardEvent) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commitQuery();
+        findNext(view);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        clearCommitTimer();
+        closeSearchPanel(view);
+      }
     });
-    const replaceOne = makeActionBtn(tr("editor.replaceOne"), () =>
-      replaceNext(view),
-    );
-    const replaceAllBtn = makeActionBtn(tr("editor.replaceAll"), () =>
-      replaceAll(view),
-    );
+
+    caseBtn.addEventListener("click", () => {
+      caseBtn.classList.toggle("active");
+      commitQuery();
+    });
+    regexBtn.addEventListener("click", () => {
+      regexBtn.classList.toggle("active");
+      commitQuery();
+    });
+
+    replaceInput.addEventListener("input", scheduleQuery);
+    const replaceOne = makeActionBtn(tr("editor.replaceOne"), () => {
+      commitQuery();
+      replaceNext(view);
+    });
+    const replaceAllBtn = makeActionBtn(tr("editor.replaceAll"), () => {
+      commitQuery();
+      replaceAll(view);
+    });
 
     // Prev/Next buttons.
-    const prevBtn = makeActionBtn("↑", () => findPrevious(view));
-    const nextBtn = makeActionBtn("↓", () => findNext(view));
+    const prevBtn = makeActionBtn("↑", () => {
+      commitQuery();
+      findPrevious(view);
+    });
+    const nextBtn = makeActionBtn("↓", () => {
+      commitQuery();
+      findNext(view);
+    });
 
     const searchRow = document.createElement("div");
     searchRow.className = "sshweb-search-row";
@@ -302,13 +418,17 @@
         searchInput.select();
       },
       update(update: any) {
-        if (!update.docChanged && !update.selectionSet) return;
+        if (
+          (!update.docChanged && !update.selectionSet) ||
+          commitTimer !== null
+        )
+          return;
         const q = getSearchQuery(view.state);
         searchInput.value = q.search;
         replaceInput.value = q.replace;
       },
       destroy() {
-        // The panel is removed by the library; nothing to clean up here.
+        clearCommitTimer();
       },
     } as unknown as any;
 
@@ -341,6 +461,7 @@
    *  not by the view), so no re-read from the server and no content loss. */
   async function build(isLight: boolean, selectionHead = 0) {
     const seq = ++buildSeq;
+    rebuilding = true;
     const mods = await loadModules();
     // Language support is skipped in light mode (`坑 5`: big files stay
     // unhighlighted) — and requested before the state exists, so a slow
@@ -359,9 +480,9 @@
       return;
     }
 
-    // Take the document from the live view (the user may have typed since the
-    // last `applyText`); `docText` is only the pre-mount / last-applied copy.
-    const text = view ? view.state.doc.toString() : docText;
+    // While streaming, `docText` is authoritative (chunks may have arrived
+    // while `build` awaited dynamic imports); otherwise take the live view.
+    const text = streaming || !view ? docText : view.state.doc.toString();
     docText = text;
     const hadFocus = Boolean(view?.hasFocus);
 
@@ -395,25 +516,29 @@
 
     // Track cursor + dirty state (and the search panel open/close state).
     const updateListener = EditorView.updateListener.of((update: any) => {
-      const open = lightMode ? false : searchMod_.searchPanelOpen(update.state);
+      const open = searchMod_.searchPanelOpen(update.state);
       if (open !== searchOpen) {
         searchOpen = open;
         onSearchOpenChange(open);
       }
       if (update.selectionSet || update.docChanged) {
         if (update.docChanged) {
-          // Incrementally update per-line diff flags from this exact change.
-          lineFlags = applyDocChanges(
-            update.startState.doc,
-            update.state.doc,
-            update.changes,
-            lineFlags,
-          );
-          const dirty = isDocDirty(update.state.doc);
-          // Back to the on-disk content (e.g. undo) -> nothing is modified.
-          if (!dirty) lineFlags = new Map();
-          onEditedChange(dirty);
-          if (!lightMode) refreshDecorations();
+          if (!lightMode && !suppressingDiff) {
+            // Incrementally update per-line diff flags from this exact change.
+            lineFlags = applyDocChanges(
+              update.startState.doc,
+              update.state.doc,
+              update.changes,
+              lineFlags,
+            );
+          }
+          if (!streaming) {
+            const dirty = isDocDirty(update.state.doc);
+            // Back to the on-disk content (e.g. undo) -> nothing is modified.
+            if (!dirty) lineFlags = new Map();
+            onEditedChange(dirty);
+            if (!lightMode && !suppressingDiff) refreshDecorations();
+          }
         } else {
           const head = update.state.selection.main.head;
           const line = update.state.doc.lineAt(head);
@@ -426,13 +551,18 @@
       lineNumbers(),
       history(),
       drawSelection(),
-      keymap.of([...defaultKeymap, ...historyKeymap]),
+      readOnlyComp.of(EditorState.readOnly.of(streaming)),
+      keymap.of([
+        ...defaultKeymap,
+        ...historyKeymap,
+        ...searchMod_.searchKeymap,
+      ]),
+      searchMod_.search({ top: true, createPanel: createSearchPanel }),
       updateListener,
     ];
 
     if (!isLight) {
       extensions.push(
-        keymap.of(searchMod_.searchKeymap),
         highlightActiveLine(),
         // Fallback theme for legacy StreamLanguage grammars (shell/nginx/
         // properties); modern lang-* packages bring their own highlighting.
@@ -445,13 +575,7 @@
 
     const state = EditorState.create({
       doc: text,
-      extensions: [
-        ...extensions,
-        ...(isLight
-          ? []
-          : [searchMod_.search({ top: true, createPanel: createSearchPanel })]),
-        ...langExt,
-      ],
+      extensions: [...extensions, ...langExt],
     });
 
     // Tear down the previous view only once the new one can be built, and
@@ -459,10 +583,11 @@
     view?.destroy();
     view = new EditorView({ state, parent: containerEl! });
     lightMode = isLight;
+    rebuilding = false;
     if (!isLight) refreshDecorations();
     // A rebuild drops the search panel with the old view; report that to the
     // toolbar so its button does not stay highlighted.
-    if (isLight && searchOpen) {
+    if (searchOpen) {
       searchOpen = false;
       onSearchOpenChange(false);
     }
