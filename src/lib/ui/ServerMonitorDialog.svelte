@@ -1,6 +1,6 @@
 <!-- @component Server Monitor modal opened by clicking the status bar's
      server status area. Tabs: Overview (CPU/Mem/Disk/Network/Latency),
-     Processes. -->
+     Processes, Containers (Docker / Podman / nerdctl). -->
 <script lang="ts">
   import { onDestroy } from "svelte";
   import {
@@ -15,7 +15,12 @@
 
   import { formatRateUnit, formatRateValue, formatSize } from "$lib/format";
   import { lang, t } from "$lib/i18n";
-  import { fetchHostDetail, type HostDetail } from "$lib/ops";
+  import {
+    fetchHostContainers,
+    fetchHostDetail,
+    type HostContainers,
+    type HostDetail,
+  } from "$lib/ops";
   import { linkColor, linkGlow, type LinkState } from "$lib/session/latency";
   import type { StatsData } from "$lib/session/stats";
   import { toastError } from "$lib/toast";
@@ -41,8 +46,12 @@
     onClose,
   }: Props = $props();
 
-  type MonitorTab = "overview" | "processes";
-  const MONITOR_TABS: readonly MonitorTab[] = ["overview", "processes"];
+  type MonitorTab = "overview" | "processes" | "containers";
+  const MONITOR_TABS: readonly MonitorTab[] = [
+    "overview",
+    "processes",
+    "containers",
+  ];
   let activeTab = $state<MonitorTab>("overview");
   let tabDirection = $state<1 | -1>(1);
 
@@ -51,6 +60,9 @@
     tabDirection =
       MONITOR_TABS.indexOf(next) >= MONITOR_TABS.indexOf(activeTab) ? 1 : -1;
     activeTab = next;
+    if (next === "containers" && !containersLoaded && !containersLoading) {
+      void loadContainers();
+    }
   }
 
   // ---- Host detail (Overview + Processes) --------------------------------
@@ -61,6 +73,15 @@
   let procFilter = $state("");
   let procSort = $state<"cpu" | "mem">("cpu");
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+  // ---- Container monitor (Docker / Podman / nerdctl) ---------------------
+  let containersData = $state<HostContainers | null>(null);
+  let containersLoading = $state(false);
+  let containersError = $state("");
+  let containersLoaded = false;
+  let ctrFilter = $state("");
+  let ctrStateFilter = $state<"all" | "running" | "stopped">("all");
+  let ctrSort = $state<"cpu" | "mem" | "name">("cpu");
 
   async function loadDetail(silent = false) {
     if (!silent) {
@@ -81,6 +102,34 @@
     }
   }
 
+  async function loadContainers(silent = false) {
+    if (!silent) {
+      containersLoading = true;
+      containersError = "";
+    }
+    try {
+      containersData = await fetchHostContainers(
+        sessionName,
+        activeId >= 0 ? activeId : null,
+      );
+      containersLoaded = true;
+      containersError = "";
+    } catch (err) {
+      containersError = err instanceof Error ? err.message : String(err);
+      if (!silent) toastError(err);
+    } finally {
+      containersLoading = false;
+    }
+  }
+
+  function refreshActive() {
+    if (activeTab === "containers") {
+      void loadContainers();
+    } else {
+      void loadDetail();
+    }
+  }
+
   function stopAuto() {
     if (refreshTimer) {
       clearInterval(refreshTimer);
@@ -96,9 +145,14 @@
       prevTargetKey = key;
       detail = null;
       detailError = "";
+      containersData = null;
+      containersError = "";
+      containersLoaded = false;
       void loadDetail();
+      if (activeTab === "containers") void loadContainers();
     } else if (!open && prevOpen) {
       autoRefresh = false;
+      containersLoaded = false;
       stopAuto();
     }
     prevOpen = open;
@@ -111,7 +165,11 @@
     }
     stopAuto();
     refreshTimer = setInterval(() => {
-      if (!detailLoading) void loadDetail(true);
+      if (activeTab === "containers") {
+        if (!containersLoading) void loadContainers(true);
+      } else if (!detailLoading) {
+        void loadDetail(true);
+      }
     }, 3000);
     return () => stopAuto();
   });
@@ -134,6 +192,75 @@
     );
     return filtered;
   });
+
+  let containerCounts = $derived.by(() => {
+    const list = containersData?.containers ?? [];
+    let running = 0;
+    for (const c of list) {
+      if (c.state === "running") running += 1;
+    }
+    return {
+      total: list.length,
+      running,
+      stopped: list.length - running,
+    };
+  });
+
+  let filteredContainers = $derived.by(() => {
+    const list = containersData?.containers ?? [];
+    const q = ctrFilter.trim().toLowerCase();
+    const filtered = list.filter((c) => {
+      if (ctrStateFilter === "running" && c.state !== "running") return false;
+      if (ctrStateFilter === "stopped" && c.state === "running") return false;
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.image.toLowerCase().includes(q) ||
+        c.id.toLowerCase().includes(q) ||
+        c.ports.toLowerCase().includes(q)
+      );
+    });
+    filtered.sort((a, b) => {
+      if (ctrSort === "name") return a.name.localeCompare(b.name);
+      if (ctrSort === "mem") {
+        return b.memPercent - a.memPercent || a.name.localeCompare(b.name);
+      }
+      const runDiff =
+        (b.state === "running" ? 1 : 0) - (a.state === "running" ? 1 : 0);
+      if (runDiff !== 0) return runDiff;
+      return b.cpuPercent - a.cpuPercent || a.name.localeCompare(b.name);
+    });
+    return filtered;
+  });
+
+  let activeLoading = $derived(
+    activeTab === "containers" ? containersLoading : detailLoading,
+  );
+
+  function containerStateBadge(state: string): { dot: string; pill: string } {
+    if (state === "running") {
+      return {
+        dot: "bg-emerald-400",
+        pill: "bg-emerald-950/60 text-emerald-300",
+      };
+    }
+    if (state === "paused" || state === "restarting") {
+      return {
+        dot: "bg-amber-400",
+        pill: "bg-amber-950/60 text-amber-300",
+      };
+    }
+    if (state === "dead") {
+      return {
+        dot: "bg-red-400",
+        pill: "bg-red-950/60 text-red-300",
+      };
+    }
+    return {
+      dot: "bg-zinc-500",
+      pill: "bg-zinc-800/80 text-zinc-400",
+    };
+  }
 
   function fmtKb(kb: number): string {
     return formatSize(kb * 1024);
@@ -216,13 +343,13 @@
         </button>
         <button
           type="button"
-          disabled={detailLoading}
+          disabled={activeLoading}
           class="btn-secondary-sm"
-          onclick={() => void loadDetail()}
+          onclick={refreshActive}
         >
           <RefreshCwIcon
             size="12"
-            class={detailLoading ? "animate-spin" : ""}
+            class={activeLoading ? "animate-spin" : ""}
           />
           <span>{t($lang, "file.tailRefresh")}</span>
         </button>
@@ -240,7 +367,7 @@
     <!-- Tabs -->
     <div class="border-b border-zinc-800 bg-zinc-950/60 px-4 py-2">
       <div class="tab-strip inline-flex">
-        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }] as tab}
+        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "containers", label: t($lang, "monitor.tabContainers") }] as tab}
           <button
             type="button"
             class="tab-btn {activeTab === tab.id ? 'tab-btn-active' : ''}"
@@ -519,7 +646,7 @@
                 {/if}
               </div>
             {/if}
-          {:else}
+          {:else if activeTab === "processes"}
             <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
               <div
                 class="flex min-w-[180px] flex-1 items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
@@ -615,6 +742,301 @@
                   </tbody>
                 </table>
               </div>
+            {/if}
+          {:else}
+            <!-- Containers tab -->
+            {#if containersLoading && !containersData}
+              <div
+                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
+              >
+                <RefreshCwIcon size="14" class="animate-spin" />
+                <span>{t($lang, "common.loading")}</span>
+              </div>
+            {:else}
+              {#if containersError || containersData?.error}
+                <p
+                  class="mb-3 rounded border border-red-900/60 bg-red-950/40 px-3 py-2 font-mono text-xs text-red-300"
+                >
+                  {containersError || containersData?.error}
+                </p>
+              {/if}
+
+              {#if !containersData?.runtime && !containersError && !containersData?.error}
+                <div class="py-12 text-center text-xs text-zinc-500">
+                  {t($lang, "monitor.ctrNoRuntime")}
+                </div>
+              {:else if containersData?.runtime}
+                <!-- Summary strip -->
+                <div
+                  class="mb-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs"
+                >
+                  <div
+                    class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                  >
+                    <p class="text-[11px] text-zinc-500">
+                      {t($lang, "monitor.ctrRuntime")}
+                    </p>
+                    <p class="mt-0.5 font-mono uppercase text-sky-300">
+                      {containersData.runtime}
+                    </p>
+                  </div>
+                  <div
+                    class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                  >
+                    <p class="text-[11px] text-zinc-500">
+                      {t($lang, "monitor.ctrTotal")}
+                    </p>
+                    <p class="mt-0.5 font-mono text-zinc-100 tabular-nums">
+                      {containerCounts.total}
+                    </p>
+                  </div>
+                  <div
+                    class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                  >
+                    <p class="text-[11px] text-zinc-500">
+                      {t($lang, "monitor.ctrRunning")}
+                    </p>
+                    <p class="mt-0.5 font-mono text-emerald-300 tabular-nums">
+                      {containerCounts.running}
+                    </p>
+                  </div>
+                  <div
+                    class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                  >
+                    <p class="text-[11px] text-zinc-500">
+                      {t($lang, "monitor.ctrStopped")}
+                    </p>
+                    <p class="mt-0.5 font-mono text-zinc-400 tabular-nums">
+                      {containerCounts.stopped}
+                    </p>
+                  </div>
+                </div>
+
+                <!-- Filter & Sort toolbar -->
+                <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                  <div
+                    class="flex min-w-[180px] flex-1 items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
+                  >
+                    <SearchIcon size="13" class="shrink-0 text-zinc-500" />
+                    <input
+                      type="text"
+                      bind:value={ctrFilter}
+                      placeholder={t($lang, "monitor.ctrFilterPh")}
+                      class="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
+                    />
+                  </div>
+                  <div class="tab-strip">
+                    <button
+                      type="button"
+                      class="tab-btn {ctrStateFilter === 'all'
+                        ? 'tab-btn-active'
+                        : ''}"
+                      onclick={() => (ctrStateFilter = "all")}
+                    >
+                      {t($lang, "monitor.ctrAll")}
+                    </button>
+                    <button
+                      type="button"
+                      class="tab-btn {ctrStateFilter === 'running'
+                        ? 'tab-btn-active'
+                        : ''}"
+                      onclick={() => (ctrStateFilter = "running")}
+                    >
+                      {t($lang, "monitor.ctrRunning")}
+                    </button>
+                    <button
+                      type="button"
+                      class="tab-btn {ctrStateFilter === 'stopped'
+                        ? 'tab-btn-active'
+                        : ''}"
+                      onclick={() => (ctrStateFilter = "stopped")}
+                    >
+                      {t($lang, "monitor.ctrStopped")}
+                    </button>
+                  </div>
+                  <div class="tab-strip">
+                    <button
+                      type="button"
+                      class="tab-btn {ctrSort === 'cpu'
+                        ? 'tab-btn-active'
+                        : ''}"
+                      onclick={() => (ctrSort = "cpu")}
+                    >
+                      CPU%
+                    </button>
+                    <button
+                      type="button"
+                      class="tab-btn {ctrSort === 'mem'
+                        ? 'tab-btn-active'
+                        : ''}"
+                      onclick={() => (ctrSort = "mem")}
+                    >
+                      MEM%
+                    </button>
+                    <button
+                      type="button"
+                      class="tab-btn {ctrSort === 'name'
+                        ? 'tab-btn-active'
+                        : ''}"
+                      onclick={() => (ctrSort = "name")}
+                    >
+                      {t($lang, "monitor.ctrSortName")}
+                    </button>
+                  </div>
+                </div>
+
+                {#if filteredContainers.length === 0}
+                  <div class="py-10 text-center text-xs text-zinc-500">
+                    {t($lang, "monitor.ctrEmpty")}
+                  </div>
+                {:else}
+                  <div
+                    class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
+                  >
+                    <table
+                      class="w-full min-w-[740px] table-fixed border-collapse text-left text-xs"
+                    >
+                      <colgroup>
+                        <col class="w-[27%]" />
+                        <col class="w-[16%]" />
+                        <col class="w-[9%]" />
+                        <col class="w-[17%]" />
+                        <col class="w-[17%]" />
+                        <col class="w-[14%]" />
+                      </colgroup>
+                      <thead
+                        class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
+                      >
+                        <tr>
+                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                            {t($lang, "monitor.ctrColContainer")}
+                          </th>
+                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                            {t($lang, "monitor.ctrColState")}
+                          </th>
+                          <th
+                            class="whitespace-nowrap px-2.5 py-2 text-right font-medium"
+                          >
+                            CPU%
+                          </th>
+                          <th
+                            class="whitespace-nowrap px-2.5 py-2 text-right font-medium"
+                          >
+                            {t($lang, "monitor.ctrColMem")}
+                          </th>
+                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                            {t($lang, "monitor.ctrColIo")}
+                          </th>
+                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                            {t($lang, "monitor.ctrColPorts")}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-zinc-800/60">
+                        {#each filteredContainers as c (c.id)}
+                          {@const badge = containerStateBadge(c.state)}
+                          <tr class="hover:bg-zinc-800/40">
+                            <td class="px-2.5 py-2">
+                              <div class="flex items-center gap-1.5">
+                                <span
+                                  class="select-text truncate font-medium text-zinc-100"
+                                  title={c.name}
+                                >
+                                  {c.name}
+                                </span>
+                                <span
+                                  class="shrink-0 rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-400"
+                                >
+                                  {c.id}
+                                </span>
+                              </div>
+                              <div
+                                class="mt-0.5 select-text truncate font-mono text-[11px] text-zinc-500"
+                                title={c.image}
+                              >
+                                {c.image}
+                              </div>
+                            </td>
+                            <td class="px-2.5 py-2">
+                              <span
+                                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] {badge.pill}"
+                              >
+                                <span
+                                  class="h-1.5 w-1.5 rounded-full {badge.dot}"
+                                ></span>
+                                {c.state || "-"}
+                              </span>
+                              <div
+                                class="mt-0.5 truncate text-[11px] text-zinc-500"
+                                title={c.status}
+                              >
+                                {c.status || "-"}
+                              </div>
+                            </td>
+                            <td
+                              class="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums {c.state ===
+                              'running'
+                                ? pctTextColor(c.cpuPercent)
+                                : 'text-zinc-500'}"
+                            >
+                              {c.state === "running"
+                                ? `${c.cpuPercent.toFixed(1)}%`
+                                : "-"}
+                            </td>
+                            <td class="px-2.5 py-2 text-right font-mono">
+                              {#if c.state === "running" && c.memUsage}
+                                <div
+                                  class="tabular-nums {pctTextColor(
+                                    c.memPercent,
+                                  )}"
+                                >
+                                  {c.memPercent.toFixed(1)}%
+                                </div>
+                                <div
+                                  class="mt-0.5 truncate text-[10px] text-zinc-500"
+                                  title={c.memUsage}
+                                >
+                                  {c.memUsage}
+                                </div>
+                              {:else}
+                                <span class="text-zinc-500">-</span>
+                              {/if}
+                            </td>
+                            <td class="px-2.5 py-2 font-mono text-[10px]">
+                              {#if c.state === "running" && (c.netIo || c.blockIo)}
+                                <div
+                                  class="truncate text-sky-300/90"
+                                  title={`Net: ${c.netIo}${c.pids > 0 ? ` · PIDs: ${c.pids}` : ""}`}
+                                >
+                                  N: {c.netIo || "-"}
+                                </div>
+                                <div
+                                  class="mt-0.5 truncate text-amber-300/80"
+                                  title={`Block: ${c.blockIo}${c.pids > 0 ? ` · PIDs: ${c.pids}` : ""}`}
+                                >
+                                  B: {c.blockIo || "-"}
+                                </div>
+                              {:else}
+                                <span class="text-zinc-500">-</span>
+                              {/if}
+                            </td>
+                            <td
+                              class="px-2.5 py-2 font-mono text-[11px] text-zinc-400"
+                            >
+                              <div
+                                class="select-text truncate"
+                                title={c.ports || undefined}
+                              >
+                                {c.ports || "-"}
+                              </div>
+                            </td>
+                          </tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                  </div>
+                {/if}
+              {/if}
             {/if}
           {/if}
         </div>

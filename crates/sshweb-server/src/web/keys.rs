@@ -402,8 +402,9 @@ pub(crate) async fn install_key(
             let msg = err.to_string();
             // Auth rejection during the bootstrap connection means the one-time
             // password is wrong, or the server disallows password login for the
-            // user (e.g. PermitRootLogin prohibit-password / PasswordAuthentication
-            // no) — make that actionable instead of a bare ssh error.
+            // user (e.g. PermitRootLogin prohibit-password /
+            // PasswordAuthentication no) — make that actionable instead of a
+            // bare ssh error.
             let hint = if msg.contains("authentication rejected")
                 || msg.contains("authentication failed")
             {

@@ -1150,28 +1150,23 @@ echo '===NET==='; awk 'NR>2 { sub(":", " "); if ($1 != "lo" && NF >= 10) print $
 echo '===PROC==='; (ps -eww -o pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null || ps -eo pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1') | head -n 35
 fi"#;
 
-pub(crate) async fn get_host_detail(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Query(query): Query<HostDetailQuery>,
-) -> Response {
-    if let Some(resp) = require_auth(&state, &headers) {
-        return resp;
-    }
-
+async fn exec_host_probe(
+    state: &ServerState,
+    query: &HostDetailQuery,
+    cmd: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(String, String, String), Response> {
     let mut target_server: Option<ServerConfig> = None;
     if let (Some(name), Some(id)) = (query.session.as_deref(), query.sid) {
         if let Some(session) = state.get(name) {
             match session.shell_server_config(sshweb_core::Sid(id)) {
                 Some(Some(cfg)) => target_server = Some(cfg),
                 Some(None) => {}
-                None => return error_response(StatusCode::NOT_FOUND, "终端不存在"),
+                None => return Err(error_response(StatusCode::NOT_FOUND, "终端不存在")),
             }
         }
     }
-
-    let timeout = Duration::from_secs(10);
-    let max_bytes = 128 * 1024;
 
     if let Some(mut server) = target_server {
         let target = format!("{}@{}:{}", server.username, server.host, server.port);
@@ -1181,7 +1176,7 @@ pub(crate) async fn get_host_detail(
             server.name.clone()
         };
         if let Err(err) = state.config().resolve_auth(&mut server) {
-            return error_response(StatusCode::BAD_REQUEST, err.to_string());
+            return Err(error_response(StatusCode::BAD_REQUEST, err.to_string()));
         }
         let config = state.config();
         let handle = match tokio::time::timeout(
@@ -1193,19 +1188,25 @@ pub(crate) async fn get_host_detail(
             Ok(Ok(h)) => h,
             Ok(Err(err)) => {
                 if let Some(mismatch) = err.downcast_ref::<crate::ssh::HostKeyChanged>() {
-                    return error_response_host_key(
+                    return Err(error_response_host_key(
                         StatusCode::BAD_GATEWAY,
                         mismatch.to_string(),
                         mismatch,
-                    );
+                    ));
                 }
-                return error_response(StatusCode::BAD_GATEWAY, err.to_string());
+                return Err(error_response(StatusCode::BAD_GATEWAY, err.to_string()));
             }
-            Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "SSH 连接超时"),
+            Err(_) => {
+                return Err(error_response(StatusCode::GATEWAY_TIMEOUT, "SSH 连接超时"));
+            }
         };
-        match crate::ssh::exec_capture(&handle, HOST_DETAIL_CMD, max_bytes, timeout).await {
-            Ok(out) => Json(parse_host_detail(target, name, &out.stdout)).into_response(),
-            Err(err) => error_response(StatusCode::BAD_GATEWAY, err.to_string()),
+        let res = crate::ssh::exec_capture(&handle, cmd, max_bytes, timeout).await;
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
+        match res {
+            Ok(out) => Ok((target, name, out.stdout)),
+            Err(err) => Err(error_response(StatusCode::BAD_GATEWAY, err.to_string())),
         }
     } else {
         let local_name = {
@@ -1216,12 +1217,241 @@ pub(crate) async fn get_host_detail(
                 n.trim().to_string()
             }
         };
-        let item =
-            run_local_exec("local".into(), local_name.clone(), HOST_DETAIL_CMD, timeout).await;
+        let item = run_local_exec("local".into(), local_name.clone(), cmd, timeout).await;
         if let Some(err) = item.error {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
+            return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, err));
         }
-        Json(parse_host_detail("local".into(), local_name, &item.stdout)).into_response()
+        Ok(("local".into(), local_name, item.stdout))
+    }
+}
+
+pub(crate) async fn get_host_detail(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<HostDetailQuery>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match exec_host_probe(
+        &state,
+        &query,
+        HOST_DETAIL_CMD,
+        128 * 1024,
+        Duration::from_secs(10),
+    )
+    .await
+    {
+        Ok((target, name, stdout)) => {
+            Json(parse_host_detail(target, name, &stdout)).into_response()
+        }
+        Err(resp) => resp,
+    }
+}
+
+// ---- Container monitoring (Docker / Podman / nerdctl) ----------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerDetail {
+    id: String,
+    name: String,
+    image: String,
+    state: String,
+    status: String,
+    ports: String,
+    cpu_percent: f64,
+    mem_percent: f64,
+    mem_usage: String,
+    net_io: String,
+    block_io: String,
+    pids: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostContainersResponse {
+    target: String,
+    name: String,
+    runtime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    containers: Vec<ContainerDetail>,
+}
+
+const HOST_CONTAINERS_CMD: &str = r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/sbin"
+CRT=""
+ERR=""
+for c in docker podman nerdctl; do
+  if command -v "$c" >/dev/null 2>&1; then
+    out=$("$c" ps -a --format '{{.ID}}{{"\t"}}{{.Names}}{{"\t"}}{{.Image}}{{"\t"}}{{.State}}{{"\t"}}{{.Status}}{{"\t"}}{{.Ports}}' 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      CRT="$c"
+      echo '===RUNTIME==='
+      printf '%s\n' "$CRT"
+      echo '===PS==='
+      [ -n "$out" ] && printf '%s\n' "$out"
+      if [ -n "$("$c" ps -q 2>/dev/null)" ]; then
+        echo '===STATS==='
+        "$c" stats --no-stream --format '{{.ID}}{{"\t"}}{{.CPUPerc}}{{"\t"}}{{.MemUsage}}{{"\t"}}{{.MemPerc}}{{"\t"}}{{.NetIO}}{{"\t"}}{{.BlockIO}}{{"\t"}}{{.PIDs}}' 2>/dev/null
+      fi
+      break
+    elif [ -z "$ERR" ]; then
+      ERR="$c: $(printf '%s' "$out" | head -n 1)"
+    fi
+  fi
+done
+if [ -z "$CRT" ] && [ -n "$ERR" ]; then
+  echo '===ERR==='
+  printf '%s\n' "$ERR"
+fi"#;
+
+pub(crate) async fn get_host_containers(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<HostDetailQuery>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match exec_host_probe(
+        &state,
+        &query,
+        HOST_CONTAINERS_CMD,
+        256 * 1024,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok((target, name, stdout)) => {
+            Json(parse_host_containers(target, name, &stdout)).into_response()
+        }
+        Err(resp) => resp,
+    }
+}
+
+fn short_container_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.chars().take(12).collect()
+}
+
+fn parse_pct(raw: &str) -> f64 {
+    raw.trim()
+        .trim_end_matches('%')
+        .parse::<f64>()
+        .unwrap_or(0.0)
+}
+
+fn parse_host_containers(target: String, name: String, raw: &str) -> HostContainersResponse {
+    let mut section = "";
+    let mut runtime = String::new();
+    let mut err_msg = String::new();
+    let mut containers: Vec<ContainerDetail> = Vec::new();
+    let mut stats_map: std::collections::HashMap<String, (f64, String, f64, String, String, u64)> =
+        std::collections::HashMap::new();
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(tag) = trimmed
+            .strip_prefix("===")
+            .and_then(|s| s.strip_suffix("==="))
+        {
+            section = tag;
+            continue;
+        }
+        match section {
+            "RUNTIME" if runtime.is_empty() => runtime = trimmed.to_string(),
+            "ERR" if err_msg.is_empty() => err_msg = trimmed.to_string(),
+            "PS" => {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 5 {
+                    let id = short_container_id(cols[0]);
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let cname = cols[1].trim().trim_start_matches('/').to_string();
+                    let image = cols[2].trim().to_string();
+                    let state = cols[3].trim().to_ascii_lowercase();
+                    let status = cols[4].trim().to_string();
+                    let ports = cols.get(5).map(|s| s.trim()).unwrap_or("").to_string();
+                    containers.push(ContainerDetail {
+                        id,
+                        name: cname,
+                        image,
+                        state,
+                        status,
+                        ports,
+                        cpu_percent: 0.0,
+                        mem_percent: 0.0,
+                        mem_usage: String::new(),
+                        net_io: String::new(),
+                        block_io: String::new(),
+                        pids: 0,
+                    });
+                }
+            }
+            "STATS" => {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 7 {
+                    let id = short_container_id(cols[0]);
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let cpu_percent = parse_pct(cols[1]);
+                    let mem_usage = cols[2].trim().to_string();
+                    let mem_percent = parse_pct(cols[3]);
+                    let net_io = cols[4].trim().to_string();
+                    let block_io = cols[5].trim().to_string();
+                    let pids = cols[6].trim().parse::<u64>().unwrap_or(0);
+                    stats_map.insert(
+                        id,
+                        (cpu_percent, mem_usage, mem_percent, net_io, block_io, pids),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for ctr in &mut containers {
+        if let Some((cpu, mem_usage, mem_pct, net_io, block_io, pids)) = stats_map.get(&ctr.id) {
+            ctr.cpu_percent = *cpu;
+            ctr.mem_usage = mem_usage.clone();
+            ctr.mem_percent = *mem_pct;
+            ctr.net_io = net_io.clone();
+            ctr.block_io = block_io.clone();
+            ctr.pids = *pids;
+        }
+    }
+
+    containers.sort_by(|a, b| {
+        let a_run = a.state == "running";
+        let b_run = b.state == "running";
+        b_run
+            .cmp(&a_run)
+            .then_with(|| {
+                b.cpu_percent
+                    .partial_cmp(&a.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    HostContainersResponse {
+        target,
+        name,
+        runtime,
+        error: if err_msg.is_empty() {
+            None
+        } else {
+            Some(err_msg)
+        },
+        containers,
     }
 }
 
@@ -1506,5 +1736,49 @@ en0\t987654321\t654321987
             detail.processes[0].command,
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         );
+    }
+
+    #[test]
+    fn parse_host_containers_joins_ps_and_stats() {
+        let sample = "\
+===RUNTIME===
+docker
+===PS===
+a1b2c3d4e5f6\t/nginx-web\tnginx:1.25-alpine\trunning\tUp 3 days\t0.0.0.0:8080->80/tcp
+deadbeef1234\told-worker\tredis:7\texited\tExited (0) 2 hours ago\t
+===STATS===
+a1b2c3d4e5f69999\t12.34%\t128.5MiB / 15.6GiB\t0.81%\t1.24GB / 856MB\t45.2MB / 12.8MB\t24
+";
+        let res = parse_host_containers("root@10.0.0.1:22".into(), "web-01".into(), sample);
+        assert_eq!(res.runtime, "docker");
+        assert!(res.error.is_none());
+        assert_eq!(res.containers.len(), 2);
+        assert_eq!(res.containers[0].id, "a1b2c3d4e5f6");
+        assert_eq!(res.containers[0].name, "nginx-web");
+        assert_eq!(res.containers[0].state, "running");
+        assert!((res.containers[0].cpu_percent - 12.34).abs() < 0.01);
+        assert!((res.containers[0].mem_percent - 0.81).abs() < 0.01);
+        assert_eq!(res.containers[0].mem_usage, "128.5MiB / 15.6GiB");
+        assert_eq!(res.containers[0].pids, 24);
+        assert_eq!(res.containers[1].name, "old-worker");
+        assert_eq!(res.containers[1].ports, "");
+        assert_eq!(res.containers[1].state, "exited");
+    }
+
+    #[test]
+    fn parse_host_containers_handles_error_and_missing_runtime() {
+        let err_res = parse_host_containers(
+            "local".into(),
+            "local".into(),
+            "===ERR===\ndocker: permission denied\n",
+        );
+        assert_eq!(err_res.runtime, "");
+        assert_eq!(err_res.error.as_deref(), Some("docker: permission denied"));
+        assert!(err_res.containers.is_empty());
+
+        let empty_res = parse_host_containers("local".into(), "local".into(), "");
+        assert_eq!(empty_res.runtime, "");
+        assert!(empty_res.error.is_none());
+        assert!(empty_res.containers.is_empty());
     }
 }

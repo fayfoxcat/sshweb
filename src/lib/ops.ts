@@ -307,3 +307,37 @@ export async function fetchHostDetail(
       : "";
   return request<HostDetail>(`/api/ops/host-detail${qs}`);
 }
+
+export type ContainerDetail = {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
+  cpuPercent: number;
+  memPercent: number;
+  memUsage: string;
+  netIo: string;
+  blockIo: string;
+  pids: number;
+};
+
+export type HostContainers = {
+  target: string;
+  name: string;
+  runtime: string;
+  error?: string;
+  containers: ContainerDetail[];
+};
+
+export async function fetchHostContainers(
+  sessionName?: string,
+  sid?: number | null,
+): Promise<HostContainers> {
+  const qs =
+    sessionName && sid !== null && sid !== undefined && sid >= 0
+      ? `?session=${encodeURIComponent(sessionName)}&sid=${sid}`
+      : "";
+  return request<HostContainers>(`/api/ops/host-containers${qs}`);
+}

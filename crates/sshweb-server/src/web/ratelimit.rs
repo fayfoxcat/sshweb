@@ -90,8 +90,8 @@ impl RateLimiter {
         }
 
         if !state.entries.contains_key(&ip) && state.entries.len() >= MAX_TRACKED_IPS {
-            // Still full after pruning expired entries: evict the stalest bucket
-            // so the table stays strictly bounded.
+            // Still full after pruning expired entries: evict the stalest
+            // bucket so the table stays strictly bounded.
             if let Some(evict) = state
                 .entries
                 .iter()
