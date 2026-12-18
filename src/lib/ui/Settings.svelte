@@ -83,11 +83,13 @@
 
   let { open }: Props = $props();
 
-  type SettingsTab = "general" | "security" | "governance" | "maintenance";
+  type SettingsTab =
+    "general" | "security" | "sessions" | "audit" | "maintenance";
   const SETTINGS_TABS: readonly SettingsTab[] = [
     "general",
     "security",
-    "governance",
+    "sessions",
+    "audit",
     "maintenance",
   ];
   let activeTab = $state<SettingsTab>("general");
@@ -98,7 +100,8 @@
     tabDirection =
       SETTINGS_TABS.indexOf(next) >= SETTINGS_TABS.indexOf(activeTab) ? 1 : -1;
     activeTab = next;
-    if (next === "governance") void refreshGovernance();
+    if (next === "sessions") void refreshSessions();
+    else if (next === "audit") void refreshAudit();
   }
 
   let inputTheme = $state<ThemeName>($settings.theme);
@@ -280,20 +283,24 @@
     );
   });
 
-  async function refreshGovernance() {
+  async function refreshSessions() {
     sessionsLoading = true;
-    auditLoading = true;
     try {
-      const [sess, aud] = await Promise.all([
-        fetchSessions(),
-        fetchAuditLog(200),
-      ]);
-      sessionsData = sess;
-      auditEntries = aud;
+      sessionsData = await fetchSessions();
     } catch (err) {
       toastError(err);
     } finally {
       sessionsLoading = false;
+    }
+  }
+
+  async function refreshAudit() {
+    auditLoading = true;
+    try {
+      auditEntries = await fetchAuditLog(200);
+    } catch (err) {
+      toastError(err);
+    } finally {
       auditLoading = false;
     }
   }
@@ -302,7 +309,7 @@
     try {
       await revokeAuthSession(id);
       makeToast({ kind: "info", message: t($lang, "settings.sessionRevoked") });
-      void refreshGovernance();
+      void refreshSessions();
     } catch (err) {
       toastError(err);
     }
@@ -312,7 +319,7 @@
     try {
       await killTermSession(name);
       makeToast({ kind: "info", message: t($lang, "settings.termKilled") });
-      void refreshGovernance();
+      void refreshSessions();
     } catch (err) {
       toastError(err);
     }
@@ -395,7 +402,8 @@
       syncDangerGuardFromStore();
       void loadKeys();
       void loadUpgradeInfo();
-      if (activeTab === "governance") void refreshGovernance();
+      if (activeTab === "sessions") void refreshSessions();
+      else if (activeTab === "audit") void refreshAudit();
     } else if (!open) {
       initDone = false;
       totpSetup = null;
@@ -646,7 +654,7 @@
   on:close={close}
 >
   <div class="tab-strip mb-3.5 shrink-0 flex-wrap">
-    {#each [{ id: "general", label: t($lang, "settings.tabGeneral") }, { id: "security", label: t($lang, "settings.tabSecurity") }, { id: "governance", label: t($lang, "settings.tabGovernance") }, { id: "maintenance", label: t($lang, "settings.tabMaintenance") }] as tab}
+    {#each [{ id: "general", label: t($lang, "settings.tabGeneral") }, { id: "security", label: t($lang, "settings.tabSecurity") }, { id: "sessions", label: t($lang, "settings.tabSessions") }, { id: "audit", label: t($lang, "settings.tabAudit") }, { id: "maintenance", label: t($lang, "settings.tabMaintenance") }] as tab}
       <button
         type="button"
         class="tab-btn flex-1 {activeTab === tab.id ? 'tab-btn-active' : ''}"
@@ -816,7 +824,9 @@
               {/each}
             </div>
           </div>
+        {/if}
 
+        {#if activeTab === "security"}
           <!-- SSH keys -->
           <div class="item-stack">
             <div class="flex items-center gap-2">
@@ -930,9 +940,7 @@
               </button>
             </div>
           </div>
-        {/if}
 
-        {#if activeTab === "security"}
           <!-- Reset access password: full-width single-row layout -->
           <div class="item-stack">
             <p class="item-title">{t($lang, "settings.chgPwd")}</p>
@@ -1173,7 +1181,7 @@
           </div>
         {/if}
 
-        {#if activeTab === "governance"}
+        {#if activeTab === "sessions"}
           <!-- Active login & terminal sessions -->
           <div class="item-stack">
             <div class="flex items-center justify-between gap-2">
@@ -1185,7 +1193,7 @@
                 type="button"
                 disabled={sessionsLoading}
                 class="icon-btn"
-                onclick={refreshGovernance}
+                onclick={refreshSessions}
                 title={t($lang, "ops.healthRefresh")}
               >
                 <RefreshCwIcon
@@ -1285,7 +1293,9 @@
               {/if}
             </div>
           </div>
+        {/if}
 
+        {#if activeTab === "audit"}
           <!-- Operation audit log -->
           <div class="item-stack">
             <div class="flex flex-wrap items-center gap-2">
@@ -1296,6 +1306,18 @@
                 placeholder={t($lang, "settings.auditFilterPh")}
                 bind:value={auditFilter}
               />
+              <button
+                type="button"
+                disabled={auditLoading}
+                class="icon-btn"
+                onclick={refreshAudit}
+                title={t($lang, "ops.healthRefresh")}
+              >
+                <RefreshCwIcon
+                  size="13"
+                  class={auditLoading ? "animate-spin" : ""}
+                />
+              </button>
               <a
                 href={auditDownloadUrl()}
                 download="sshweb-audit.jsonl"
@@ -1307,7 +1329,7 @@
             </div>
 
             <div
-              class="max-h-60 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/60"
+              class="max-h-[380px] overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/60"
             >
               {#if auditLoading && auditEntries.length === 0}
                 <p class="py-6 text-center text-xs text-zinc-500">

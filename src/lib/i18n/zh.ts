@@ -612,10 +612,11 @@ const zh = {
   "session.dangerRunAnyway": "确认执行",
 
   // Ops suite — Settings tabs, TOTP 2FA, Danger Guard, Sessions, Audit, Backup
-  "settings.tabGeneral": "常规与密钥",
-  "settings.tabSecurity": "安全与防护",
-  "settings.tabGovernance": "会话与审计",
-  "settings.tabMaintenance": "备份与升级",
+  "settings.tabGeneral": "通用配置",
+  "settings.tabSecurity": "安全防护",
+  "settings.tabSessions": "会话管理",
+  "settings.tabAudit": "审计记录",
+  "settings.tabMaintenance": "备份升级",
   "settings.totpTitle": "两步验证 (TOTP 2FA)",
   "settings.totpEnabled": "已启用",
   "settings.totpDisabled": "未启用",

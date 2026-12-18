@@ -619,9 +619,10 @@ const en = {
   "session.dangerRunAnyway": "Execute anyway",
 
   // Ops suite — Settings tabs, TOTP 2FA, Danger Guard, Sessions, Audit, Backup
-  "settings.tabGeneral": "General & Keys",
-  "settings.tabSecurity": "Security & Guard",
-  "settings.tabGovernance": "Sessions & Audit",
+  "settings.tabGeneral": "General",
+  "settings.tabSecurity": "Security",
+  "settings.tabSessions": "Sessions",
+  "settings.tabAudit": "Audit Log",
   "settings.tabMaintenance": "Backup & Upgrade",
   "settings.totpTitle": "Two-Factor Auth (TOTP 2FA)",
   "settings.totpEnabled": "Enabled",
