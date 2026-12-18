@@ -18,7 +18,12 @@
 
   import { createLock } from "./lock";
   import { fetchAuthStatus } from "./auth";
-  import type { WsClient, WsServer, WsServerConfig } from "./protocol";
+  import type {
+    WsClient,
+    WsContainerTarget,
+    WsServer,
+    WsServerConfig,
+  } from "./protocol";
   import {
     servers,
     serverIdForTarget,
@@ -257,6 +262,8 @@
   let numbers = $derived($rtState.numbers);
   let shellServers = $derived($rtState.shellServers);
   let headlessShells = $derived($rtState.headlessShells);
+  let containerLabels = $derived($rtState.containerLabels);
+  let containerKeys = $derived($rtState.containerKeys);
 
   // ---- File editor (multi-tab) ------------------------------------------
   const editors = createEditors();
@@ -606,21 +613,30 @@
     const localName = localTargetName();
     for (const [sid] of shells) {
       const server = shellServers[sid];
-      names[sid] = server
-        ? t($lang, "session.hostLabel", {
-            user: server.username,
-            host: server.host,
-            name: server.name,
-          })
-        : localName;
-      keys[sid] = serverTargetKey(server ?? null);
+      names[sid] =
+        containerLabels[sid] ??
+        (server
+          ? t($lang, "session.hostLabel", {
+              user: server.username,
+              host: server.host,
+              name: server.name,
+            })
+          : localName);
+      keys[sid] = containerKeys[sid] ?? serverTargetKey(server ?? null);
     }
     for (const [sid, server] of Object.entries(headlessShells)) {
-      names[Number(sid)] = t($lang, "session.hostLabel", {
-        user: server.username,
-        host: server.host,
-        name: server.name,
-      });
+      const id = Number(sid);
+      names[id] =
+        containerLabels[id] ??
+        t($lang, "session.hostLabel", {
+          user: server.username,
+          host: server.host,
+          name: server.name,
+        });
+    }
+    for (const [sid, label] of Object.entries(containerLabels)) {
+      const id = Number(sid);
+      if (!names[id]) names[id] = label;
     }
     targetNames = names;
     shellServerKeys = keys;
@@ -654,6 +670,8 @@
       rt.setPendingOpen({
         fromSid: activeId,
         server: shellServers[activeId] ?? null,
+        targetKey: containerKeys[activeId],
+        displayName: containerLabels[activeId],
       });
       rt.send({ sftpOpen: activeId });
     }
@@ -666,9 +684,50 @@
     rt.setPendingOpen({
       fromSid: activeId,
       server: shellServers[activeId] ?? null,
+      targetKey: containerKeys[activeId],
+      displayName: containerLabels[activeId],
       follow: true,
     });
     rt.send({ sftpOpen: activeId });
+  }
+
+  function containerKeyFor(ctr: WsContainerTarget): string {
+    const hostServer = activeId >= 0 ? (shellServers[activeId] ?? null) : null;
+    return `container:${serverTargetKey(hostServer)}:${ctr.runtime}:${ctr.id}`;
+  }
+
+  function openContainerTerminal(ctr: WsContainerTarget) {
+    if (guardLimit() || !connected || !srocket) return;
+    const hostSid = activeId >= 0 ? activeId : null;
+    const hostServer = activeId >= 0 ? (shellServers[activeId] ?? null) : null;
+    const label = `🐳 ${ctr.name || ctr.id}`;
+    rt.beginCreateContainer(
+      hostSid,
+      hostServer,
+      ctr,
+      label,
+      containerKeyFor(ctr),
+    );
+    monitorOpen = false;
+  }
+
+  function openContainerSftp(ctr: WsContainerTarget) {
+    if (!connected || !srocket) return;
+    const hostSid = activeId >= 0 ? activeId : null;
+    const hostServer = activeId >= 0 ? (shellServers[activeId] ?? null) : null;
+    const displayName = `🐳 ${ctr.name || ctr.id}`;
+    const targetKey = containerKeyFor(ctr);
+    fileManager?.prepareBrowse();
+    rt.setPendingOpen({
+      fromSid: activeId,
+      server: hostServer,
+      fromList: true,
+      targetKey,
+      displayName,
+    });
+    rt.send({ containerSftpOpen: [hostSid, ctr] });
+    openPanel = "files";
+    monitorOpen = false;
   }
 
   function openSavedServerSftp(serverId: string) {
@@ -1428,6 +1487,8 @@
       : $servers.local.name.trim() || t($lang, "servers.local")}
     stats={$statsByShellStore[activeId] ?? null}
     linkState={$link}
+    onOpenContainerTerminal={openContainerTerminal}
+    onOpenContainerSftp={openContainerSftp}
     onClose={() => (monitorOpen = false)}
   />
 

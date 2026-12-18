@@ -706,7 +706,18 @@ const zh = {
   "monitor.ctrColMem": "内存",
   "monitor.ctrColIo": "网络 / 磁盘 I/O",
   "monitor.ctrColPorts": "端口",
+  "monitor.ctrColActions": "操作",
   "monitor.ctrSortName": "名称",
+  "monitor.ctrStart": "启动容器",
+  "monitor.ctrStop": "停止容器",
+  "monitor.ctrRestart": "重启容器",
+  "monitor.ctrTerminal": "进入容器终端",
+  "monitor.ctrFiles": "SFTP 查看容器文件",
+  "monitor.ctrNeedRunning": "容器未运行",
+  "monitor.ctrActionDone": "容器 {name} 已执行{action}",
+  "monitor.ctrActStart": "启动",
+  "monitor.ctrActStop": "停止",
+  "monitor.ctrActRestart": "重启",
 
   // Built-in asciinema v2 (.cast) playback
   "settings.auditReplay": "录屏回放",

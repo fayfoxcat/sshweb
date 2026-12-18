@@ -717,7 +717,18 @@ const en = {
   "monitor.ctrColMem": "Memory",
   "monitor.ctrColIo": "Net / Block I/O",
   "monitor.ctrColPorts": "Ports",
+  "monitor.ctrColActions": "Actions",
   "monitor.ctrSortName": "Name",
+  "monitor.ctrStart": "Start container",
+  "monitor.ctrStop": "Stop container",
+  "monitor.ctrRestart": "Restart container",
+  "monitor.ctrTerminal": "Open container terminal",
+  "monitor.ctrFiles": "Browse container files (SFTP)",
+  "monitor.ctrNeedRunning": "Container is not running",
+  "monitor.ctrActionDone": "Container {name} {action}ed",
+  "monitor.ctrActStart": "start",
+  "monitor.ctrActStop": "stop",
+  "monitor.ctrActRestart": "restart",
 
   // Built-in asciinema v2 (.cast) playback
   "settings.auditReplay": "Replay .cast",

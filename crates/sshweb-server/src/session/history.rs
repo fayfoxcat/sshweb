@@ -99,6 +99,7 @@ impl Session {
                     None => (Vec::new(), None),
                 })
             }
+            Some(ShellTarget::Container(..)) => Ok((Vec::new(), None)),
             None => bail!("终端不存在"),
         }
     }

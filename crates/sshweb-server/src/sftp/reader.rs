@@ -73,6 +73,12 @@ enum ReaderInner {
         /// piece.
         remainder: Option<Bytes>,
     },
+    /// Streaming byte chunks produced by an async producer task (used for
+    /// container `exec` file reads & HTTP Range downloads).
+    Stream {
+        rx: tokio::sync::mpsc::Receiver<Result<Bytes>>,
+        remainder: Option<Bytes>,
+    },
 }
 
 impl Drop for DownloadReader {
@@ -103,6 +109,14 @@ impl DownloadReader {
         })
     }
 
+    /// Wrap a bounded chunk channel (e.g. streaming `<runtime> exec cat`).
+    pub(crate) fn from_stream(rx: tokio::sync::mpsc::Receiver<Result<Bytes>>) -> Self {
+        DownloadReader(ReaderInner::Stream {
+            rx,
+            remainder: None,
+        })
+    }
+
     /// Use a smaller size for the very first chunk (e.g. 64 KiB) before
     /// continuing at the default 256 KiB stride. Must be called before the
     /// first read.
@@ -114,6 +128,7 @@ impl DownloadReader {
             ReaderInner::Local { first_piece, .. } | ReaderInner::Remote { first_piece, .. } => {
                 *first_piece = Some(bytes);
             }
+            ReaderInner::Stream { .. } => {}
         }
     }
 
@@ -147,6 +162,16 @@ impl DownloadReader {
                 } else {
                     buf.truncate(n);
                     Ok(Some(Bytes::from(buf)))
+                }
+            }
+            ReaderInner::Stream { rx, remainder } => {
+                if let Some(chunk) = remainder.take() {
+                    return Ok(Some(chunk));
+                }
+                match rx.recv().await {
+                    Some(Ok(chunk)) => Ok(Some(chunk)),
+                    Some(Err(err)) => Err(err),
+                    None => Ok(None),
                 }
             }
         }
@@ -206,6 +231,24 @@ impl DownloadReader {
                 if n < chunk.len() {
                     // The caller asked for less than a whole piece: keep the
                     // rest for the next call.
+                    chunk.advance(n);
+                    *remainder = Some(chunk);
+                }
+                Ok(n)
+            }
+            ReaderInner::Stream { rx, remainder } => {
+                let mut chunk = if let Some(rest) = remainder.take() {
+                    rest
+                } else {
+                    match rx.recv().await {
+                        Some(Ok(chunk)) => chunk,
+                        Some(Err(err)) => return Err(err),
+                        None => return Ok(0),
+                    }
+                };
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                if n < chunk.len() {
                     chunk.advance(n);
                     *remainder = Some(chunk);
                 }

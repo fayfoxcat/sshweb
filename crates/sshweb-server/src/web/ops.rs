@@ -1331,6 +1331,89 @@ pub(crate) async fn get_host_containers(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContainerActionRequest {
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    sid: Option<u32>,
+    runtime: String,
+    container_id: String,
+    action: String,
+}
+
+pub(crate) async fn post_host_container_action(
+    ConnectInfo(addr): ConnectInfo<PeerInfo>,
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<ContainerActionRequest>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let ctr = crate::web::protocol::ContainerTarget {
+        runtime: req.runtime.trim().to_string(),
+        id: req.container_id.trim().to_string(),
+        name: String::new(),
+    };
+    if let Err(err) = ctr.validate() {
+        return error_response(StatusCode::BAD_REQUEST, err.to_string());
+    }
+    let action = req.action.trim();
+    if !matches!(action, "start" | "stop" | "restart") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("不支持的容器操作：{action}"),
+        );
+    }
+
+    let query = HostDetailQuery {
+        session: req.session,
+        sid: req.sid,
+    };
+    let cmd = format!(
+        "LC_ALL=C; export LC_ALL; \
+         PATH=\"$PATH:/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/sbin\"; out=$({} {action} '{}' \
+         2>&1); rc=$?; printf 'RC=%d\\n%s\\n' \"$rc\" \"$out\"",
+        ctr.runtime, ctr.id
+    );
+    match exec_host_probe(&state, &query, &cmd, 32 * 1024, Duration::from_secs(30)).await {
+        Ok((target, _name, stdout)) => {
+            let mut lines = stdout.lines();
+            let rc = lines
+                .next()
+                .and_then(|l| l.strip_prefix("RC="))
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(1);
+            let output: String = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+            let ok = rc == 0;
+            state.audit().record(
+                peer_ip(&addr),
+                format!("container.{action}"),
+                format!("{target}/{}", ctr.id),
+                if ok {
+                    format!("{} {action} {}", ctr.runtime, ctr.id)
+                } else {
+                    output.clone()
+                },
+                ok,
+            );
+            if ok {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                let msg = if output.is_empty() {
+                    format!("容器操作失败（退出码 {rc}）")
+                } else {
+                    output
+                };
+                error_response(StatusCode::BAD_GATEWAY, msg)
+            }
+        }
+        Err(resp) => resp,
+    }
+}
+
 fn short_container_id(raw: &str) -> String {
     let trimmed = raw.trim();
     trimmed.chars().take(12).collect()

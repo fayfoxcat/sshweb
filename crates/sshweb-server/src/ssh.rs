@@ -296,6 +296,87 @@ pub struct ExecOutput {
     pub truncated: bool,
 }
 
+/// Raw byte output of a short-lived SSH `exec` command with optional stdin.
+#[derive(Debug, Default)]
+pub struct RawExecOutput {
+    pub exit_code: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+/// Execute `command` on an existing SSH `handle`, optionally writing `stdin`
+/// bytes before sending EOF, and capturing raw `stdout` bytes up to
+/// `max_bytes`.
+pub async fn exec_capture_raw(
+    handle: &client::Handle<SshHandler>,
+    command: &str,
+    stdin: Option<&[u8]>,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<RawExecOutput> {
+    tokio::time::timeout(timeout, async {
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| anyhow!("打开 exec 通道失败: {e}"))?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| anyhow!("执行命令失败: {e}"))?;
+        if let Some(input) = stdin {
+            for chunk in input.chunks(32 * 1024) {
+                channel
+                    .data(chunk)
+                    .await
+                    .map_err(|e| anyhow!("写入命令输入失败: {e}"))?;
+            }
+            channel
+                .eof()
+                .await
+                .map_err(|e| anyhow!("结束命令输入失败: {e}"))?;
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_code = None;
+        let mut truncated = false;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    if stdout.len() < max_bytes {
+                        let take = (max_bytes - stdout.len()).min(data.len());
+                        stdout.extend_from_slice(&data[..take]);
+                        if take < data.len() {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                    if stderr.len() < 64 * 1024 {
+                        let take = (64 * 1024 - stderr.len()).min(data.len());
+                        stderr.extend_from_slice(&data[..take]);
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(RawExecOutput {
+            exit_code,
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            truncated,
+        })
+    })
+    .await
+    .map_err(|_| anyhow!("命令执行超时（{}s）", timeout.as_secs()))?
+}
+
 /// Execute `command` on an existing SSH `handle` with hard wall-clock and
 /// output byte limits (known pit 124).
 pub async fn exec_capture(
@@ -398,9 +479,10 @@ async fn connect_inner(
 
     // Two transports, chosen once, here:
     //
-    // * no proxy and no jump host → russh's built-in `client::connect`. It resolves
-    //   the address and produces the error text users/logs have seen since day one,
-    //   so a plain target keeps byte-for-byte the same failure messages.
+    // * no proxy and no jump host → russh's built-in `client::connect`. It
+    //   resolves the address and produces the error text users/logs have seen
+    //   since day one, so a plain target keeps byte-for-byte the same failure
+    //   messages.
     // * proxy or jump chain → [`connect_stream`] builds the stream and russh
     //   handshakes over it.
     //
@@ -685,7 +767,8 @@ async fn socks5_connect(
 ) -> Result<Box<dyn ByteStream>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Greeting: version 5, NMETHODS = 1, method 0x00 (no auth) or 0x02 (user/pass).
+    // Greeting: version 5, NMETHODS = 1, method 0x00 (no auth) or 0x02
+    // (user/pass).
     let has_auth = !proxy.username.is_empty();
     stream
         .write_all(&[0x05, 1, if has_auth { 0x02 } else { 0x00 }])

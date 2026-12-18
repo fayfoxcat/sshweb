@@ -341,3 +341,25 @@ export async function fetchHostContainers(
       : "";
   return request<HostContainers>(`/api/ops/host-containers${qs}`);
 }
+
+export async function runContainerAction(payload: {
+  session?: string;
+  sid?: number | null;
+  runtime: string;
+  containerId: string;
+  action: "start" | "stop" | "restart";
+}): Promise<void> {
+  await request<void>("/api/ops/host-containers/action", {
+    method: "POST",
+    body: JSON.stringify({
+      session: payload.session,
+      sid:
+        payload.sid !== null && payload.sid !== undefined && payload.sid >= 0
+          ? payload.sid
+          : undefined,
+      runtime: payload.runtime,
+      containerId: payload.containerId,
+      action: payload.action,
+    }),
+  });
+}

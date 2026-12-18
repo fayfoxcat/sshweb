@@ -216,6 +216,10 @@ fn backend() -> Router<Arc<ServerState>> {
         .route("/ops/host-detail", get(ops::get_host_detail))
         .route("/ops/host-containers", get(ops::get_host_containers))
         .route(
+            "/ops/host-containers/action",
+            axum::routing::post(ops::post_host_container_action),
+        )
+        .route(
             "/forwards",
             get(ops::list_forwards).post(ops::create_forward),
         )

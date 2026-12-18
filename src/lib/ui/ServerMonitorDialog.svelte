@@ -4,12 +4,16 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import {
+    FolderIcon,
     HardDriveIcon,
     PauseIcon,
     PlayIcon,
     RefreshCwIcon,
+    RotateCcwIcon,
     SearchIcon,
     ServerIcon,
+    SquareIcon,
+    TerminalIcon,
     XIcon,
   } from "$lib/icons";
 
@@ -18,12 +22,15 @@
   import {
     fetchHostContainers,
     fetchHostDetail,
+    runContainerAction,
+    type ContainerDetail,
     type HostContainers,
     type HostDetail,
   } from "$lib/ops";
+  import type { WsContainerTarget } from "$lib/protocol";
   import { linkColor, linkGlow, type LinkState } from "$lib/session/latency";
   import type { StatsData } from "$lib/session/stats";
-  import { toastError } from "$lib/toast";
+  import { makeToast, toastError } from "$lib/toast";
   import Dialog from "./Dialog.svelte";
 
   interface Props {
@@ -33,6 +40,8 @@
     targetLabel: string;
     stats: StatsData | null;
     linkState: LinkState;
+    onOpenContainerTerminal?: (ctr: WsContainerTarget) => void;
+    onOpenContainerSftp?: (ctr: WsContainerTarget) => void;
     onClose: () => void;
   }
 
@@ -43,6 +52,8 @@
     targetLabel,
     stats,
     linkState,
+    onOpenContainerTerminal,
+    onOpenContainerSftp,
     onClose,
   }: Props = $props();
 
@@ -82,6 +93,55 @@
   let ctrFilter = $state("");
   let ctrStateFilter = $state<"all" | "running" | "stopped">("all");
   let ctrSort = $state<"cpu" | "mem" | "name">("cpu");
+  let busyContainerIds = $state<Record<string, boolean>>({});
+
+  async function handleContainerAction(
+    c: ContainerDetail,
+    action: "start" | "stop" | "restart",
+  ) {
+    const runtime = containersData?.runtime;
+    if (!runtime || busyContainerIds[c.id]) return;
+    busyContainerIds = { ...busyContainerIds, [c.id]: true };
+    try {
+      await runContainerAction({
+        session: sessionName,
+        sid: activeId >= 0 ? activeId : null,
+        runtime,
+        containerId: c.id,
+        action,
+      });
+      const actKey =
+        action === "start"
+          ? "monitor.ctrActStart"
+          : action === "stop"
+            ? "monitor.ctrActStop"
+            : "monitor.ctrActRestart";
+      makeToast({
+        kind: "success",
+        message: t($lang, "monitor.ctrActionDone", {
+          name: c.name || c.id,
+          action: t($lang, actKey),
+        }),
+      });
+      await loadContainers(true);
+    } catch (err) {
+      toastError(err);
+    } finally {
+      const next = { ...busyContainerIds };
+      delete next[c.id];
+      busyContainerIds = next;
+    }
+  }
+
+  function toContainerTarget(c: ContainerDetail): WsContainerTarget | null {
+    const runtime = containersData?.runtime;
+    if (!runtime) return null;
+    return {
+      runtime,
+      id: c.id,
+      name: c.name || c.id,
+    };
+  }
 
   async function loadDetail(silent = false) {
     if (!silent) {
@@ -290,7 +350,7 @@
   );
 </script>
 
-<Dialog {open} {onClose} z={75} panelClass="w-full max-w-4xl px-4">
+<Dialog {open} {onClose} z={75} panelClass="w-full max-w-[73rem] px-4">
   <div
     class="flex h-[82vh] w-full flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-900 shadow-2xl"
   >
@@ -894,15 +954,16 @@
                     class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
                   >
                     <table
-                      class="w-full min-w-[740px] table-fixed border-collapse text-left text-xs"
+                      class="w-full min-w-[920px] table-fixed border-collapse text-left text-xs"
                     >
                       <colgroup>
-                        <col class="w-[27%]" />
-                        <col class="w-[16%]" />
-                        <col class="w-[9%]" />
-                        <col class="w-[17%]" />
-                        <col class="w-[17%]" />
+                        <col class="w-[22%]" />
+                        <col class="w-[10%]" />
+                        <col class="w-[7%]" />
                         <col class="w-[14%]" />
+                        <col class="w-[14%]" />
+                        <col class="w-[18%]" />
+                        <col class="w-[15%]" />
                       </colgroup>
                       <thead
                         class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
@@ -930,11 +991,18 @@
                           <th class="whitespace-nowrap px-2.5 py-2 font-medium">
                             {t($lang, "monitor.ctrColPorts")}
                           </th>
+                          <th
+                            class="whitespace-nowrap px-2.5 py-2 text-right font-medium"
+                          >
+                            {t($lang, "monitor.ctrColActions")}
+                          </th>
                         </tr>
                       </thead>
                       <tbody class="divide-y divide-zinc-800/60">
                         {#each filteredContainers as c (c.id)}
                           {@const badge = containerStateBadge(c.state)}
+                          {@const isRunning = c.state === "running"}
+                          {@const busy = !!busyContainerIds[c.id]}
                           <tr class="hover:bg-zinc-800/40">
                             <td class="px-2.5 py-2">
                               <div class="flex items-center gap-1.5">
@@ -959,32 +1027,30 @@
                             </td>
                             <td class="px-2.5 py-2">
                               <span
-                                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] {badge.pill}"
+                                class="inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[11px] {badge.pill}"
+                                title={c.status || c.state}
                               >
                                 <span
-                                  class="h-1.5 w-1.5 rounded-full {badge.dot}"
+                                  class="h-1.5 w-1.5 shrink-0 rounded-full {badge.dot}"
                                 ></span>
-                                {c.state || "-"}
+                                <span class="truncate">{c.state || "-"}</span>
                               </span>
                               <div
-                                class="mt-0.5 truncate text-[11px] text-zinc-500"
+                                class="mt-0.5 truncate text-[10px] text-zinc-500"
                                 title={c.status}
                               >
                                 {c.status || "-"}
                               </div>
                             </td>
                             <td
-                              class="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums {c.state ===
-                              'running'
+                              class="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums {isRunning
                                 ? pctTextColor(c.cpuPercent)
                                 : 'text-zinc-500'}"
                             >
-                              {c.state === "running"
-                                ? `${c.cpuPercent.toFixed(1)}%`
-                                : "-"}
+                              {isRunning ? `${c.cpuPercent.toFixed(1)}%` : "-"}
                             </td>
                             <td class="px-2.5 py-2 text-right font-mono">
-                              {#if c.state === "running" && c.memUsage}
+                              {#if isRunning && c.memUsage}
                                 <div
                                   class="tabular-nums {pctTextColor(
                                     c.memPercent,
@@ -1003,7 +1069,7 @@
                               {/if}
                             </td>
                             <td class="px-2.5 py-2 font-mono text-[10px]">
-                              {#if c.state === "running" && (c.netIo || c.blockIo)}
+                              {#if isRunning && (c.netIo || c.blockIo)}
                                 <div
                                   class="truncate text-sky-300/90"
                                   title={`Net: ${c.netIo}${c.pids > 0 ? ` · PIDs: ${c.pids}` : ""}`}
@@ -1028,6 +1094,75 @@
                                 title={c.ports || undefined}
                               >
                                 {c.ports || "-"}
+                              </div>
+                            </td>
+                            <td class="whitespace-nowrap px-2.5 py-2">
+                              <div class="flex items-center justify-end gap-1">
+                                {#if isRunning}
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    class="icon-btn !h-6 !w-6 text-red-400 hover:!bg-red-950/60 hover:text-red-300 disabled:opacity-40"
+                                    title={t($lang, "monitor.ctrStop")}
+                                    onclick={() =>
+                                      void handleContainerAction(c, "stop")}
+                                  >
+                                    <SquareIcon size="12" />
+                                  </button>
+                                {:else}
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    class="icon-btn !h-6 !w-6 text-emerald-400 hover:!bg-emerald-950/60 hover:text-emerald-300 disabled:opacity-40"
+                                    title={t($lang, "monitor.ctrStart")}
+                                    onclick={() =>
+                                      void handleContainerAction(c, "start")}
+                                  >
+                                    <PlayIcon size="12" />
+                                  </button>
+                                {/if}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  class="icon-btn !h-6 !w-6 text-amber-400 hover:!bg-amber-950/60 hover:text-amber-300 disabled:opacity-40"
+                                  title={t($lang, "monitor.ctrRestart")}
+                                  onclick={() =>
+                                    void handleContainerAction(c, "restart")}
+                                >
+                                  <RotateCcwIcon
+                                    size="12"
+                                    class={busy ? "animate-spin" : ""}
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!isRunning || busy}
+                                  class="icon-btn !h-6 !w-6 text-sky-400 hover:!bg-sky-950/60 hover:text-sky-300 disabled:opacity-30"
+                                  title={isRunning
+                                    ? t($lang, "monitor.ctrTerminal")
+                                    : t($lang, "monitor.ctrNeedRunning")}
+                                  onclick={() => {
+                                    const target = toContainerTarget(c);
+                                    if (target)
+                                      onOpenContainerTerminal?.(target);
+                                  }}
+                                >
+                                  <TerminalIcon size="12" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!isRunning || busy}
+                                  class="icon-btn !h-6 !w-6 text-emerald-400 hover:!bg-emerald-950/60 hover:text-emerald-300 disabled:opacity-30"
+                                  title={isRunning
+                                    ? t($lang, "monitor.ctrFiles")
+                                    : t($lang, "monitor.ctrNeedRunning")}
+                                  onclick={() => {
+                                    const target = toContainerTarget(c);
+                                    if (target) onOpenContainerSftp?.(target);
+                                  }}
+                                >
+                                  <FolderIcon size="12" />
+                                </button>
                               </div>
                             </td>
                           </tr>

@@ -210,6 +210,13 @@ export type WsServerConfig = {
   system?: WsSystemInfo | null;
 };
 
+/** Container identity targeted for interactive exec or SFTP browsing. */
+export type WsContainerTarget = {
+  runtime: string;
+  id: string;
+  name: string;
+};
+
 /** Client message type, see the Rust version. */
 export type WsClient = {
   /** `create(x, y, serverConfig, cwd, label)` — `label` is the tab's base
@@ -282,6 +289,12 @@ export type WsClient = {
   /** Recursively search files or contents under root:
    *  `[sid, reqId, root, query, contentMode, regexMode]`. */
   sftpSearch?: [Sid, number, string, string, boolean, boolean];
+  /** Open a new interactive terminal tab attached to a container on the host of
+   *  `hostSid` (`null` = local host): `[hostSid, container, label]`. */
+  createContainer?: [Sid | null, WsContainerTarget, string | null];
+  /** Open a headless SFTP browser for a container on the host of `hostSid`
+   *  (`null` = local host): `[hostSid, container]`. */
+  containerSftpOpen?: [Sid | null, WsContainerTarget];
 };
 
 /** A command saved in the 「命令片段」 sidebar, stored server-side in the

@@ -262,6 +262,26 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
                 session.error(e.to_string());
             }
         }
+        WsClient::CreateContainer(host_sid, container, label) => {
+            if let Err(e) =
+                session.create_container_shell(host_sid, container, label.unwrap_or_default())
+            {
+                session.error(e.to_string());
+            }
+        }
+        WsClient::ContainerSftpOpen(host_sid, container) => {
+            let sid = match session.connect_container_sftp_shell(host_sid, container) {
+                Ok(sid) => sid,
+                Err(err) => {
+                    session.error(err.to_string());
+                    return;
+                }
+            };
+            spawn_op(session, "容器 SFTP 探测", move |s| async move {
+                s.sftp_probe(sid).await;
+                Ok(())
+            });
+        }
         WsClient::SftpConnect(mut server) => {
             // Resolve key-mode auth before storing the headless shell, so the
             // pool shares a config that already carries the private key.

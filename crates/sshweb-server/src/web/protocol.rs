@@ -397,6 +397,46 @@ pub enum WsClient {
     /// Recursively search files or file contents under `root`:
     /// `[sid, req_id, root, query, content_mode, regex_mode]`.
     SftpSearch(Sid, u32, String, String, bool, bool),
+    /// Open a new interactive terminal tab attached to a container on the host
+    /// of `Option<Sid>` (`None` = local host): `[host_sid, container, label]`.
+    CreateContainer(Option<Sid>, ContainerTarget, Option<String>),
+    /// Open (or reuse) a headless SFTP browser for a container on the host of
+    /// `Option<Sid>` (`None` = local host): `[host_sid, container]`.
+    ContainerSftpOpen(Option<Sid>, ContainerTarget),
+}
+
+/// Container identity targeted for interactive exec or SFTP browsing.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerTarget {
+    /// Container CLI runtime: `"docker"` | `"podman"` | `"nerdctl"`.
+    pub runtime: String,
+    /// Container ID (alphanumeric / `_` / `-` / `.`, max 64 chars).
+    pub id: String,
+    /// Display name of the container.
+    #[serde(default)]
+    pub name: String,
+}
+
+impl ContainerTarget {
+    /// Validate runtime against the strict allowlist and container ID against
+    /// safe identifier characters (prevents command/flag injection).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !matches!(self.runtime.as_str(), "docker" | "podman" | "nerdctl") {
+            anyhow::bail!("不支持的容器引擎：{}", self.runtime);
+        }
+        let id = self.id.trim();
+        if id.is_empty()
+            || id.len() > 64
+            || id.starts_with('-')
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            anyhow::bail!("无效的容器 ID");
+        }
+        Ok(())
+    }
 }
 
 /// A single entry in an SFTP directory listing.

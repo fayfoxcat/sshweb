@@ -31,9 +31,9 @@ use upload::{RemoteUploadManager, MAX_UPLOAD_WINDOW_PIECES};
 
 use crate::config::ConfigStore;
 use crate::runner::{shell_task, ssh_task, ShellData};
-use crate::sftp::SftpPool;
+use crate::sftp::{ContainerPool, SftpPool};
 use crate::utils::{self, Shutdown};
-use crate::web::protocol::{ServerConfig, WsServer, WsWinsize};
+use crate::web::protocol::{ContainerTarget, ServerConfig, WsServer, WsWinsize};
 
 /// Per-connection outbound queue capacity (坑 13: bounded, non-blocking sends).
 const SUBSCRIBER_CAPACITY: usize = 512;
@@ -117,8 +117,13 @@ struct Shell {
     winsize: WsWinsize,
     /// Remote SSH server config, or `None` for a local shell.
     server: Option<ServerConfig>,
+    /// Optional container attached to this shell (`docker` / `podman` /
+    /// `nerdctl`), running on `server` (or locally when `server` is `None`).
+    container: Option<ContainerTarget>,
     /// Reusable SFTP connection pool for remote shells.
     sftp: SftpPool,
+    /// Cached SSH connection pool for remote container `exec` file operations.
+    container_pool: ContainerPool,
     /// True for headless SFTP-only shells (no terminal tab, no runner task).
     hidden: bool,
     /// Latest remote host stats sampled by the stats collector task.
@@ -147,7 +152,9 @@ impl Shell {
     fn new(
         input_tx: mpsc::Sender<ShellData>,
         server: Option<ServerConfig>,
+        container: Option<ContainerTarget>,
         sftp: SftpPool,
+        container_pool: ContainerPool,
         hidden: bool,
         cwd: Option<String>,
         label: String,
@@ -156,7 +163,9 @@ impl Shell {
             input_tx,
             winsize: WsWinsize::default(),
             server,
+            container,
             sftp,
+            container_pool,
             hidden,
             stats: crate::stats::HostStats::default(),
             cwd,
@@ -218,6 +227,7 @@ const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 pub(crate) enum ShellTarget {
     Local,
     Remote(ServerConfig, SftpPool),
+    Container(Option<ServerConfig>, ContainerTarget, ContainerPool),
 }
 
 /// Which server the nav bar stats for a shell should come from.
@@ -363,17 +373,13 @@ impl Session {
         &self,
         shells: &mut Vec<(Sid, Shell)>,
         server: Option<ServerConfig>,
+        container: Option<ContainerTarget>,
         hidden: bool,
         cwd: Option<String>,
         label: String,
     ) -> (Sid, mpsc::Receiver<ShellData>) {
         let id = self.counter.next_sid();
         let (input_tx, input_rx) = mpsc::channel(16);
-        // Reuse the SFTP pool of an existing shell targeting the same server
-        // (host / port / user), so N terminals sharing a host share one
-        // SSH/SFTP connection (probe included). The lookup runs on the vector
-        // we are already holding; taking the read lock again here would be a
-        // self-deadlock under this write lock.
         let sftp = match &server {
             Some(cfg) => shells
                 .iter()
@@ -387,43 +393,63 @@ impl Session {
                 .unwrap_or_else(|| SftpPool::new(Arc::clone(&self.config))),
             None => SftpPool::default(),
         };
-        shells.push((id, Shell::new(input_tx, server, sftp, hidden, cwd, label)));
+        let container_pool = match &server {
+            Some(cfg) => shells
+                .iter()
+                .find(|(_, shell)| {
+                    shell
+                        .server
+                        .as_ref()
+                        .is_some_and(|other| same_target(other, cfg))
+                })
+                .map(|(_, shell)| shell.container_pool.clone())
+                .unwrap_or_else(|| ContainerPool::with_config(Arc::clone(&self.config))),
+            None => ContainerPool::default(),
+        };
+        shells.push((
+            id,
+            Shell::new(
+                input_tx,
+                server,
+                container,
+                sftp,
+                container_pool,
+                hidden,
+                cwd,
+                label,
+            ),
+        ));
         (id, input_rx)
     }
 
-    /// Register a new **visible** shell, enforcing `MAX_SHELLS_PER_SESSION` in
-    /// the same critical section as the insert.
-    ///
-    /// The cap used to be checked under a read lock and applied under a
-    /// separate write lock; two WS connections of the same session calling
-    /// `create` concurrently could both pass it and open 65+ PTYs (安全审查
-    /// M4). The error text is unchanged.
     fn insert_shell_checked(
         &self,
         server: Option<ServerConfig>,
         cwd: Option<String>,
         label: String,
     ) -> Result<(Sid, mpsc::Receiver<ShellData>)> {
+        self.insert_shell_checked_with_container(server, None, cwd, label)
+    }
+
+    fn insert_shell_checked_with_container(
+        &self,
+        server: Option<ServerConfig>,
+        container: Option<ContainerTarget>,
+        cwd: Option<String>,
+        label: String,
+    ) -> Result<(Sid, mpsc::Receiver<ShellData>)> {
         let mut shells = self.shells.write();
-        // Counted over *all* shells (headless SFTP ones included), as before.
         if shells.len() >= MAX_SHELLS_PER_SESSION {
             bail!("终端数量已达上限（{MAX_SHELLS_PER_SESSION}）");
         }
-        Ok(self.push_shell_locked(&mut shells, server, false, cwd, label))
+        Ok(self.push_shell_locked(&mut shells, server, container, false, cwd, label))
     }
 
-    /// Register a headless (SFTP-only) shell for `server`, **or** return the
-    /// sid of the existing one for the same target — deciding both under one
-    /// write lock so a concurrent `sftpConnect` cannot create a second headless
-    /// shell (two SSH/SFTP connections) for the same host (已知坑 24/65).
-    ///
-    /// Enforces both `MAX_HEADLESS_SHELLS` and `MAX_SHELLS_PER_SESSION` so
-    /// headless SFTP targets cannot grow unboundedly or crowd out terminal
-    /// tabs.
     fn insert_headless_shell_checked(&self, server: ServerConfig) -> Result<Sid> {
         let mut shells = self.shells.write();
         if let Some((id, _)) = shells.iter().find(|(_, shell)| {
             shell.hidden
+                && shell.container.is_none()
                 && shell
                     .server
                     .as_ref()
@@ -436,16 +462,45 @@ impl Session {
             bail!("SFTP 连接数量已达上限（{MAX_HEADLESS_SHELLS}）");
         }
         let (id, _input_rx) =
-            self.push_shell_locked(&mut shells, Some(server), true, None, String::new());
+            self.push_shell_locked(&mut shells, Some(server), None, true, None, String::new());
         Ok(id)
     }
 
-    /// Register a shell entry without any cap / dedupe check.
-    ///
-    /// The raw primitive is only for the unit tests; every production path goes
-    /// through [`Self::insert_shell_checked`] or
-    /// [`Self::insert_headless_shell_checked`] so its check and insert are
-    /// atomic.
+    fn insert_container_headless_shell_checked(
+        &self,
+        server: Option<ServerConfig>,
+        container: ContainerTarget,
+    ) -> Result<Sid> {
+        let mut shells = self.shells.write();
+        if let Some((id, _)) = shells.iter().find(|(_, shell)| {
+            shell.hidden
+                && shell
+                    .container
+                    .as_ref()
+                    .is_some_and(|c| c.runtime == container.runtime && c.id == container.id)
+                && match (&shell.server, &server) {
+                    (Some(a), Some(b)) => same_target(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
+            return Ok(*id);
+        }
+        let headless_count = shells.iter().filter(|(_, s)| s.hidden).count();
+        if headless_count >= MAX_HEADLESS_SHELLS || shells.len() >= MAX_SHELLS_PER_SESSION {
+            bail!("SFTP 连接数量已达上限（{MAX_HEADLESS_SHELLS}）");
+        }
+        let (id, _input_rx) = self.push_shell_locked(
+            &mut shells,
+            server,
+            Some(container),
+            true,
+            None,
+            String::new(),
+        );
+        Ok(id)
+    }
+
     #[cfg(test)]
     fn insert_shell(
         &self,
@@ -455,7 +510,7 @@ impl Session {
         label: String,
     ) -> (Sid, mpsc::Receiver<ShellData>) {
         let mut shells = self.shells.write();
-        self.push_shell_locked(&mut shells, server, hidden, cwd, label)
+        self.push_shell_locked(&mut shells, server, None, hidden, cwd, label)
     }
 
     /// Construct a new (empty) session bound to the stable key `name`. The
@@ -579,6 +634,23 @@ impl Session {
                                                 worker.error(format!("写入失败（{path}）：{err:#}"));
                                             }
                                         }
+                                        Some(ShellTarget::Container(server, ctr, pool)) => {
+                                            if let Err(err) = crate::sftp::write_at_container(
+                                                &pool,
+                                                server.as_ref(),
+                                                &ctr,
+                                                &path,
+                                                offset,
+                                                &data,
+                                            )
+                                            .await
+                                            {
+                                                uploading.remove(&key);
+                                                worker.error(format!("写入失败（{path}）：{err:#}"));
+                                            } else {
+                                                worker.send(WsServer::SftpWriteOk(id, path, offset));
+                                            }
+                                        }
                                         None => {
                                             uploading.remove(&key);
                                             worker.error(format!("写入失败（{path}）：终端不存在"));
@@ -695,12 +767,13 @@ impl Session {
             let (tx, rx) = mpsc::channel(capacity);
             // Publish **and** fill under the subscribers write lock, with the
             // `shells` read lock still held:
-            // - `add_data` (the only ordering-critical producer) needs the `shells` write
-            //   lock, so it either lands in the snapshot or is broadcast after the
-            //   registration — never in between, and never lost;
-            // - `send` needs the subscribers read lock, so no live message can slip between
-            //   the replay's own messages: `Hello` is really the first thing this client
-            //   sees, and the replay is contiguous.
+            // - `add_data` (the only ordering-critical producer) needs the
+            //   `shells` write lock, so it either lands in the snapshot or is
+            //   broadcast after the registration — never in between, and never
+            //   lost;
+            // - `send` needs the subscribers read lock, so no live message can
+            //   slip between the replay's own messages: `Hello` is really the
+            //   first thing this client sees, and the replay is contiguous.
             let mut subscribers = self.subscribers.write();
             subscribers.push((sub_id, tx.clone()));
             for msg in replay {
@@ -927,13 +1000,16 @@ impl Session {
         let server_label = server.as_ref().map(|cfg| cfg.name.clone());
         tokio::spawn(async move {
             let result = match server {
-                Some(server) => ssh_task(id, server, cwd, input_rx, Arc::clone(&session)).await,
+                Some(server) => {
+                    ssh_task(id, server, cwd, None, input_rx, Arc::clone(&session)).await
+                }
                 None => {
                     shell_task(
                         id,
                         shell_command,
                         local,
                         cwd,
+                        None,
                         input_rx,
                         Arc::clone(&session),
                     )
@@ -953,6 +1029,99 @@ impl Session {
             }
         });
         Ok(())
+    }
+
+    /// Spawn a new visible terminal tab attached to a container on the host of
+    /// `host_sid` (`None` = local host).
+    pub fn create_container_shell(
+        self: &Arc<Self>,
+        host_sid: Option<Sid>,
+        container: ContainerTarget,
+        label: String,
+    ) -> Result<()> {
+        container.validate()?;
+        let server = match host_sid {
+            Some(sid) => match self.shell_server_config(sid) {
+                Some(cfg) => cfg,
+                None => bail!("宿主机终端不存在"),
+            },
+            None => None,
+        };
+        let tab_label = if label.trim().is_empty() {
+            let display = if container.name.trim().is_empty() {
+                container.id.as_str()
+            } else {
+                container.name.as_str()
+            };
+            format!("🐳 {display}")
+        } else {
+            label
+        };
+        let (id, input_rx) = self.insert_shell_checked_with_container(
+            server.clone(),
+            Some(container.clone()),
+            None,
+            tab_label.clone(),
+        )?;
+        self.set_active(id);
+        self.sync_shells();
+
+        let session = Arc::clone(self);
+        let shell_command = self.shell_command.clone();
+        let local = self.config.local_settings();
+        tokio::spawn(async move {
+            let result = match server {
+                Some(srv) => {
+                    ssh_task(
+                        id,
+                        srv,
+                        None,
+                        Some(container),
+                        input_rx,
+                        Arc::clone(&session),
+                    )
+                    .await
+                }
+                None => {
+                    shell_task(
+                        id,
+                        shell_command,
+                        local,
+                        None,
+                        Some(container),
+                        input_rx,
+                        Arc::clone(&session),
+                    )
+                    .await
+                }
+            };
+            if let Err(err) = result {
+                debug!(%id, ?err, "container shell task exited with error");
+                session.error(format!("连接容器 {tab_label} 失败：{err:#}"));
+                session.remove_shell(id);
+            }
+        });
+        Ok(())
+    }
+
+    /// Open (or reuse) a headless SFTP shell bound to a container on the host
+    /// of `host_sid` (`None` = local host).
+    pub fn connect_container_sftp_shell(
+        &self,
+        host_sid: Option<Sid>,
+        container: ContainerTarget,
+    ) -> Result<Sid> {
+        container.validate()?;
+        let server = match host_sid {
+            Some(sid) => match self.shell_server_config(sid) {
+                Some(cfg) => cfg,
+                None => bail!("宿主机终端不存在"),
+            },
+            None => None,
+        };
+        let id = self.insert_container_headless_shell_checked(server, container)?;
+        self.send(WsServer::SftpShell(id));
+        Ok(id)
     }
 
     /// The directory this shell was created in (if any).
@@ -1213,9 +1382,15 @@ impl Session {
     /// Look up the filesystem target for a shell: `None` means the shell does
     /// not exist (closed or invalid `Sid`), distinct from `Some(Local)`.
     pub(crate) fn shell_target(&self, id: Sid) -> Option<ShellTarget> {
-        self.with_shell(id, |shell| match shell.server.clone() {
-            Some(server) => ShellTarget::Remote(server, shell.sftp.clone()),
-            None => ShellTarget::Local,
+        self.with_shell(id, |shell| {
+            if let Some(ctr) = shell.container.clone() {
+                ShellTarget::Container(shell.server.clone(), ctr, shell.container_pool.clone())
+            } else {
+                match shell.server.clone() {
+                    Some(server) => ShellTarget::Remote(server, shell.sftp.clone()),
+                    None => ShellTarget::Local,
+                }
+            }
         })
     }
 

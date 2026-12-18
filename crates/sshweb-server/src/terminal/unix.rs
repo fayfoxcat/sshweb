@@ -43,8 +43,8 @@ impl Terminal {
     ) -> Result<Terminal> {
         let result = pty::openpty(None, None)?;
 
-        // Logged in the parent: the child must not allocate or take the env lock
-        // beyond the `set_var` calls it has always made (已知坑 97).
+        // Logged in the parent: the child must not allocate or take the env
+        // lock beyond the `set_var` calls it has always made (已知坑 97).
         if let Some((name, value)) = locale {
             tracing::debug!(%name, %value, "forcing a UTF-8 locale for the local shell");
         }
@@ -55,11 +55,37 @@ impl Terminal {
         let master_read = File::from(std::fs::File::from(result.master));
         let master_write = master_read.try_clone().await?;
 
-        // The slave file descriptor was created by openpty() and is forked here.
-        let child = Self::fork_child(shell, cwd, result.slave.as_raw_fd(), locale)?;
+        // The slave file descriptor was created by openpty() and is forked
+        // here.
+        let child = Self::fork_child(shell, None, cwd, result.slave.as_raw_fd(), locale)?;
 
         trace!(%child, "creating new terminal");
 
+        Ok(Self {
+            child,
+            master_read,
+            master_write,
+        })
+    }
+
+    /// Create a new PTY running `/bin/sh -c <command>` (e.g. `docker exec
+    /// -it`).
+    #[instrument(skip(command))]
+    pub async fn new_command(
+        command: &str,
+        locale: Option<(&'static str, &str)>,
+    ) -> Result<Terminal> {
+        let result = pty::openpty(None, None)?;
+        let master_read = File::from(std::fs::File::from(result.master));
+        let master_write = master_read.try_clone().await?;
+        let child = Self::fork_child(
+            "/bin/sh",
+            Some(command),
+            None,
+            result.slave.as_raw_fd(),
+            locale,
+        )?;
+        trace!(%child, "creating new command terminal");
         Ok(Self {
             child,
             master_read,
@@ -74,9 +100,10 @@ impl Terminal {
         self.child.as_raw()
     }
 
-    /// Entry point for the child process, which spawns a shell.
+    /// Entry point for the child process, which spawns a shell or command.
     fn fork_child(
         shell: &str,
+        command: Option<&str>,
         cwd: Option<&str>,
         slave_port: RawFd,
         locale: Option<(&'static str, &str)>,
@@ -85,6 +112,10 @@ impl Terminal {
         // BEFORE `fork()` so the child performs zero heap allocations and never
         // acquires std's global environment lock in a multi-threaded process.
         let shell = CString::new(shell.to_owned())?;
+        let command = match command {
+            Some(cmd) => Some(CString::new(cmd.to_owned())?),
+            None => None,
+        };
         let cwd = match cwd {
             Some(dir) if !dir.is_empty() => Some(CString::new(dir)?),
             _ => None,
@@ -113,25 +144,30 @@ impl Terminal {
         // (`login_tty`, `closefrom`, `chdir`, `execvpe`, `_exit`).
         match unsafe { fork() }? {
             ForkResult::Parent { child } => Ok(child),
-            ForkResult::Child => {
-                match Self::execv_child(&shell, cwd.as_deref(), slave_port, &env_refs) {
-                    Ok(infallible) => match infallible {},
-                    Err(_) => unsafe { nix::libc::_exit(1) },
-                }
-            }
+            ForkResult::Child => match Self::execv_child(
+                &shell,
+                command.as_deref(),
+                cwd.as_deref(),
+                slave_port,
+                &env_refs,
+            ) {
+                Ok(infallible) => match infallible {},
+                Err(_) => unsafe { nix::libc::_exit(1) },
+            },
         }
     }
 
     fn execv_child(
         shell: &CStr,
+        command: Option<&CStr>,
         cwd: Option<&CStr>,
         slave_port: RawFd,
         envp: &[&CStr],
     ) -> Result<Infallible, Errno> {
         // Safety: The slave file descriptor was created by openpty().
         Errno::result(unsafe { login_tty(slave_port) })?;
-        // Safety: This is called immediately before an execvpe(), and there are no
-        // other threads in this process to interact with its file descriptor
+        // Safety: This is called immediately before an execvpe(), and there are
+        // no other threads in this process to interact with its file descriptor
         // table.
         unsafe { CloseFdsBuilder::new().closefrom(3) };
 
@@ -140,8 +176,13 @@ impl Terminal {
             Errno::result(unsafe { nix::libc::chdir(cwd.as_ptr()) })?;
         }
 
+        if let Some(cmd) = command {
+            return execvpe(shell, &[shell, c"-c", cmd], envp);
+        }
+
         // Start the process as a *login* shell (`-l`), so `/etc/profile` and
-        // `/etc/profile.d/*.sh` are read (已知坑 76/78). Locale override (已知坑
+        // `/etc/profile.d/*.sh` are read (已知坑 76/78). Locale override
+        // (已知坑
         // 97) and terminal env vars are already baked into `envp`.
         execvpe(shell, &[shell, c"-l"], envp)
     }

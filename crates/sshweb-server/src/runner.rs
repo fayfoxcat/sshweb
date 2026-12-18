@@ -49,6 +49,7 @@ pub async fn shell_task(
     shell: String,
     local: LocalSettings,
     cwd: Option<String>,
+    container: Option<crate::web::protocol::ContainerTarget>,
     mut shell_rx: mpsc::Receiver<ShellData>,
     session: Arc<Session>,
 ) -> Result<()> {
@@ -61,30 +62,45 @@ pub async fn shell_task(
     // come from a login program, so it inherits *this* process's locale — often
     // `C` — and coreutils then escapes every non-ASCII filename instead of
     // printing it. Give it the locale a real login would get, but only for a
-    // UTF-8 terminal: with a non-UTF-8 编码 the shell is *supposed* to emit that
-    // codeset's bytes for `Transcode` to decode, and forcing UTF-8 would break
-    // exactly the setup the encoding setting asks for.
+    // UTF-8 terminal: with a non-UTF-8 编码 the shell is *supposed* to emit
+    // that codeset's bytes for `Transcode` to decode, and forcing UTF-8 would
+    // break exactly the setup the encoding setting asks for.
     let locale = if transcode.needed() {
         None
     } else {
         crate::utils::local_shell_locale_fix().await
     };
-    let mut term = Terminal::new(
-        &shell,
-        cwd.as_deref(),
-        locale.as_ref().map(|(name, value)| (*name, value.as_str())),
-    )
-    .await?;
+    let is_container = container.is_some();
+    let mut term = if let Some(ctr) = &container {
+        let cmd = crate::sftp::container_exec_shell_cmd(ctr);
+        Terminal::new_command(
+            &cmd,
+            locale.as_ref().map(|(name, value)| (*name, value.as_str())),
+        )
+        .await?
+    } else {
+        Terminal::new(
+            &shell,
+            cwd.as_deref(),
+            locale.as_ref().map(|(name, value)| (*name, value.as_str())),
+        )
+        .await?
+    };
     term.set_winsize(24, 80)?;
-    debug!(%id, "spawning new shell");
+    debug!(%id, is_container, "spawning new shell");
     // Record the shell's pid so the session can read its live cwd via
     // /proc/<pid>/cwd (no terminal echo, unlike injecting a `pwd` command).
     session.set_shell_pid(id, term.pid());
 
     // Startup snippet: typed line by line with the same pacing as the remote
     // side (已知坑 45 — a whole-snippet write is eaten by readline, which would
-    // strand an interactive `su` password prompt).
-    let mut injector = SnippetInjector::new(&local.startup);
+    // strand an interactive `su` password prompt). Skipped for container exec
+    // terminals because host startup snippets do not apply inside containers.
+    let mut injector = if is_container {
+        None
+    } else {
+        SnippetInjector::new(&local.startup)
+    };
     let mut injecting = injector.is_some();
 
     let mut buf = [0u8; 4096];
@@ -157,6 +173,7 @@ pub async fn ssh_task(
     id: Sid,
     server: ServerConfig,
     cwd: Option<String>,
+    container: Option<crate::web::protocol::ContainerTarget>,
     mut shell_rx: mpsc::Receiver<ShellData>,
     session: Arc<Session>,
 ) -> Result<()> {
@@ -166,45 +183,42 @@ pub async fn ssh_task(
     channel
         .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
         .await?;
-    // Start the shell in the requested directory, if any. Absolute paths are
-    // quoted verbatim; `~/…` keeps its leading `~` unquoted and bare relative
-    // paths are anchored the same way, so the remote login shell expands the
-    // `~` to $HOME (a quoted `'~'` would not). Empty / `~` / `~/` mean home —
-    // just exec, since the login shell already starts there.
-    //
-    // `exec … -l` keeps this branch's environment identical to `ssh host`:
-    // `request_shell` below is served by sshd's login shell, while a bare
-    // `exec ${SHELL}` is a **non-login** shell that skips `/etc/profile` and
-    // `/etc/profile.d/*.sh`. On Debian that is the difference between finding
-    // `/usr/lib/postgresql/*/bin` on `PATH` and having `psql` fall through to
-    // the `command-not-found` handler (which then crashes with its own
-    // traceback, hiding the real "command not found"). See 已知坑 58.
-    match cwd.as_deref() {
-        Some(cwd) if cwd != "~" && cwd != "~/" && !cwd.is_empty() => {
-            let cmd = if let Some(rest) = cwd.strip_prefix("~/") {
-                format!(
-                    "cd ~/'{}' && exec \"${{SHELL:-/bin/sh}}\" -l",
-                    crate::utils::shell_quote(rest)
-                )
-            } else if cwd.starts_with('/') {
-                format!(
-                    "cd '{}' && exec \"${{SHELL:-/bin/sh}}\" -l",
-                    crate::utils::shell_quote(cwd)
-                )
-            } else {
-                // Bare relative path (e.g. `project`): home-anchored like `~/…`.
-                format!(
-                    "cd ~/'{}' && exec \"${{SHELL:-/bin/sh}}\" -l",
-                    crate::utils::shell_quote(cwd)
-                )
-            };
-            channel
-                .exec(true, cmd)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to start shell in directory: {e}"))?;
-        }
-        _ => {
-            channel.request_shell(true).await?;
+    let is_container = container.is_some();
+    if let Some(ctr) = &container {
+        let cmd = crate::sftp::container_exec_shell_cmd(ctr);
+        channel
+            .exec(true, cmd)
+            .await
+            .map_err(|e| anyhow::anyhow!("启动容器终端失败: {e}"))?;
+    } else {
+        match cwd.as_deref() {
+            Some(cwd) if cwd != "~" && cwd != "~/" && !cwd.is_empty() => {
+                let cmd = if let Some(rest) = cwd.strip_prefix("~/") {
+                    format!(
+                        "cd ~/'{}' && exec \"${{SHELL:-/bin/sh}}\" -l",
+                        crate::utils::shell_quote(rest)
+                    )
+                } else if cwd.starts_with('/') {
+                    format!(
+                        "cd '{}' && exec \"${{SHELL:-/bin/sh}}\" -l",
+                        crate::utils::shell_quote(cwd)
+                    )
+                } else {
+                    // Bare relative path (e.g. `project`): home-anchored like
+                    // `~/…`.
+                    format!(
+                        "cd ~/'{}' && exec \"${{SHELL:-/bin/sh}}\" -l",
+                        crate::utils::shell_quote(cwd)
+                    )
+                };
+                channel
+                    .exec(true, cmd)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to start shell in directory: {e}"))?;
+            }
+            _ => {
+                channel.request_shell(true).await?;
+            }
         }
     }
 
@@ -258,7 +272,11 @@ pub async fn ssh_task(
     // commands (`su - root` + password) work. A whole-snippet write fails
     // because the shell's readline consumes the buffered lines, leaving the
     // `su` password prompt with an empty tty buffer.
-    let mut injector = SnippetInjector::new(&server.startup);
+    let mut injector = if is_container {
+        None
+    } else {
+        SnippetInjector::new(&server.startup)
+    };
     let mut injecting = injector.is_some();
 
     // Encoding transcoding (if not UTF-8).

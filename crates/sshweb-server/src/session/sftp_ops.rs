@@ -10,9 +10,9 @@ use sshweb_core::Sid;
 
 use super::{Session, ShellTarget};
 use crate::sftp;
-use crate::sftp::SftpPool;
+use crate::sftp::{ContainerPool, SftpPool};
 use crate::utils::resolve_start_dir;
-use crate::web::protocol::{ServerConfig, WsServer};
+use crate::web::protocol::{ContainerTarget, ServerConfig, WsServer};
 
 /// How many 64 KiB chunks may be queued between an archive producer and the
 /// HTTP response body.
@@ -130,6 +130,22 @@ impl Session {
     pub async fn sftp_open(&self, id: Sid) {
         let (server, pool) = match self.shell_target(id) {
             Some(ShellTarget::Remote(server, pool)) => (server, pool),
+            Some(ShellTarget::Container(server, ctr, cpool)) => {
+                match sftp::probe_container(&cpool, server.as_ref(), &ctr).await {
+                    Ok((cwd, user)) => {
+                        self.send(WsServer::SftpOpenResult(id, cwd, user, None));
+                    }
+                    Err(err) => {
+                        self.send(WsServer::SftpOpenResult(
+                            id,
+                            "/".into(),
+                            String::new(),
+                            Some(format!("打开容器文件管理失败：{err:#}")),
+                        ));
+                    }
+                }
+                return;
+            }
             Some(ShellTarget::Local) => {
                 // Local shell: browse the server's own filesystem, starting at
                 // the configured 「本机」home when it is set and exists.
@@ -183,11 +199,28 @@ impl Session {
     /// the `notice` field so the client always gets a final result toast
     /// (success is signalled by a clean probe, i.e. no notice).
     pub async fn sftp_probe(&self, id: Sid) {
-        let Some(ShellTarget::Remote(server, pool)) = self.shell_target(id) else {
-            return;
-        };
-        self.probe_and_report(id, id, &server, &pool, false, false)
-            .await;
+        match self.shell_target(id) {
+            Some(ShellTarget::Remote(server, pool)) => {
+                self.probe_and_report(id, id, &server, &pool, false, false)
+                    .await;
+            }
+            Some(ShellTarget::Container(server, ctr, cpool)) => {
+                match sftp::probe_container(&cpool, server.as_ref(), &ctr).await {
+                    Ok((cwd, user)) => {
+                        self.send(WsServer::SftpOpenResult(id, cwd, user, None));
+                    }
+                    Err(err) => {
+                        self.send(WsServer::SftpOpenResult(
+                            id,
+                            "/".into(),
+                            String::new(),
+                            Some(format!("打开容器文件管理失败：{err:#}")),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Connect + probe an SFTP target and announce the browse result, sharing
@@ -321,6 +354,9 @@ impl Session {
                 "list task",
                 |pool, server, rp| async move { sftp::list_remote(&pool, &server, &rp).await },
                 |lp| sftp::list_local(&lp),
+                |server, ctr, pool, cp| async move {
+                    sftp::list_container(&pool, server.as_ref(), &ctr, &cp).await
+                },
             )
             .await?;
         self.send(WsServer::SftpList(id, path_for_send, entries, truncated));
@@ -346,6 +382,7 @@ impl Session {
         const MAX_SUGGESTIONS: usize = 40;
         let needle = prefix.to_lowercase();
         let dir_for_local = path.clone();
+        let dir_for_ctr = path.clone();
         let dir_for_send = path.clone();
         let names = self
             .run_target(
@@ -355,6 +392,9 @@ impl Session {
                     async move { sftp::suggest_remote(&pool, &server, &dir).await }
                 },
                 move || sftp::suggest_local(&dir_for_local),
+                move |server, ctr, pool| async move {
+                    sftp::suggest_container(&pool, server.as_ref(), &ctr, &dir_for_ctr).await
+                },
                 "suggest task",
             )
             .await
@@ -384,6 +424,7 @@ impl Session {
             bail!("一次最多统计 {MAX_BATCH_PATHS} 项");
         }
         let remote_paths = paths.clone();
+        let ctr_paths = paths.clone();
         let info = self
             .run_target(
                 id,
@@ -391,6 +432,9 @@ impl Session {
                     sftp::props_remote(&pool, &server, &remote_paths).await
                 },
                 move || sftp::props_local(&paths),
+                move |server, ctr, pool| async move {
+                    sftp::props_container(&pool, server.as_ref(), &ctr, &ctr_paths).await
+                },
                 "props task",
             )
             .await?;
@@ -415,6 +459,9 @@ impl Session {
                 sftp::chmod_remote(&pool, &server, &rp, mode, recursive).await
             },
             move |lp| sftp::chmod_local(&lp, mode, recursive),
+            move |server, ctr, pool, cp| async move {
+                sftp::chmod_container(&pool, server.as_ref(), &ctr, &cp, mode, recursive).await
+            },
             None,
         )
         .await
@@ -439,6 +486,9 @@ impl Session {
                     sftp::tail_remote(&pool, &server, &rp, max_bytes).await
                 },
                 move |lp| sftp::tail_local(&lp, max_bytes),
+                move |server, ctr, pool, cp| async move {
+                    sftp::tail_container(&pool, server.as_ref(), &ctr, &cp, max_bytes).await
+                },
             )
             .await?;
         self.send(WsServer::SftpTailResult(
@@ -469,6 +519,18 @@ impl Session {
                 sftp::search_remote(
                     &server,
                     Some(&config),
+                    &root,
+                    &query,
+                    content_mode,
+                    regex_mode,
+                )
+                .await?
+            }
+            Some(ShellTarget::Container(server, ctr, pool)) => {
+                sftp::search_container(
+                    &pool,
+                    server.as_ref(),
+                    &ctr,
                     &root,
                     &query,
                     content_mode,
@@ -601,6 +663,9 @@ impl Session {
             "read task",
             |pool, server, rp| async move { sftp::read_remote(&pool, &server, &rp).await },
             |lp| sftp::read_local(&lp),
+            |server, ctr, pool, cp| async move {
+                sftp::read_container(&pool, server.as_ref(), &ctr, &cp).await
+            },
         )
         .await
     }
@@ -613,6 +678,9 @@ impl Session {
             "stat task",
             |pool, server, rp| async move { sftp::size_remote(&pool, &server, &rp).await },
             |lp| sftp::size_local(&lp),
+            |server, ctr, pool, cp| async move {
+                sftp::size_container(&pool, server.as_ref(), &ctr, &cp).await
+            },
         )
         .await
     }
@@ -634,6 +702,9 @@ impl Session {
                     sftp::reader_remote(&pool, &server, &path, offset, length),
                 )
                 .await
+            }
+            Some(ShellTarget::Container(server, ctr, pool)) => {
+                sftp::reader_container(&pool, server.as_ref(), &ctr, &path, offset, length).await
             }
             Some(ShellTarget::Local) => sftp::reader_local(&path, offset, length).await,
             None => bail!("终端不存在"),
@@ -677,11 +748,12 @@ impl Session {
     /// a background thread (已知坑 11). This collapses the repeated
     /// `match shell_target` + `remote_timeout`/`run_local` boilerplate across
     /// every file operation.
-    async fn run_target<T, R, Fut, L>(
+    async fn run_target<T, R, Fut, L, C, CFut>(
         &self,
         id: Sid,
         remote: R,
         local: L,
+        container: C,
         label: &'static str,
     ) -> Result<T>
     where
@@ -689,12 +761,15 @@ impl Session {
         R: FnOnce(SftpPool, ServerConfig) -> Fut + Send,
         Fut: Future<Output = Result<T>> + Send,
         L: FnOnce() -> Result<T> + Send + 'static,
+        C: FnOnce(Option<ServerConfig>, ContainerTarget, ContainerPool) -> CFut + Send,
+        CFut: Future<Output = Result<T>> + Send,
     {
         match self.shell_target(id) {
             Some(ShellTarget::Remote(server, pool)) => {
                 let fut = remote(pool.clone(), server);
                 Self::remote_timeout(&pool, fut).await
             }
+            Some(ShellTarget::Container(server, ctr, pool)) => container(server, ctr, pool).await,
             Some(ShellTarget::Local) => Self::run_local(local, label).await,
             None => bail!("终端不存在"),
         }
@@ -702,11 +777,13 @@ impl Session {
 
     /// [`Self::run_target`] followed by an `SftpOk` acknowledgement — the
     /// common shape of the write/mkdir/remove/rename/copy operations.
-    async fn run_and_ack<T, R, Fut, L>(
+    #[allow(clippy::too_many_arguments)]
+    async fn run_and_ack<T, R, Fut, L, C, CFut>(
         &self,
         id: Sid,
         remote: R,
         local: L,
+        container: C,
         label: &'static str,
         ack_path: String,
         ack_offset: Option<u64>,
@@ -716,8 +793,10 @@ impl Session {
         R: FnOnce(SftpPool, ServerConfig) -> Fut + Send,
         Fut: Future<Output = Result<T>> + Send,
         L: FnOnce() -> Result<T> + Send + 'static,
+        C: FnOnce(Option<ServerConfig>, ContainerTarget, ContainerPool) -> CFut + Send,
+        CFut: Future<Output = Result<T>> + Send,
     {
-        self.run_target(id, remote, local, label).await?;
+        self.run_target(id, remote, local, container, label).await?;
         match ack_offset {
             Some(offset) => self.send(WsServer::SftpWriteOk(id, ack_path, offset)),
             None => self.send(WsServer::SftpOk(id, ack_path)),
@@ -725,16 +804,16 @@ impl Session {
         Ok(())
     }
 
-    /// Single-path wrapper over [`Self::run_and_ack`]: clones `path` once
-    /// internally for the remote/local closures and the acknowledgement, so
-    /// the write/mkdir/remove/write-at helpers don't repeat the clone dance.
-    async fn run_path_op<T, R, Fut, L>(
+    /// Single-path wrapper over [`Self::run_and_ack`].
+    #[allow(clippy::too_many_arguments)]
+    async fn run_path_op<T, R, Fut, L, C, CFut>(
         &self,
         id: Sid,
         path: String,
         label: &'static str,
         remote: R,
         local: L,
+        container: C,
         ack_offset: Option<u64>,
     ) -> Result<()>
     where
@@ -742,14 +821,18 @@ impl Session {
         R: FnOnce(SftpPool, ServerConfig, String) -> Fut + Send,
         Fut: Future<Output = Result<T>> + Send,
         L: FnOnce(String) -> Result<T> + Send + 'static,
+        C: FnOnce(Option<ServerConfig>, ContainerTarget, ContainerPool, String) -> CFut + Send,
+        CFut: Future<Output = Result<T>> + Send,
     {
         let ack_path = path.clone();
         let rp = path.clone();
+        let cp = path.clone();
         let lp = path;
         self.run_and_ack(
             id,
             move |pool, server| remote(pool, server, rp),
             move || local(lp),
+            move |server, ctr, pool| container(server, ctr, pool, cp),
             label,
             ack_path,
             ack_offset,
@@ -757,9 +840,9 @@ impl Session {
         .await
     }
 
-    /// Two-path wrapper over [`Self::run_and_ack`] for rename/copy, cloning
-    /// both paths once internally.
-    async fn run_pair_op<T, R, Fut, L>(
+    /// Two-path wrapper over [`Self::run_and_ack`] for rename/copy.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_pair_op<T, R, Fut, L, C, CFut>(
         &self,
         id: Sid,
         from: String,
@@ -767,22 +850,29 @@ impl Session {
         label: &'static str,
         remote: R,
         local: L,
+        container: C,
     ) -> Result<()>
     where
         T: Send + 'static,
         R: FnOnce(SftpPool, ServerConfig, String, String) -> Fut + Send,
         Fut: Future<Output = Result<T>> + Send,
         L: FnOnce(String, String) -> Result<T> + Send + 'static,
+        C: FnOnce(Option<ServerConfig>, ContainerTarget, ContainerPool, String, String) -> CFut
+            + Send,
+        CFut: Future<Output = Result<T>> + Send,
     {
         let ack_path = from.clone();
         let rf = from.clone();
+        let cf = from.clone();
         let lf = from;
         let rt = to.clone();
+        let ct = to.clone();
         let lt = to;
         self.run_and_ack(
             id,
             move |pool, server| remote(pool, server, rf, rt),
             move || local(lf, lt),
+            move |server, ctr, pool| container(server, ctr, pool, cf, ct),
             label,
             ack_path,
             None,
@@ -790,30 +880,32 @@ impl Session {
         .await
     }
 
-    /// Single-path wrapper over [`Self::run_target`] that returns the value
-    /// instead of sending an `SftpOk` — the shape of the list/read/stat
-    /// operations that send their own reply. Clones `path` once internally for
-    /// the remote/local closures, removing the repeated `rp`/`lp` dance.
-    async fn run_path_ret<T, R, Fut, L>(
+    /// Single-path wrapper over [`Self::run_target`] that returns the value.
+    async fn run_path_ret<T, R, Fut, L, C, CFut>(
         &self,
         id: Sid,
         path: &str,
         label: &'static str,
         remote: R,
         local: L,
+        container: C,
     ) -> Result<T>
     where
         T: Send + 'static,
         R: FnOnce(SftpPool, ServerConfig, String) -> Fut + Send,
         Fut: Future<Output = Result<T>> + Send,
         L: FnOnce(String) -> Result<T> + Send + 'static,
+        C: FnOnce(Option<ServerConfig>, ContainerTarget, ContainerPool, String) -> CFut + Send,
+        CFut: Future<Output = Result<T>> + Send,
     {
         let rp = path.to_owned();
+        let cp = path.to_owned();
         let lp = path.to_owned();
         self.run_target(
             id,
             move |pool, server| remote(pool, server, rp),
             move || local(lp),
+            move |server, ctr, pool| container(server, ctr, pool, cp),
             label,
         )
         .await
@@ -923,6 +1015,9 @@ impl Session {
                 "stat task",
                 move |pool, server, rp| async move { sftp::size_remote(&pool, &server, &rp).await },
                 move |lp| sftp::size_local(&lp),
+                move |server, ctr, pool, cp| async move {
+                    sftp::size_container(&pool, server.as_ref(), &ctr, &cp).await
+                },
             )
             .await?;
         if actual != total {
@@ -961,11 +1056,15 @@ impl Session {
     /// operation ack to the client.
     async fn remove_quiet(&self, id: Sid, path: String) -> Result<()> {
         let rp = path.clone();
+        let cp = path.clone();
         let lp = path;
         self.run_target(
             id,
             move |pool, server| async move { sftp::remove_remote(&pool, &server, &rp, false).await },
             move || sftp::remove_local(&lp, false),
+            move |server, ctr, pool| async move {
+                sftp::remove_container(&pool, server.as_ref(), &ctr, &cp, false).await
+            },
             "remove task",
         )
         .await
@@ -975,6 +1074,7 @@ impl Session {
     /// Apply a whole-file write and notify the client on success.
     pub(crate) async fn sftp_write(&self, id: Sid, path: String, data: Bytes) -> Result<()> {
         let ld = data.clone();
+        let cd = data.clone();
         self.run_path_op(
             id,
             path,
@@ -983,6 +1083,9 @@ impl Session {
                 sftp::write_remote(&pool, &server, &rp, &data).await
             },
             move |lp| sftp::write_local(&lp, &ld),
+            move |server, ctr, pool, cp| async move {
+                sftp::write_container(&pool, server.as_ref(), &ctr, &cp, &cd).await
+            },
             None,
         )
         .await
@@ -996,6 +1099,9 @@ impl Session {
             "mkdir task",
             move |pool, server, rp| async move { sftp::mkdir_remote(&pool, &server, &rp).await },
             move |lp| sftp::mkdir_local(&lp),
+            move |server, ctr, pool, cp| async move {
+                sftp::mkdir_container(&pool, server.as_ref(), &ctr, &cp).await
+            },
             None,
         )
         .await
@@ -1011,6 +1117,9 @@ impl Session {
                 sftp::remove_remote(&pool, &server, &rp, is_dir).await
             },
             move |lp| sftp::remove_local(&lp, is_dir),
+            move |server, ctr, pool, cp| async move {
+                sftp::remove_container(&pool, server.as_ref(), &ctr, &cp, is_dir).await
+            },
             None,
         )
         .await
@@ -1052,6 +1161,7 @@ impl Session {
         let mut failed = 0u64;
         for (path, is_dir) in paths {
             let rp = path.clone();
+            let cp = path.clone();
             let lp = path.clone();
             match self
                 .run_target(
@@ -1060,6 +1170,9 @@ impl Session {
                         sftp::remove_remote(&pool, &server, &rp, is_dir).await
                     },
                     move || sftp::remove_local(&lp, is_dir),
+                    move |server, ctr, pool| async move {
+                        sftp::remove_container(&pool, server.as_ref(), &ctr, &cp, is_dir).await
+                    },
                     "remove task",
                 )
                 .await
@@ -1088,6 +1201,9 @@ impl Session {
                 sftp::rename_remote(&pool, &server, &rf, &rt).await
             },
             move |lf, lt| sftp::rename_local(&lf, &lt),
+            move |server, ctr, pool, cf, ct| async move {
+                sftp::rename_container(&pool, server.as_ref(), &ctr, &cf, &ct).await
+            },
         )
         .await
     }
@@ -1107,6 +1223,8 @@ impl Session {
         for (from, to) in pairs {
             let rf = from.clone();
             let rt = to.clone();
+            let cf = from.clone();
+            let ct = to.clone();
             let lf = from.clone();
             let lt = to.clone();
             match self
@@ -1116,6 +1234,9 @@ impl Session {
                         sftp::rename_remote(&pool, &server, &rf, &rt).await
                     },
                     move || sftp::rename_local(&lf, &lt),
+                    move |server, ctr, pool| async move {
+                        sftp::rename_container(&pool, server.as_ref(), &ctr, &cf, &ct).await
+                    },
                     "rename task",
                 )
                 .await
@@ -1156,6 +1277,9 @@ impl Session {
                     }
                 };
                 sftp::copy_remote(&pool, &server, from, to, progress).await
+            }
+            Some(ShellTarget::Container(server, ctr, pool)) => {
+                sftp::copy_container(&pool, server.as_ref(), &ctr, from, to).await
             }
             Some(ShellTarget::Local) => {
                 let lf = from.to_string();
@@ -1246,6 +1370,9 @@ impl Session {
                         let _ = err_tx.send(Err(err)).await;
                     }
                 });
+            }
+            Some(ShellTarget::Container(..)) => {
+                bail!("容器暂不支持目录打包下载，请直接下载单个文件");
             }
             Some(ShellTarget::Local) => {
                 let task_tx = tx.clone();

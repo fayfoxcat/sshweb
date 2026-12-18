@@ -194,7 +194,8 @@ impl RemoteUploadManager {
         if offset == 0 {
             // Fresh upload (or overwrite): clear any prior state for this path
             // and await the truncating OPEN before accepting subsequent chunks
-            // so `truncate` can never race ahead of or behind offset > 0 writes.
+            // so `truncate` can never race ahead of or behind offset > 0
+            // writes.
             self.abort_path(&key).await;
             if !self
                 .open_and_cache(session, &key, &server, &pool, true)
@@ -548,13 +549,14 @@ mod tests {
         mgr.pending
             .push_back(make_chunk(Sid(1), "/a.bin", 100, 100, vec![t1], deadline));
 
-        // Chunk 1 finishes BEFORE chunk 0; `poll_front` must still yield chunk 0 first.
+        // Chunk 1 finishes BEFORE chunk 0; `poll_front` must still yield chunk
+        // 0 first.
         tx1.send(()).unwrap();
         tokio::task::yield_now().await;
 
-        // Exercise cancel-safety: poll_front once while chunk 0 is still pending,
-        // cancel it via a short timeout, then release chunk 0 and confirm no
-        // chunk or ACK was lost.
+        // Exercise cancel-safety: poll_front once while chunk 0 is still
+        // pending, cancel it via a short timeout, then release chunk 0 and
+        // confirm no chunk or ACK was lost.
         let cancelled = tokio::time::timeout(Duration::from_millis(20), mgr.poll_front()).await;
         assert!(cancelled.is_err(), "front chunk should still be waiting");
         assert_eq!(mgr.inflight_pieces(), 2);

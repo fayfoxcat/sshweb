@@ -6,6 +6,7 @@ import { tr } from "../i18n";
 import type { Toast } from "../toast";
 import type {
   WsClient,
+  WsContainerTarget,
   WsServer,
   WsServerConfig,
   WsSystemInfo,
@@ -28,6 +29,10 @@ type ShellRuntimeState = {
   shellServers: Record<number, WsServerConfig | null>;
   /** Headless SFTP shells (no terminal tab) keyed by sid. */
   headlessShells: Record<number, WsServerConfig>;
+  /** Custom display labels for container shells / container SFTP sids. */
+  containerLabels: Record<number, string>;
+  /** Stable per-container SFTP target keys (`container:...`) keyed by sid. */
+  containerKeys: Record<number, string>;
   /** Names to assign to shells created by pending `create` requests. */
   pendingNames: string[];
   /** Server configs to assign to shells created by pending `create` requests. */
@@ -41,22 +46,19 @@ const initial = (): ShellRuntimeState => ({
   numbers: {},
   shellServers: {},
   headlessShells: {},
+  containerLabels: {},
+  containerKeys: {},
   pendingNames: [],
   pendingServers: [],
 });
 
-/** The in-flight SFTP open request. `server` is set for saved-server requests
- *  (`sftpConnect`) and for terminal requests whose terminal is remote (so the
- *  file-manager view can bind to the server, not the sid); it is null for
- *  local terminals. `fromList` marks the server-list SFTP button — the only
- *  source of the "已打开 X 的文件系统" success toast. `follow` marks a
- *  follow-the-active-terminal open (its result is dropped if the active
- *  terminal has since switched servers). */
 type SftpOpenFlow = {
   fromSid: number;
   server: WsServerConfig | null;
   fromList?: boolean;
   follow?: boolean;
+  targetKey?: string;
+  displayName?: string;
 };
 
 /** The server redacts SSH passwords from the session replay (安全审查 M6). The
@@ -168,6 +170,16 @@ export function createSessionRuntime(env: RuntimeEnv) {
     }));
   }
 
+  function registerContainerMeta(sid: number, label: string, key: string) {
+    state.update((s) => ({
+      ...s,
+      containerLabels: { ...s.containerLabels, [sid]: label },
+      containerKeys: { ...s.containerKeys, [sid]: key },
+    }));
+  }
+
+  let pendingContainerMeta: ({ label: string; key: string } | null)[] = [];
+
   return {
     state,
 
@@ -181,12 +193,31 @@ export function createSessionRuntime(env: RuntimeEnv) {
       server: WsServerConfig | null,
       cwd: string | null = null,
     ) {
+      pendingContainerMeta.push(null);
       state.update((s) => ({
         ...s,
         pendingNames: [...s.pendingNames, name],
         pendingServers: [...s.pendingServers, server],
       }));
       env.send({ create: [0, 0, server, cwd, name] });
+    },
+
+    /** Spawn a container terminal tab attached to `container` on `hostSid`'s
+     *  host (`null` = local host). */
+    beginCreateContainer(
+      hostSid: number | null,
+      hostServer: WsServerConfig | null,
+      container: WsContainerTarget,
+      label: string,
+      targetKey: string,
+    ) {
+      pendingContainerMeta.push({ label, key: targetKey });
+      state.update((s) => ({
+        ...s,
+        pendingNames: [...s.pendingNames, label],
+        pendingServers: [...s.pendingServers, hostServer],
+      }));
+      env.send({ createContainer: [hostSid, container, label] });
     },
 
     /** Set the in-flight SFTP open request (component-driven). */
@@ -290,10 +321,14 @@ export function createSessionRuntime(env: RuntimeEnv) {
         return;
       }
       if (message.sftpShell) {
-        // Headless SFTP shells announce their sid here; the browse happens on
-        // the richer `sftpOpenResult` message.
         const sid = message.sftpShell;
-        if (pendingSftpOpen?.server) {
+        if (pendingSftpOpen?.displayName && pendingSftpOpen?.targetKey) {
+          registerContainerMeta(
+            sid,
+            pendingSftpOpen.displayName,
+            pendingSftpOpen.targetKey,
+          );
+        } else if (pendingSftpOpen?.server) {
           registerHeadlessShell(sid, pendingSftpOpen.server);
         }
         return;
@@ -423,6 +458,8 @@ export function createSessionRuntime(env: RuntimeEnv) {
       state.update((s) => {
         const baseTitles = { ...s.baseTitles };
         const shellServers = { ...s.shellServers };
+        const containerLabels = { ...s.containerLabels };
+        const containerKeys = { ...s.containerKeys };
         const numbers = { ...s.numbers };
         const pendingNames = [...s.pendingNames];
         const pendingServers = [...s.pendingServers];
@@ -431,24 +468,28 @@ export function createSessionRuntime(env: RuntimeEnv) {
         for (const shellId of added) {
           const base = pendingNames.shift() ?? defaultTitle;
           const server = pendingServers.shift() ?? null;
+          const ctrMeta = pendingContainerMeta.shift() ?? null;
           baseTitles[shellId] = base;
-          // Freeze a per-shell number at creation: the highest number already
-          // used by a same-base open shell (incl. shells added earlier in this
-          // batch) + 1. Closing another shell therefore never renumbers, and
-          // grouping local shells together keeps numbering unique even if the
-          // user renames `local.name` between openings.
+          if (ctrMeta) {
+            containerLabels[shellId] = ctrMeta.label;
+            containerKeys[shellId] = ctrMeta.key;
+          }
           let maxNo = 0;
           for (const [id] of shells) {
             if (
               (baseTitles[id] ?? defaultTitle) === base ||
-              (server === null && !shellServers[id])
+              (server === null &&
+                !ctrMeta &&
+                !shellServers[id] &&
+                !containerKeys[id])
             ) {
               maxNo = Math.max(maxNo, numbers[id] ?? 0);
             }
           }
           numbers[shellId] = maxNo + 1;
           shellServers[shellId] = server;
-          if (server) pendingConnects.set(shellId, server.name);
+          if (ctrMeta) pendingConnects.set(shellId, ctrMeta.label);
+          else if (server) pendingConnects.set(shellId, server.name);
         }
         // Prune closed shells so tab metadata and plaintext server credentials
         // are released as soon as a terminal closes.
@@ -483,6 +524,8 @@ export function createSessionRuntime(env: RuntimeEnv) {
           baseTitles,
           numbers,
           shellServers,
+          containerLabels,
+          containerKeys,
           pendingNames,
           pendingServers,
         };
@@ -507,15 +550,17 @@ export function createSessionRuntime(env: RuntimeEnv) {
       const [sid, cwd, , notice] = result;
       const flow = pendingSftpOpen;
       pendingSftpOpen = null;
-      let serverName: string | null = null;
-      if (flow?.server) {
+      let serverName: string | null = flow?.displayName ?? null;
+      if (flow?.displayName && flow?.targetKey) {
+        registerContainerMeta(sid, flow.displayName, flow.targetKey);
+      } else if (flow?.server) {
         serverName = flow.server.name;
         registerHeadlessShell(sid, flow.server);
       }
-      const key = serverTargetKey(flow?.server ?? null);
-      // Only a server-list open targets a specific server regardless of the
-      // active terminal; terminal / follow opens bind only if the active
-      // terminal still matches (the FileManager guard checks this).
+      const key =
+        flow?.targetKey ??
+        get(state).containerKeys[sid] ??
+        serverTargetKey(flow?.server ?? null);
       env.openFileBrowser(sid, cwd, key, !!flow?.fromList);
       if (notice) {
         // A changed host key arrives as the notice text (已知坑 80). It is not
