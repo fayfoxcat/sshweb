@@ -702,6 +702,28 @@ const en = {
   "monitor.netIfaces": "Network Interfaces",
   "monitor.procFilterPh": "Filter by PID / user / command…",
   "monitor.procEmpty": "No matching processes.",
+
+  // Built-in asciinema v2 (.cast) playback
+  "settings.auditReplay": "Replay .cast",
+  "file.menuPlayCast": "Play recording (.cast)",
+  "file.titlePlayCast":
+    "Play this asciinema .cast recording in the built-in player",
+  "cast.title": "Terminal Recording Player (.cast)",
+  "cast.openFile": "Open .cast",
+  "cast.openSecond": "Split compare",
+  "cast.openSecondHint": "Load a second .cast file for side-by-side playback",
+  "cast.closeSecond": "Close 2nd",
+  "cast.emptyTitle": "Select or drop an asciinema v2 (.cast) recording to play",
+  "cast.emptyHint":
+    "Drop 1 or 2 .cast files for single or side-by-side playback with speed control, scrubbing, and idle-gap skipping.",
+  "cast.play": "Play",
+  "cast.pause": "Pause",
+  "cast.restart": "Restart",
+  "cast.speed": "Playback speed",
+  "cast.skipIdle": "Idle ≤2s",
+  "cast.skipIdleHint": "Compress pauses longer than 2 seconds",
+  "cast.tooLarge":
+    "Recording exceeds 16 MiB; please download and play locally.",
 } satisfies Record<MessageKey, string>;
 
 export { en };

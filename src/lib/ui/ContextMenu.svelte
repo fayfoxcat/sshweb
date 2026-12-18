@@ -19,6 +19,7 @@
     TypeIcon,
     UploadCloudIcon,
     UploadIcon,
+    VideoIcon,
   } from "$lib/icons";
 
   import { lang, t } from "$lib/i18n";
@@ -37,6 +38,8 @@
     pasteTargetName?: string | null;
     /** True when exactly one regular file is selected (enables Tail viewer). */
     canTail?: boolean;
+    /** True when exactly one `.cast` recording file is selected. */
+    canPlayCast?: boolean;
     onClose: () => void;
     /** Fired with a menu action id after the menu is closed. */
     onAction: (action: string) => void;
@@ -50,6 +53,7 @@
     pasteMove,
     pasteTargetName = null,
     canTail = false,
+    canPlayCast = false,
     onClose,
     onAction,
   }: Props = $props();
@@ -312,6 +316,16 @@
     <span>{t($lang, "file.menuSshInDir")}</span>
   </button>
   <div class="my-1 border-t border-zinc-800"></div>
+  {#if canPlayCast}
+    <button
+      class={menuItemClass(false)}
+      onclick={(event) => stopClick(event, "playCast")}
+      title={t($lang, "file.titlePlayCast")}
+    >
+      <VideoIcon size="14" class="shrink-0 text-indigo-400" />
+      <span>{t($lang, "file.menuPlayCast")}</span>
+    </button>
+  {/if}
   <button
     class={menuItemClass(!canTail)}
     disabled={!canTail}

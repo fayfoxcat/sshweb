@@ -50,6 +50,7 @@
   } from "$lib/upgrade";
   import { enterEscape } from "./shortcuts";
   import ConfirmDialog from "./ConfirmDialog.svelte";
+  import CastPlayerDialog from "./CastPlayerDialog.svelte";
   import OverlayMenu from "./OverlayMenu.svelte";
   import ThemeSelect from "./ThemeSelect.svelte";
   import type { ThemeName } from "./themes";
@@ -65,6 +66,7 @@
     TrashIcon,
     UploadIcon,
     UsersIcon,
+    VideoIcon,
   } from "$lib/icons";
   import {
     createKey,
@@ -270,6 +272,7 @@
   let auditEntries = $state<AuditEntry[]>([]);
   let auditLoading = $state(false);
   let auditFilter = $state("");
+  let castPlayerOpen = $state(false);
 
   let filteredAudit = $derived.by(() => {
     const q = auditFilter.trim().toLowerCase();
@@ -1318,6 +1321,14 @@
                   class={auditLoading ? "animate-spin" : ""}
                 />
               </button>
+              <button
+                type="button"
+                class="btn-secondary-sm shrink-0"
+                onclick={() => (castPlayerOpen = true)}
+              >
+                <VideoIcon size="12" />
+                <span>{t($lang, "settings.auditReplay")}</span>
+              </button>
               <a
                 href={auditDownloadUrl()}
                 download="sshweb-audit.jsonl"
@@ -1604,6 +1615,11 @@
     >
   </p>
 </OverlayMenu>
+
+<CastPlayerDialog
+  open={castPlayerOpen}
+  onClose={() => (castPlayerOpen = false)}
+/>
 
 <ConfirmDialog
   open={upgradeConfirmOpen}

@@ -57,6 +57,9 @@
   } from "./FilePropsDialog.svelte";
   import FileTailDialog from "./FileTailDialog.svelte";
   import FileSearchDialog from "./FileSearchDialog.svelte";
+  import CastPlayerDialog, {
+    type CastFileInput,
+  } from "./CastPlayerDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
 
   const dispatch = createEventDispatcher<{
@@ -922,6 +925,49 @@
       case "grep":
         openGrep();
         break;
+      case "playCast":
+        void openPlayCast();
+        break;
+    }
+  }
+
+  // ---- Built-in .cast playback from SFTP ---------------------------------
+  const MAX_CAST_PREVIEW_BYTES = 16 * 1024 * 1024;
+  let castPlayerInput = $state<CastFileInput | null>(null);
+
+  let canPlayCastSelected = $derived.by(() => {
+    if (selected.size !== 1) return false;
+    const name = [...selected][0];
+    const e = entries.find((x) => x.name === name);
+    return Boolean(e && !e.isDir && e.name.toLowerCase().endsWith(".cast"));
+  });
+
+  async function openPlayCast() {
+    if (viewShellId === null || !sessionName || selected.size !== 1) return;
+    const name = [...selected][0];
+    const e = entries.find((x) => x.name === name);
+    if (!e || e.isDir) return;
+    if (e.size > MAX_CAST_PREVIEW_BYTES) {
+      makeToast({
+        kind: "error",
+        message: t($lang, "cast.tooLarge"),
+      });
+      return;
+    }
+    const targetPath = join(path, e.name);
+    const url = `${sftpHttpPath(sessionName, viewShellId)}/download?path=${encodeURIComponent(
+      targetPath,
+    )}`;
+    try {
+      const res = await fetch(url, { credentials: "same-origin" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const content = await res.text();
+      castPlayerInput = { name: e.name, content };
+    } catch (err) {
+      makeToast({
+        kind: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -2015,6 +2061,7 @@
       pasteMove={clipboard?.mode === "cut"}
       pasteTargetName={ctxEntry?.isDir ? ctxEntry.name : null}
       canTail={canTailSelected}
+      canPlayCast={canPlayCastSelected}
       onClose={closeCtxMenu}
       onAction={handleCtxAction}
     />
@@ -2128,6 +2175,12 @@
     }
   }}
   onClose={() => (grepDialog = null)}
+/>
+
+<CastPlayerDialog
+  open={castPlayerInput !== null}
+  initialCast={castPlayerInput}
+  onClose={() => (castPlayerInput = null)}
 />
 
 <svelte:window onclick={closeCtxMenu} />

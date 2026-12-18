@@ -693,6 +693,26 @@ const zh = {
   "monitor.netIfaces": "网卡流量统计",
   "monitor.procFilterPh": "筛选 PID / 用户 / 进程命令…",
   "monitor.procEmpty": "暂无匹配的进程信息。",
+
+  // Built-in asciinema v2 (.cast) playback
+  "settings.auditReplay": "录屏回放",
+  "file.menuPlayCast": "播放录屏 (.cast)",
+  "file.titlePlayCast": "使用内置终端播放器回放此 .cast 录屏文件",
+  "cast.title": "终端录屏回放 (.cast)",
+  "cast.openFile": "打开 .cast",
+  "cast.openSecond": "双屏对比",
+  "cast.openSecondHint": "加载第二个 .cast 文件，与主屏并排同步回放",
+  "cast.closeSecond": "关闭副屏",
+  "cast.emptyTitle": "选择或拖入 asciinema v2 (.cast) 录屏文件开始回放",
+  "cast.emptyHint":
+    "支持一次拖入 1 个或 2 个 .cast 文件进行单屏 / 双屏回放，支持倍速、进度拖拽与跳过长停顿。",
+  "cast.play": "播放",
+  "cast.pause": "暂停",
+  "cast.restart": "重头播放",
+  "cast.speed": "倍速",
+  "cast.skipIdle": "跳过停顿 ≤2s",
+  "cast.skipIdleHint": "将超过 2 秒的空闲等待压缩为 2 秒",
+  "cast.tooLarge": "录屏文件超过 16 MiB，请下载后本地播放。",
 };
 
 /** Every key the UI can translate; `en` must cover exactly this set. */
