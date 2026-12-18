@@ -997,3 +997,397 @@ pub(crate) async fn post_import_backup(
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "导入配置失败"),
     }
 }
+
+// ---- Detailed host diagnostics (Overview + Disks + Net + Processes) --------
+
+#[derive(Deserialize, Default)]
+pub(crate) struct HostDetailQuery {
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    sid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryDetail {
+    total_kb: u64,
+    used_kb: u64,
+    avail_kb: u64,
+    percent: f64,
+    swap_total_kb: u64,
+    swap_used_kb: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskDetail {
+    fs: String,
+    mount: String,
+    size_kb: u64,
+    used_kb: u64,
+    avail_kb: u64,
+    percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetIfaceDetail {
+    iface: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessDetail {
+    pid: u32,
+    user: String,
+    cpu: f64,
+    mem: f64,
+    rss_kb: u64,
+    command: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostDetailResponse {
+    target: String,
+    name: String,
+    hostname: String,
+    kernel: String,
+    uptime: String,
+    cpu_cores: u32,
+    load: String,
+    memory: MemoryDetail,
+    disks: Vec<DiskDetail>,
+    networks: Vec<NetIfaceDetail>,
+    processes: Vec<ProcessDetail>,
+}
+
+const HOST_DETAIL_CMD: &str = concat!(
+    "echo '===HOST==='; hostname 2>/dev/null || uname -n; ",
+    "echo '===KERN==='; uname -srm 2>/dev/null; ",
+    "echo '===CORES==='; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || \
+     echo 1; ",
+    "echo '===UP==='; awk '{print int($1)}' /proc/uptime 2>/dev/null; ",
+    "echo '===LOAD==='; awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null; ",
+    "echo '===MEM==='; awk \
+     '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{print $1, $2}' \
+     /proc/meminfo 2>/dev/null; ",
+    "echo '===DISK==='; df -Pk 2>/dev/null | awk 'NR>1 && $1 !~ \
+     /^(tmpfs|devtmpfs|overlay|squashfs|udev|none|shm)$/ {print \
+     $1\"\\t\"$2\"\\t\"$3\"\\t\"$4\"\\t\"$5\"\\t\"$6}'; ",
+    "echo '===NET==='; awk 'NR>2 {gsub(\":\",\" \",$1); print $1\"\\t\"$2\"\\t\"$10}' \
+     /proc/net/dev 2>/dev/null; ",
+    "echo '===PROC==='; ps -eo pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null | head \
+     -n 35 || ps -eo pid=,user=,pcpu=,pmem=,rss=,args= 2>/dev/null | head -n 35"
+);
+
+pub(crate) async fn get_host_detail(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<HostDetailQuery>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+
+    let mut target_server: Option<ServerConfig> = None;
+    if let (Some(name), Some(id)) = (query.session.as_deref(), query.sid) {
+        if let Some(session) = state.get(name) {
+            match session.shell_server_config(sshweb_core::Sid(id)) {
+                Some(Some(cfg)) => target_server = Some(cfg),
+                Some(None) => {}
+                None => return error_response(StatusCode::NOT_FOUND, "终端不存在"),
+            }
+        }
+    }
+
+    let timeout = Duration::from_secs(10);
+    let max_bytes = 128 * 1024;
+
+    if let Some(mut server) = target_server {
+        let target = format!("{}@{}:{}", server.username, server.host, server.port);
+        let name = if server.name.trim().is_empty() {
+            server.host.clone()
+        } else {
+            server.name.clone()
+        };
+        if let Err(err) = state.config().resolve_auth(&mut server) {
+            return error_response(StatusCode::BAD_REQUEST, err.to_string());
+        }
+        let config = state.config();
+        let handle = match tokio::time::timeout(
+            crate::ssh::SSH_CONNECT_TIMEOUT,
+            crate::ssh::connect(&server, Some(&config)),
+        )
+        .await
+        {
+            Ok(Ok(h)) => h,
+            Ok(Err(err)) => {
+                if let Some(mismatch) = err.downcast_ref::<crate::ssh::HostKeyChanged>() {
+                    return error_response_host_key(
+                        StatusCode::BAD_GATEWAY,
+                        mismatch.to_string(),
+                        mismatch,
+                    );
+                }
+                return error_response(StatusCode::BAD_GATEWAY, err.to_string());
+            }
+            Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "SSH 连接超时"),
+        };
+        match crate::ssh::exec_capture(&handle, HOST_DETAIL_CMD, max_bytes, timeout).await {
+            Ok(out) => Json(parse_host_detail(target, name, &out.stdout)).into_response(),
+            Err(err) => error_response(StatusCode::BAD_GATEWAY, err.to_string()),
+        }
+    } else {
+        let local_name = {
+            let n = state.config().local_settings().name;
+            if n.trim().is_empty() {
+                "本机".to_string()
+            } else {
+                n.trim().to_string()
+            }
+        };
+        let item =
+            run_local_exec("local".into(), local_name.clone(), HOST_DETAIL_CMD, timeout).await;
+        if let Some(err) = item.error {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+        Json(parse_host_detail("local".into(), local_name, &item.stdout)).into_response()
+    }
+}
+
+fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailResponse {
+    let mut section = "";
+    let mut hostname = String::new();
+    let mut kernel = String::new();
+    let mut cpu_cores: u32 = 1;
+    let mut uptime_secs: Option<u64> = None;
+    let mut load = String::new();
+
+    let mut mem_total = 0u64;
+    let mut mem_avail = 0u64;
+    let mut mem_free = 0u64;
+    let mut mem_buffers = 0u64;
+    let mut mem_cached = 0u64;
+    let mut has_avail = false;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+
+    let mut disks = Vec::new();
+    let mut networks = Vec::new();
+    let mut processes = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(tag) = trimmed
+            .strip_prefix("===")
+            .and_then(|s| s.strip_suffix("==="))
+        {
+            section = tag;
+            continue;
+        }
+        match section {
+            "HOST" if hostname.is_empty() => hostname = trimmed.to_string(),
+            "KERN" if kernel.is_empty() => kernel = trimmed.to_string(),
+            "CORES" => {
+                if let Ok(n) = trimmed.parse::<u32>() {
+                    if n > 0 {
+                        cpu_cores = n;
+                    }
+                }
+            }
+            "UP" => {
+                if let Ok(secs) = trimmed.parse::<u64>() {
+                    uptime_secs = Some(secs);
+                }
+            }
+            "LOAD" if load.is_empty() => load = trimmed.to_string(),
+            "MEM" => {
+                let mut parts = trimmed.split_whitespace();
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    if let Ok(kb) = v.parse::<u64>() {
+                        match k.trim_end_matches(':') {
+                            "MemTotal" => mem_total = kb,
+                            "MemAvailable" => {
+                                mem_avail = kb;
+                                has_avail = true;
+                            }
+                            "MemFree" => mem_free = kb,
+                            "Buffers" => mem_buffers = kb,
+                            "Cached" => mem_cached = kb,
+                            "SwapTotal" => swap_total = kb,
+                            "SwapFree" => swap_free = kb,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "DISK" => {
+                let cols: Vec<&str> = trimmed.split('\t').collect();
+                if cols.len() >= 6 {
+                    let size_kb = cols[1].parse::<u64>().unwrap_or(0);
+                    let used_kb = cols[2].parse::<u64>().unwrap_or(0);
+                    let avail_kb = cols[3].parse::<u64>().unwrap_or(0);
+                    let percent =
+                        cols[4]
+                            .trim_end_matches('%')
+                            .parse::<f64>()
+                            .unwrap_or_else(|_| {
+                                if size_kb > 0 {
+                                    (used_kb as f64 / size_kb as f64) * 100.0
+                                } else {
+                                    0.0
+                                }
+                            });
+                    if size_kb > 0 {
+                        disks.push(DiskDetail {
+                            fs: cols[0].to_string(),
+                            mount: cols[5].to_string(),
+                            size_kb,
+                            used_kb,
+                            avail_kb,
+                            percent,
+                        });
+                    }
+                }
+            }
+            "NET" => {
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if cols.len() >= 3 {
+                    let iface = cols[0].trim_end_matches(':');
+                    if iface == "lo" {
+                        continue;
+                    }
+                    let rx_bytes = cols[1].parse::<u64>().unwrap_or(0);
+                    let tx_bytes = cols[2].parse::<u64>().unwrap_or(0);
+                    networks.push(NetIfaceDetail {
+                        iface: iface.to_string(),
+                        rx_bytes,
+                        tx_bytes,
+                    });
+                }
+            }
+            "PROC" => {
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let Some(pid_s) = parts.next() else {
+                    continue;
+                };
+                let rest1 = parts.next().unwrap_or("").trim_start();
+                let mut p2 = rest1.splitn(2, char::is_whitespace);
+                let user = p2.next().unwrap_or("").to_string();
+                let rest2 = p2.next().unwrap_or("").trim_start();
+                let mut p3 = rest2.splitn(2, char::is_whitespace);
+                let cpu_s = p3.next().unwrap_or("");
+                let rest3 = p3.next().unwrap_or("").trim_start();
+                let mut p4 = rest3.splitn(2, char::is_whitespace);
+                let mem_s = p4.next().unwrap_or("");
+                let rest4 = p4.next().unwrap_or("").trim_start();
+                let mut p5 = rest4.splitn(2, char::is_whitespace);
+                let rss_s = p5.next().unwrap_or("");
+                let command = p5.next().unwrap_or("").trim().to_string();
+                if let Ok(pid) = pid_s.parse::<u32>() {
+                    processes.push(ProcessDetail {
+                        pid,
+                        user,
+                        cpu: cpu_s.parse::<f64>().unwrap_or(0.0),
+                        mem: mem_s.parse::<f64>().unwrap_or(0.0),
+                        rss_kb: rss_s.parse::<u64>().unwrap_or(0),
+                        command,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let eff_avail = if has_avail {
+        mem_avail
+    } else {
+        mem_free
+            .saturating_add(mem_buffers)
+            .saturating_add(mem_cached)
+    };
+    let mem_used = mem_total.saturating_sub(eff_avail);
+    let mem_percent = if mem_total > 0 {
+        ((mem_used as f64 / mem_total as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    HostDetailResponse {
+        target,
+        name,
+        hostname,
+        kernel,
+        uptime: uptime_secs.map(format_uptime).unwrap_or_default(),
+        cpu_cores,
+        load,
+        memory: MemoryDetail {
+            total_kb: mem_total,
+            used_kb: mem_used,
+            avail_kb: eff_avail,
+            percent: mem_percent,
+            swap_total_kb: swap_total,
+            swap_used_kb: swap_total.saturating_sub(swap_free),
+        },
+        disks,
+        networks,
+        processes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_detail_extracts_all_sections() {
+        let sample = "\
+===HOST===
+prod-web-01
+===KERN===
+Linux 6.8.0 x86_64
+===CORES===
+8
+===UP===
+90061
+===LOAD===
+0.42 0.35 0.28
+===MEM===
+MemTotal: 16384000
+MemAvailable: 8192000
+SwapTotal: 2048000
+SwapFree: 1536000
+===DISK===
+/dev/vda1\t104857600\t41943040\t62914560\t40%\t/
+/dev/vdb1\t209715200\t104857600\t104857600\t50%\t/data
+===NET===
+lo\t1000\t1000
+eth0\t123456789\t987654321
+===PROC===
+  1234 root      12.5  3.2 262144 /usr/bin/sshweb -p 2223
+  5678 www-data   1.1  0.8  65536 nginx: worker process
+";
+        let detail = parse_host_detail("root@10.0.0.1:22".into(), "web-01".into(), sample);
+        assert_eq!(detail.hostname, "prod-web-01");
+        assert_eq!(detail.cpu_cores, 8);
+        assert_eq!(detail.load, "0.42 0.35 0.28");
+        assert_eq!(detail.memory.total_kb, 16_384_000);
+        assert_eq!(detail.memory.used_kb, 8_192_000);
+        assert!((detail.memory.percent - 50.0).abs() < 0.01);
+        assert_eq!(detail.memory.swap_used_kb, 512_000);
+        assert_eq!(detail.disks.len(), 2);
+        assert_eq!(detail.disks[0].mount, "/");
+        assert_eq!(detail.networks.len(), 1);
+        assert_eq!(detail.networks[0].iface, "eth0");
+        assert_eq!(detail.processes.len(), 2);
+        assert_eq!(detail.processes[0].pid, 1234);
+        assert_eq!(detail.processes[0].command, "/usr/bin/sshweb -p 2223");
+    }
+}

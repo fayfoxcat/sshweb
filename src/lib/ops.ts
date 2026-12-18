@@ -247,3 +247,63 @@ export async function importEncryptedConfig(
     body: JSON.stringify({ password, content }),
   });
 }
+
+// ---- Detailed host diagnostics (Status light modal) ------------------------
+
+export type MemoryDetail = {
+  totalKb: number;
+  usedKb: number;
+  availKb: number;
+  percent: number;
+  swapTotalKb: number;
+  swapUsedKb: number;
+};
+
+export type DiskDetail = {
+  fs: string;
+  mount: string;
+  sizeKb: number;
+  usedKb: number;
+  availKb: number;
+  percent: number;
+};
+
+export type NetIfaceDetail = {
+  iface: string;
+  rxBytes: number;
+  txBytes: number;
+};
+
+export type ProcessDetail = {
+  pid: number;
+  user: string;
+  cpu: number;
+  mem: number;
+  rssKb: number;
+  command: string;
+};
+
+export type HostDetail = {
+  target: string;
+  name: string;
+  hostname: string;
+  kernel: string;
+  uptime: string;
+  cpuCores: number;
+  load: string;
+  memory: MemoryDetail;
+  disks: DiskDetail[];
+  networks: NetIfaceDetail[];
+  processes: ProcessDetail[];
+};
+
+export async function fetchHostDetail(
+  sessionName?: string,
+  sid?: number | null,
+): Promise<HostDetail> {
+  const qs =
+    sessionName && sid !== null && sid !== undefined && sid >= 0
+      ? `?session=${encodeURIComponent(sessionName)}&sid=${sid}`
+      : "";
+  return request<HostDetail>(`/api/ops/host-detail${qs}`);
+}

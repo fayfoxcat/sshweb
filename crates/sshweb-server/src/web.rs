@@ -213,6 +213,7 @@ fn backend() -> Router<Arc<ServerState>> {
             "/ops/health-check",
             axum::routing::post(ops::post_health_check),
         )
+        .route("/ops/host-detail", get(ops::get_host_detail))
         .route(
             "/forwards",
             get(ops::list_forwards).post(ops::create_forward),

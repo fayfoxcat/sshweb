@@ -3,14 +3,11 @@
   import { flip } from "svelte/animate";
   import { cubicOut } from "svelte/easing";
   import {
-    CircleIcon,
     Columns2Icon,
-    DownloadIcon,
     FolderIcon,
     PlusIcon,
     RadioIcon,
     ScrollTextIcon,
-    SearchIcon,
     ServerIcon,
     SettingsIcon,
     ShieldAlertIcon,
@@ -71,8 +68,10 @@
   import SnippetPanel from "./ui/SnippetPanel.svelte";
   import Servers from "./ui/Servers.svelte";
   import ServerStats from "./ui/ServerStats.svelte";
+  import ServerMonitorDialog from "./ui/ServerMonitorDialog.svelte";
   import Settings from "./ui/Settings.svelte";
   import ConfirmDialog from "./ui/ConfirmDialog.svelte";
+  import type { TerminalShortcutAction } from "./shortcuts";
 
   const decoders = createShellDecoders();
 
@@ -748,8 +747,10 @@
     rt.send({ resize: [shellId, { rows, cols }] });
   }
 
-  // ---- Split pane, Broadcast input, Recording, Danger guard, Prod env ----
+  // ---- Split pane, Broadcast input, Recording, Danger guard, Monitor ----
   let splitShellId = $state<number | null>(null);
+  let splitDropSide = $state<"left" | "right" | null>(null);
+  let monitorOpen = $state(false);
   let broadcastMode = $state(false);
   let broadcastTargets = $state<Set<number>>(new Set());
   let recordingShells = $state<Record<number, boolean>>({});
@@ -765,10 +766,17 @@
     return shells.some(([sid]) => sid === splitShellId) ? splitShellId : null;
   });
 
+  function refitVisibleTerminals(rightSid: number | null) {
+    requestAnimationFrame(() => {
+      termRefs[activeId]?.refit();
+      if (rightSid !== null) termRefs[rightSid]?.refit();
+    });
+  }
+
   function toggleSplitPane() {
     if (effectiveSplitId !== null) {
       splitShellId = null;
-      requestAnimationFrame(() => termRefs[activeId]?.refit());
+      refitVisibleTerminals(null);
       return;
     }
     const other = shells.find(([sid]) => sid !== activeId);
@@ -777,10 +785,64 @@
       return;
     }
     splitShellId = other[0];
-    requestAnimationFrame(() => {
-      termRefs[activeId]?.refit();
-      termRefs[other[0]]?.refit();
-    });
+    refitVisibleTerminals(other[0]);
+  }
+
+  /** Dragging a terminal tab into the terminal viewport drops it into left/right split. */
+  function onTermAreaDragOver(event: DragEvent) {
+    if ($tabsSource === null || shells.length < 2) return;
+    if (event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    const el = event.currentTarget as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    splitDropSide =
+      event.clientX - rect.left < rect.width / 2 ? "left" : "right";
+  }
+
+  function onTermAreaDragLeave(event: DragEvent) {
+    const el = event.currentTarget as HTMLElement;
+    const related = event.relatedTarget as Node | null;
+    if (related && el.contains(related)) return;
+    splitDropSide = null;
+  }
+
+  function onTermAreaDrop(event: DragEvent) {
+    const dragged = $tabsSource;
+    const side = splitDropSide;
+    splitDropSide = null;
+    if (dragged === null || !side || shells.length < 2) return;
+    if (event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    tabsDragEnd();
+
+    if (side === "right") {
+      if (dragged !== activeId) {
+        splitShellId = dragged;
+        refitVisibleTerminals(dragged);
+      } else {
+        const other = shells.find(([sid]) => sid !== dragged);
+        if (other) {
+          rt.setActive(other[0]);
+          splitShellId = dragged;
+          refitVisibleTerminals(dragged);
+        }
+      }
+    } else {
+      if (dragged !== activeId) {
+        const prevActive = activeId;
+        rt.setActive(dragged);
+        splitShellId = prevActive >= 0 ? prevActive : null;
+        refitVisibleTerminals(splitShellId);
+      } else if (effectiveSplitId === null) {
+        const other = shells.find(([sid]) => sid !== dragged);
+        if (other) {
+          splitShellId = other[0];
+          refitVisibleTerminals(other[0]);
+        }
+      }
+    }
   }
 
   function toggleBroadcastMode() {
@@ -811,9 +873,9 @@
     activeId >= 0 && Boolean(recordingShells[activeId]),
   );
 
-  function toggleActiveRecording() {
-    if (activeId < 0) return;
-    const started = termRefs[activeId]?.toggleRecording();
+  function toggleShellRecording(sid: number) {
+    if (sid < 0) return;
+    const started = termRefs[sid]?.toggleRecording();
     if (started !== undefined) {
       makeToast({
         kind: started ? "info" : "success",
@@ -824,10 +886,20 @@
     }
   }
 
-  function exportActiveLog() {
-    if (activeId < 0) return;
-    termRefs[activeId]?.exportLog();
+  function exportShellLog(sid: number) {
+    if (sid < 0) return;
+    termRefs[sid]?.exportLog();
     makeToast({ kind: "success", message: t($lang, "session.logExported") });
+  }
+
+  function handleTerminalShortcut(
+    sid: number,
+    action: Exclude<TerminalShortcutAction, "search">,
+  ) {
+    if (action === "record") toggleShellRecording(sid);
+    else if (action === "exportLog") exportShellLog(sid);
+    else if (action === "split") toggleSplitPane();
+    else if (action === "broadcast") toggleBroadcastMode();
   }
 
   // ---- Terminal drop-upload ----------------------------------------------
@@ -960,7 +1032,10 @@
                 shellId,
                 shells.map(([sid]) => sid),
               )}
-            onTabDragEnd={tabsDragEnd}
+            onTabDragEnd={() => {
+              tabsDragEnd();
+              splitDropSide = null;
+            }}
             onTabDragOver={(_key, event) => tabsDragOver(shellId, event)}
             onTabDrop={commitTabOrder}
             onTabDragLeave={tabsDragLeave}
@@ -987,78 +1062,31 @@
       </button>
     </div>
 
-    <div class="ml-auto flex shrink-0 items-center gap-1.5 pr-1">
-      {#if activeId >= 0 && shells.length > 0}
-        <div class="hidden items-center gap-0.5 md:flex">
-          <button
-            type="button"
-            class="flex h-6 w-6 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-            onclick={() => termRefs[activeId]?.toggleSearch()}
-            title={t($lang, "session.toolSearch")}
-          >
-            <SearchIcon size="14" />
-          </button>
-          <button
-            type="button"
-            class="flex h-6 w-6 items-center justify-center rounded transition-colors {activeRecording
-              ? 'bg-red-950/70 text-red-400 ring-1 ring-red-500/60'
-              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'}"
-            onclick={toggleActiveRecording}
-            title={activeRecording
-              ? t($lang, "session.toolRecordStop")
-              : t($lang, "session.toolRecordStart")}
-          >
-            {#if activeRecording}
-              <SquareIcon size="11" class="fill-current" />
-            {:else}
-              <CircleIcon size="13" />
-            {/if}
-          </button>
-          <button
-            type="button"
-            class="flex h-6 w-6 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-            onclick={exportActiveLog}
-            title={t($lang, "session.toolExportLog")}
-          >
-            <DownloadIcon size="14" />
-          </button>
-          <button
-            type="button"
-            class="flex h-6 w-6 items-center justify-center rounded transition-colors {effectiveSplitId !==
-            null
-              ? 'bg-indigo-600/80 text-white'
-              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'}"
-            onclick={toggleSplitPane}
-            title={t($lang, "session.toolSplit")}
-          >
-            <Columns2Icon size="14" />
-          </button>
-          <button
-            type="button"
-            class="flex h-6 w-6 items-center justify-center rounded transition-colors {broadcastMode
-              ? 'bg-violet-600/80 text-white'
-              : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'}"
-            onclick={toggleBroadcastMode}
-            title={t($lang, "session.toolBroadcast")}
-          >
-            <RadioIcon size="14" />
-          </button>
-        </div>
-        <div class="hidden h-4 border-l border-zinc-800 md:block"></div>
+    <div class="ml-auto flex shrink-0 items-center gap-2 pr-1">
+      {#if activeRecording}
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-full border border-red-500/60 bg-red-950/70 px-2 py-0.5 font-mono text-[10px] font-semibold text-red-300 transition-colors hover:bg-red-900/70"
+          onclick={() => toggleShellRecording(activeId)}
+          title={t($lang, "session.toolRecordStop")}
+        >
+          <SquareIcon size="8" class="animate-pulse fill-current" />
+          <span>REC</span>
+        </button>
       {/if}
       <ServerStats stats={$statsByShellStore[activeId] ?? null} />
-      <!-- Connection light: green → yellow → orange → red by the round trip a
-           keystroke actually travels (browser↔server + server↔SSH target), and
-           red when the socket is down. See `session/latency.ts` for the
-           thresholds and why the two hops are added. -->
-      <div
-        class="h-3.5 w-3.5 shrink-0 rounded-full ring-2 ring-black/40 transition-colors"
+      <!-- Connection light: green → yellow → orange → red by round-trip
+           latency. Click to open detailed server monitor & health modal. -->
+      <button
+        type="button"
+        class="h-3.5 w-3.5 shrink-0 cursor-pointer rounded-full ring-2 ring-black/40 transition-transform hover:scale-125 focus:outline-none focus-visible:ring-indigo-400"
         style:background-color={linkColor($link.quality)}
         style:box-shadow={linkGlow($link.quality)}
-        title={linkTitle()}
-        aria-label={linkTitle()}
+        onclick={() => (monitorOpen = true)}
+        title={`${linkTitle()} · ${t($lang, "monitor.clickHint")}`}
+        aria-label={t($lang, "monitor.title")}
         data-quality={$link.quality}
-      ></div>
+      ></button>
     </div>
   </header>
 
@@ -1187,7 +1215,28 @@
           </div>
         </div>
       {/if}
-      <div class="relative flex-1 overflow-hidden">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="relative flex-1 overflow-hidden"
+        ondragover={onTermAreaDragOver}
+        ondragleave={onTermAreaDragLeave}
+        ondrop={onTermAreaDrop}
+      >
+        {#if splitDropSide !== null && $tabsSource !== null}
+          <div
+            class="pointer-events-none absolute inset-y-2 z-30 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed border-indigo-400/80 bg-indigo-500/15 text-indigo-200 backdrop-blur-[1px] transition-all {splitDropSide ===
+            'left'
+              ? 'left-2 right-1/2 mr-1'
+              : 'left-1/2 right-2 ml-1'}"
+          >
+            <Columns2Icon size="24" />
+            <span class="text-xs font-medium">
+              {splitDropSide === "left"
+                ? t($lang, "session.splitDropLeft")
+                : t($lang, "session.splitDropRight")}
+            </span>
+          </div>
+        {/if}
         {#if exitReason !== null}
           <div
             class="absolute inset-0 flex items-center justify-center px-6 text-center text-red-400"
@@ -1255,6 +1304,8 @@
                     pattern: detail.pattern,
                   };
                 }}
+                on:shortcutAction={({ detail: action }) =>
+                  handleTerminalShortcut(shellId, action)}
               />
             </div>
           {/each}
@@ -1334,6 +1385,18 @@
       onClose={() => closeEditor(key)}
     />
   {/each}
+  <ServerMonitorDialog
+    open={monitorOpen}
+    {sessionName}
+    {activeId}
+    targetLabel={activeId >= 0
+      ? tabTitle(activeId)
+      : $servers.local.name.trim() || t($lang, "servers.local")}
+    stats={$statsByShellStore[activeId] ?? null}
+    linkState={$link}
+    onClose={() => (monitorOpen = false)}
+  />
+
   <ConfirmDialog
     open={dangerPrompt !== null}
     title={t($lang, "session.dangerTitle")}

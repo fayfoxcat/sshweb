@@ -659,6 +659,39 @@ const zh = {
   "settings.backupImportBtn": "校验并恢复",
   "settings.backupImportOk": "配置已从加密备份恢复。",
   "settings.backupNoFile": "请先选择 .enc 备份文件。",
+
+  // Customizable terminal shortcuts & drag-to-split & latency-light monitor modal
+  "settings.shortcutsTitle": "终端快捷键",
+  "settings.shortcutsHint":
+    "仅在终端聚焦时生效；点击按键框录入新组合键，Backspace 清空，Esc 取消。",
+  "settings.shortcutReset": "恢复默认",
+  "settings.shortcutResetDone": "终端快捷键已恢复默认。",
+  "settings.shortcutCaptureTip":
+    "点击后按下快捷键组合（需包含 Ctrl / Alt / Meta 或 F1-F12）",
+  "settings.shortcutPress": "请按下组合键…",
+  "settings.shortcutUnbound": "未设置",
+  "settings.shortcutSearch": "搜索终端输出",
+  "settings.shortcutRecord": "开始 / 停止录屏 (.cast)",
+  "settings.shortcutExportLog": "导出终端日志 (.log)",
+  "settings.shortcutSplit": "切换 / 退出分屏",
+  "settings.shortcutBroadcast": "多终端同步广播",
+  "session.splitDropLeft": "松开以放入左侧分屏",
+  "session.splitDropRight": "松开以放入右侧分屏",
+  "monitor.title": "服务器实时状态与健康",
+  "monitor.clickHint": "点击查看详细监控与健康巡检",
+  "monitor.autoRefresh": "自动刷新 (3s)",
+  "monitor.tabOverview": "资源概览",
+  "monitor.tabProcesses": "进程监控",
+  "monitor.tabHealth": "主机健康",
+  "monitor.hostname": "主机名",
+  "monitor.kernel": "内核",
+  "monitor.uptime": "运行时间",
+  "monitor.loadAvg": "系统负载 (1/5/15m)",
+  "monitor.cores": "逻辑核心：{n} 核",
+  "monitor.disks": "磁盘分区",
+  "monitor.netIfaces": "网卡流量统计",
+  "monitor.procFilterPh": "筛选 PID / 用户 / 进程命令…",
+  "monitor.procEmpty": "暂无匹配的进程信息。",
 };
 
 /** Every key the UI can translate; `en` must cover exactly this set. */

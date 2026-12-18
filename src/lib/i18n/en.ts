@@ -668,6 +668,39 @@ const en = {
   "settings.backupImportBtn": "Verify & restore",
   "settings.backupImportOk": "Configuration restored from backup.",
   "settings.backupNoFile": "Please choose an .enc backup file first.",
+
+  // Customizable terminal shortcuts & drag-to-split & latency-light monitor modal
+  "settings.shortcutsTitle": "Terminal Shortcuts",
+  "settings.shortcutsHint":
+    "Active only while terminal is focused; click a box to record a key combo, Backspace to clear, Esc to cancel.",
+  "settings.shortcutReset": "Reset defaults",
+  "settings.shortcutResetDone": "Terminal shortcuts reset to defaults.",
+  "settings.shortcutCaptureTip":
+    "Click and press a key combination (Ctrl / Alt / Meta or F1-F12)",
+  "settings.shortcutPress": "Press keys…",
+  "settings.shortcutUnbound": "Unbound",
+  "settings.shortcutSearch": "Search terminal output",
+  "settings.shortcutRecord": "Start / Stop recording (.cast)",
+  "settings.shortcutExportLog": "Export terminal log (.log)",
+  "settings.shortcutSplit": "Toggle split pane",
+  "settings.shortcutBroadcast": "Toggle broadcast input",
+  "session.splitDropLeft": "Drop to split left",
+  "session.splitDropRight": "Drop to split right",
+  "monitor.title": "Server Monitor & Health",
+  "monitor.clickHint": "Click for detailed monitor & health check",
+  "monitor.autoRefresh": "Auto (3s)",
+  "monitor.tabOverview": "Overview",
+  "monitor.tabProcesses": "Processes",
+  "monitor.tabHealth": "Health Check",
+  "monitor.hostname": "Hostname",
+  "monitor.kernel": "Kernel",
+  "monitor.uptime": "Uptime",
+  "monitor.loadAvg": "Load avg (1/5/15m)",
+  "monitor.cores": "Logical cores: {n}",
+  "monitor.disks": "Disk Partitions",
+  "monitor.netIfaces": "Network Interfaces",
+  "monitor.procFilterPh": "Filter by PID / user / command…",
+  "monitor.procEmpty": "No matching processes.",
 } satisfies Record<MessageKey, string>;
 
 export { en };

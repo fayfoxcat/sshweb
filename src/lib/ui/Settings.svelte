@@ -33,6 +33,13 @@
   } from "$lib/ops";
   import { qrToSvg } from "$lib/qr";
   import { settings, updateSettings } from "$lib/settings";
+  import {
+    DEFAULT_TERMINAL_SHORTCUTS,
+    eventToShortcut,
+    TERMINAL_SHORTCUT_ACTIONS,
+    type TerminalShortcutAction,
+    type TerminalShortcuts,
+  } from "$lib/shortcuts";
   import { makeToast, toastError } from "$lib/toast";
   import {
     fetchBuildId,
@@ -84,6 +91,70 @@
   let inputFontSize = $state($settings.fontSize);
   let inputCommandTime = $state($settings.commandTime);
   let inputLang = $state<Lang>($lang);
+  let inputShortcuts = $state<TerminalShortcuts>({ ...$settings.shortcuts });
+  let capturingShortcut = $state<TerminalShortcutAction | null>(null);
+
+  const SHORTCUT_LABEL_KEY: Record<
+    TerminalShortcutAction,
+    | "settings.shortcutSearch"
+    | "settings.shortcutRecord"
+    | "settings.shortcutExportLog"
+    | "settings.shortcutSplit"
+    | "settings.shortcutBroadcast"
+  > = {
+    search: "settings.shortcutSearch",
+    record: "settings.shortcutRecord",
+    exportLog: "settings.shortcutExportLog",
+    split: "settings.shortcutSplit",
+    broadcast: "settings.shortcutBroadcast",
+  };
+
+  function handleShortcutKeydown(
+    action: TerminalShortcutAction,
+    event: KeyboardEvent,
+  ) {
+    if (capturingShortcut !== action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      capturingShortcut = null;
+      return;
+    }
+    if (
+      (event.key === "Backspace" || event.key === "Delete") &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey
+    ) {
+      inputShortcuts = { ...inputShortcuts, [action]: "" };
+      updateSettings({ shortcuts: inputShortcuts });
+      capturingShortcut = null;
+      return;
+    }
+    const combo = eventToShortcut(event);
+    if (!combo) return;
+    // Prevent duplicate binding on another action: clear any conflicting slot.
+    const next = { ...inputShortcuts };
+    for (const k of TERMINAL_SHORTCUT_ACTIONS) {
+      if (k !== action && next[k].toLowerCase() === combo.toLowerCase()) {
+        next[k] = "";
+      }
+    }
+    next[action] = combo;
+    inputShortcuts = next;
+    updateSettings({ shortcuts: next });
+    capturingShortcut = null;
+  }
+
+  function resetShortcuts() {
+    capturingShortcut = null;
+    inputShortcuts = { ...DEFAULT_TERMINAL_SHORTCUTS };
+    updateSettings({ shortcuts: inputShortcuts });
+    makeToast({
+      kind: "info",
+      message: t($lang, "settings.shortcutResetDone"),
+    });
+  }
 
   // ---- TOTP 2FA state ----------------------------------------------------
   let totpSetup = $state<TotpSetupInfo | null>(null);
@@ -304,6 +375,8 @@
       inputFontSize = $settings.fontSize;
       inputCommandTime = $settings.commandTime;
       inputLang = $lang;
+      inputShortcuts = { ...$settings.shortcuts };
+      capturingShortcut = null;
       syncDangerGuardFromStore();
       void loadKeys();
       void loadUpgradeInfo();
@@ -664,6 +737,64 @@
               class="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-zinc-300 shadow transition-transform duration-150 peer-checked:translate-x-4 peer-checked:bg-white"
             ></span>
           </label>
+        </div>
+      </div>
+
+      <!-- Terminal-scoped customizable shortcuts -->
+      <div class="item-stack">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <p class="item-title">{t($lang, "settings.shortcutsTitle")}</p>
+            <p class="mt-0.5 text-[11px] text-zinc-500">
+              {t($lang, "settings.shortcutsHint")}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="shrink-0 rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 transition-colors hover:bg-zinc-700"
+            onclick={resetShortcuts}
+          >
+            {t($lang, "settings.shortcutReset")}
+          </button>
+        </div>
+        <div
+          class="divide-y divide-zinc-800/70 overflow-hidden rounded-md border border-zinc-800/90 bg-zinc-900/45"
+        >
+          {#each TERMINAL_SHORTCUT_ACTIONS as action}
+            {@const activeCapture = capturingShortcut === action}
+            {@const binding = inputShortcuts[action]}
+            <div
+              class="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+            >
+              <span class="text-zinc-300">
+                {t($lang, SHORTCUT_LABEL_KEY[action])}
+              </span>
+              <button
+                type="button"
+                class="min-w-[140px] rounded border px-2.5 py-1 text-center font-mono text-xs transition-colors outline-none {activeCapture
+                  ? 'border-indigo-500 bg-indigo-950/60 text-indigo-200 ring-1 ring-indigo-500/50'
+                  : binding
+                    ? 'border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-zinc-500'
+                    : 'border-zinc-800 bg-zinc-950/50 text-zinc-500 hover:border-zinc-600'}"
+                onclick={() => {
+                  capturingShortcut = activeCapture ? null : action;
+                }}
+                onkeydown={(e) => handleShortcutKeydown(action, e)}
+                onblur={() => {
+                  if (capturingShortcut === action) capturingShortcut = null;
+                }}
+                title={t($lang, "settings.shortcutCaptureTip")}
+              >
+                {#if activeCapture}
+                  {t($lang, "settings.shortcutPress")}
+                {:else if binding}
+                  {binding}
+                {:else}
+                  {t($lang, "settings.shortcutUnbound")}
+                {/if}
+              </button>
+            </div>
+          {/each}
         </div>
       </div>
 

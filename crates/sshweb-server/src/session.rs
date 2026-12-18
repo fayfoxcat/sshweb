@@ -994,6 +994,13 @@ impl Session {
         Ok(id)
     }
 
+    /// Look up the server configuration backing shell `id`:
+    /// `None` if `id` does not exist, `Some(None)` for a local shell,
+    /// `Some(Some(cfg))` for a remote SSH shell.
+    pub fn shell_server_config(&self, id: Sid) -> Option<Option<ServerConfig>> {
+        self.with_shell(id, |shell| shell.server.clone())
+    }
+
     /// Remove a shell from the session.
     ///
     /// Dropping the input channel signals the shell task to shut down. Returns

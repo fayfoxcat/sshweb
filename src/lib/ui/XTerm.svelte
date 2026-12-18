@@ -64,6 +64,10 @@
   import { matchDangerCommand } from "$lib/danger";
   import { lang, t } from "$lib/i18n";
   import type { DangerGuardConfig } from "$lib/protocol";
+  import {
+    matchTerminalShortcut,
+    type TerminalShortcutAction,
+  } from "$lib/shortcuts";
   import { readDropPayload, type DropPayload } from "$lib/upload";
   import {
     COMMAND_TIME_GAP,
@@ -84,6 +88,8 @@
     submit: string;
     /** A high-risk command matched `dangerGuard` before Enter was sent. */
     dangerCommand: { command: string; pattern: string };
+    /** A customizable terminal-scoped shortcut was triggered inside xterm. */
+    shortcutAction: Exclude<TerminalShortcutAction, "search">;
   }>();
 
   interface Props {
@@ -818,6 +824,21 @@
 
     // Copy / paste + natural text-editing shortcuts.
     term.attachCustomKeyEventHandler((event) => {
+      // Customizable terminal-scoped shortcuts (Settings → Terminal shortcuts).
+      // Only evaluated on keydown while xterm holds focus, never outside.
+      if (event.type === "keydown" && !event.isComposing) {
+        const action = matchTerminalShortcut(event, $settings.shortcuts);
+        if (action) {
+          event.preventDefault();
+          if (action === "search") {
+            toggleSearch();
+          } else {
+            dispatch("shortcutAction", action);
+          }
+          return false;
+        }
+      }
+
       // Command-submit timestamps (已知坑 99). Only the keystroke that xterm
       // encodes as CR counts as a submit: Shift/Ctrl+Enter (LF) and Alt+Enter
       // (ESC+CR) are the newline escapes added for 已知坑 98, and stamping those
@@ -891,14 +912,6 @@
         }
         if (event.shiftKey) {
           if (event.key === "v" || event.key === "V") {
-            return false;
-          }
-          if (
-            event.type === "keydown" &&
-            (event.key === "f" || event.key === "F")
-          ) {
-            event.preventDefault();
-            toggleSearch();
             return false;
           }
         }

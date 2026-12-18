@@ -8,6 +8,7 @@ import {
   STORAGE_KEY_SETTINGS,
 } from "./constants";
 import themes, { defaultTheme, type ThemeName } from "./ui/themes";
+import { normalizeShortcuts, type TerminalShortcuts } from "./shortcuts";
 import { derived, type Readable } from "svelte/store";
 
 export type Settings = {
@@ -16,6 +17,8 @@ export type Settings = {
   fontSize: number;
   /** Stamp the submit time after each command run in the terminal (见坑 99). */
   commandTime: boolean;
+  /** Terminal-scoped customizable keyboard shortcuts. */
+  shortcuts: TerminalShortcuts;
 };
 
 const storedSettings = persisted<Partial<Settings>>(STORAGE_KEY_SETTINGS, {});
@@ -61,11 +64,14 @@ export const settings: Readable<Settings> = derived(
         ? $storedSettings.commandTime
         : true;
 
+    const shortcuts = normalizeShortcuts($storedSettings.shortcuts);
+
     return {
       theme,
       scrollback,
       fontSize,
       commandTime,
+      shortcuts,
     };
   },
 );
