@@ -1328,9 +1328,7 @@
               </a>
             </div>
 
-            <div
-              class="max-h-[380px] overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/60"
-            >
+            <div class="rounded-md border border-zinc-800 bg-zinc-950/60">
               {#if auditLoading && auditEntries.length === 0}
                 <p class="py-6 text-center text-xs text-zinc-500">
                   {t($lang, "common.loading")}

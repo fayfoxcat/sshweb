@@ -1102,19 +1102,24 @@
           <span>REC</span>
         </button>
       {/if}
-      <ServerStats stats={$statsByShellStore[activeId] ?? null} />
-      <!-- Connection light: green → yellow → orange → red by round-trip
-           latency. Click to open detailed server monitor & health modal. -->
+      <!-- Clickable server status bar + connection quality light: clicking
+           anywhere on CPU/Mem/Disk/Load/Net/Time or the latency dot opens the
+           detailed Server Monitor & Health modal. -->
       <button
         type="button"
-        class="h-3.5 w-3.5 shrink-0 cursor-pointer rounded-full ring-2 ring-black/40 transition-transform hover:scale-125 focus:outline-none focus-visible:ring-indigo-400"
-        style:background-color={linkColor($link.quality)}
-        style:box-shadow={linkGlow($link.quality)}
+        class="group flex shrink-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-zinc-800/80 focus:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400"
         onclick={() => (monitorOpen = true)}
         title={`${linkTitle()} · ${t($lang, "monitor.clickHint")}`}
         aria-label={t($lang, "monitor.title")}
         data-quality={$link.quality}
-      ></button>
+      >
+        <ServerStats stats={$statsByShellStore[activeId] ?? null} />
+        <span
+          class="h-3.5 w-3.5 shrink-0 rounded-full ring-2 ring-black/40 transition-transform group-hover:scale-110"
+          style:background-color={linkColor($link.quality)}
+          style:box-shadow={linkGlow($link.quality)}
+        ></span>
+      </button>
     </div>
   </header>
 
