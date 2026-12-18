@@ -1,10 +1,9 @@
-<!-- @component Server Monitor & Health Diagnostics modal opened by clicking
-     the status bar's connection/latency indicator light.
-     Tabs: Overview (CPU/Mem/Disk/Network/Latency), Processes, Health Check. -->
+<!-- @component Server Monitor modal opened by clicking the status bar's
+     server status area. Tabs: Overview (CPU/Mem/Disk/Network/Latency),
+     Processes. -->
 <script lang="ts">
   import { onDestroy } from "svelte";
   import {
-    ActivityIcon,
     HardDriveIcon,
     PauseIcon,
     PlayIcon,
@@ -16,12 +15,7 @@
 
   import { formatRateUnit, formatRateValue, formatSize } from "$lib/format";
   import { lang, t } from "$lib/i18n";
-  import {
-    fetchHostDetail,
-    runHealthCheck,
-    type HealthCheckItem,
-    type HostDetail,
-  } from "$lib/ops";
+  import { fetchHostDetail, type HostDetail } from "$lib/ops";
   import { linkColor, linkGlow, type LinkState } from "$lib/session/latency";
   import type { StatsData } from "$lib/session/stats";
   import { toastError } from "$lib/toast";
@@ -47,12 +41,8 @@
     onClose,
   }: Props = $props();
 
-  type MonitorTab = "overview" | "processes" | "health";
-  const MONITOR_TABS: readonly MonitorTab[] = [
-    "overview",
-    "processes",
-    "health",
-  ];
+  type MonitorTab = "overview" | "processes";
+  const MONITOR_TABS: readonly MonitorTab[] = ["overview", "processes"];
   let activeTab = $state<MonitorTab>("overview");
   let tabDirection = $state<1 | -1>(1);
 
@@ -61,9 +51,6 @@
     tabDirection =
       MONITOR_TABS.indexOf(next) >= MONITOR_TABS.indexOf(activeTab) ? 1 : -1;
     activeTab = next;
-    if (next === "health" && !healthLoaded && !healthLoading) {
-      void loadHealth();
-    }
   }
 
   // ---- Host detail (Overview + Processes) --------------------------------
@@ -74,11 +61,6 @@
   let procFilter = $state("");
   let procSort = $state<"cpu" | "mem">("cpu");
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
-
-  // ---- Fleet health check tab --------------------------------------------
-  let healthItems = $state<HealthCheckItem[]>([]);
-  let healthLoading = $state(false);
-  let healthLoaded = false;
 
   async function loadDetail(silent = false) {
     if (!silent) {
@@ -99,18 +81,6 @@
     }
   }
 
-  async function loadHealth() {
-    healthLoading = true;
-    try {
-      healthItems = await runHealthCheck([]);
-      healthLoaded = true;
-    } catch (err) {
-      toastError(err);
-    } finally {
-      healthLoading = false;
-    }
-  }
-
   function stopAuto() {
     if (refreshTimer) {
       clearInterval(refreshTimer);
@@ -127,17 +97,15 @@
       detail = null;
       detailError = "";
       void loadDetail();
-      if (activeTab === "health") void loadHealth();
     } else if (!open && prevOpen) {
       autoRefresh = false;
-      healthLoaded = false;
       stopAuto();
     }
     prevOpen = open;
   });
 
   $effect(() => {
-    if (!open || !autoRefresh || activeTab === "health") {
+    if (!open || !autoRefresh) {
       stopAuto();
       return;
     }
@@ -232,47 +200,32 @@
       </div>
 
       <div class="flex items-center gap-1.5">
-        {#if activeTab !== "health"}
-          <button
-            type="button"
-            class={autoRefresh
-              ? "btn-primary-sm !bg-emerald-700 hover:!bg-emerald-600"
-              : "btn-secondary-sm"}
-            onclick={() => (autoRefresh = !autoRefresh)}
-          >
-            {#if autoRefresh}
-              <PauseIcon size="12" />
-            {:else}
-              <PlayIcon size="12" />
-            {/if}
-            <span>{t($lang, "monitor.autoRefresh")}</span>
-          </button>
-          <button
-            type="button"
-            disabled={detailLoading}
-            class="btn-secondary-sm"
-            onclick={() => void loadDetail()}
-          >
-            <RefreshCwIcon
-              size="12"
-              class={detailLoading ? "animate-spin" : ""}
-            />
-            <span>{t($lang, "file.tailRefresh")}</span>
-          </button>
-        {:else}
-          <button
-            type="button"
-            disabled={healthLoading}
-            class="btn-secondary-sm"
-            onclick={() => void loadHealth()}
-          >
-            <RefreshCwIcon
-              size="12"
-              class={healthLoading ? "animate-spin" : ""}
-            />
-            <span>{t($lang, "ops.healthRefresh")}</span>
-          </button>
-        {/if}
+        <button
+          type="button"
+          class={autoRefresh
+            ? "btn-primary-sm !bg-emerald-700 hover:!bg-emerald-600"
+            : "btn-secondary-sm"}
+          onclick={() => (autoRefresh = !autoRefresh)}
+        >
+          {#if autoRefresh}
+            <PauseIcon size="12" />
+          {:else}
+            <PlayIcon size="12" />
+          {/if}
+          <span>{t($lang, "monitor.autoRefresh")}</span>
+        </button>
+        <button
+          type="button"
+          disabled={detailLoading}
+          class="btn-secondary-sm"
+          onclick={() => void loadDetail()}
+        >
+          <RefreshCwIcon
+            size="12"
+            class={detailLoading ? "animate-spin" : ""}
+          />
+          <span>{t($lang, "file.tailRefresh")}</span>
+        </button>
         <button
           type="button"
           class="icon-btn"
@@ -287,7 +240,7 @@
     <!-- Tabs -->
     <div class="border-b border-zinc-800 bg-zinc-950/60 px-4 py-2">
       <div class="tab-strip inline-flex">
-        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "health", label: t($lang, "monitor.tabHealth") }] as tab}
+        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }] as tab}
           <button
             type="button"
             class="tab-btn {activeTab === tab.id ? 'tab-btn-active' : ''}"
@@ -566,7 +519,7 @@
                 {/if}
               </div>
             {/if}
-          {:else if activeTab === "processes"}
+          {:else}
             <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
               <div
                 class="flex min-w-[180px] flex-1 items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
@@ -656,132 +609,6 @@
                           title={p.command}
                         >
                           {p.command}
-                        </td>
-                      </tr>
-                    {/each}
-                  </tbody>
-                </table>
-              </div>
-            {/if}
-          {:else}
-            <!-- Fleet Health Check tab -->
-            {#if healthLoading && healthItems.length === 0}
-              <div
-                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
-              >
-                <RefreshCwIcon size="14" class="animate-spin" />
-                <span>{t($lang, "ops.healthProbing")}</span>
-              </div>
-            {:else}
-              <div class="mb-2 flex items-center gap-2 text-xs text-zinc-400">
-                <ActivityIcon size="14" class="text-emerald-400" />
-                <span>
-                  {t($lang, "ops.healthSummary", {
-                    ok: healthItems.filter((i) => i.ok).length,
-                    total: healthItems.length,
-                  })}
-                </span>
-              </div>
-              <div
-                class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
-              >
-                <table class="w-full border-collapse text-left text-xs">
-                  <thead
-                    class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
-                  >
-                    <tr>
-                      <th class="px-3 py-2 font-medium"
-                        >{t($lang, "ops.colHost")}</th
-                      >
-                      <th class="px-3 py-2 font-medium"
-                        >{t($lang, "ops.colStatus")}</th
-                      >
-                      <th class="px-3 py-2 text-right font-medium">
-                        {t($lang, "ops.colLatency")}
-                      </th>
-                      <th class="px-3 py-2 text-right font-medium">
-                        {t($lang, "ops.colMem")}
-                      </th>
-                      <th class="px-3 py-2 text-right font-medium">
-                        {t($lang, "ops.colDisk")}
-                      </th>
-                      <th class="px-3 py-2 font-medium"
-                        >{t($lang, "ops.colLoad")}</th
-                      >
-                      <th class="px-3 py-2 font-medium"
-                        >{t($lang, "ops.colUptime")}</th
-                      >
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-zinc-800/70">
-                    {#each healthItems as item (item.id)}
-                      <tr class="hover:bg-zinc-800/40">
-                        <td class="px-3 py-2">
-                          <div class="font-medium text-zinc-200">
-                            {item.name}
-                          </div>
-                          <div class="font-mono text-[11px] text-zinc-500">
-                            {item.target}
-                          </div>
-                        </td>
-                        <td class="px-3 py-2">
-                          {#if item.ok}
-                            <span
-                              class="inline-flex items-center gap-1 rounded bg-emerald-950/60 px-1.5 py-0.5 text-[11px] text-emerald-300"
-                            >
-                              <span
-                                class="h-1.5 w-1.5 rounded-full bg-emerald-400"
-                              ></span>
-                              {t($lang, "ops.statusOk")}
-                            </span>
-                          {:else}
-                            <span
-                              class="inline-flex items-center gap-1 rounded bg-red-950/60 px-1.5 py-0.5 text-[11px] text-red-300"
-                              title={item.error}
-                            >
-                              <span class="h-1.5 w-1.5 rounded-full bg-red-400"
-                              ></span>
-                              {t($lang, "ops.statusFail")}
-                            </span>
-                          {/if}
-                        </td>
-                        <td
-                          class="px-3 py-2 text-right font-mono tabular-nums text-zinc-300"
-                        >
-                          {item.latencyMs}ms
-                        </td>
-                        <td
-                          class="px-3 py-2 text-right font-mono tabular-nums {pctTextColor(
-                            item.memory,
-                          )}"
-                        >
-                          {item.memory === null
-                            ? "-"
-                            : `${item.memory.toFixed(0)}%`}
-                        </td>
-                        <td
-                          class="px-3 py-2 text-right font-mono tabular-nums {pctTextColor(
-                            item.disk,
-                          )}"
-                        >
-                          {item.disk === null
-                            ? "-"
-                            : `${item.disk.toFixed(0)}%`}
-                        </td>
-                        <td
-                          class="px-3 py-2 font-mono text-[11px] text-zinc-300"
-                        >
-                          {item.load || "-"}
-                        </td>
-                        <td
-                          class="px-3 py-2 font-mono text-[11px] text-zinc-400"
-                        >
-                          {#if item.ok}
-                            {item.uptime || "-"}
-                          {:else}
-                            <span class="text-red-400">{item.error || "-"}</span
-                            >
-                          {/if}
                         </td>
                       </tr>
                     {/each}
