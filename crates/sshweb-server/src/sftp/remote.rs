@@ -1137,7 +1137,8 @@ pub async fn search_remote(
     let q_needle = crate::utils::shell_quote(needle);
     let cmd = if content_mode {
         let mode_flag = if regex_mode { "-E" } else { "-F" };
-        // `-I` skips binary files, `-n` prints line numbers, `-i` case-insensitive.
+        // `-I` skips binary files, `-n` prints line numbers, `-i`
+        // case-insensitive.
         format!(
             "LC_ALL=C grep -rnIiH {mode_flag} -m 50 -- '{q_needle}' '{q_root}' 2>/dev/null | head \
              -n {}",
@@ -1145,8 +1146,9 @@ pub async fn search_remote(
         )
     } else if regex_mode {
         format!(
-            "find '{q_root}' -maxdepth 12 -regextype posix-extended -iregex '.*{q_needle}.*' \
-             2>/dev/null | head -n {}",
+            "(if [ \"$(uname -s 2>/dev/null)\" = Darwin ]; then find -E '{q_root}' -maxdepth 12 \
+             -iregex '.*{q_needle}.*' 2>/dev/null; else find '{q_root}' -maxdepth 12 -regextype \
+             posix-extended -iregex '.*{q_needle}.*' 2>/dev/null; fi) | head -n {}",
             MAX_HITS + 1
         )
     } else {

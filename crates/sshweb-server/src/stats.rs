@@ -335,12 +335,15 @@ impl HostStats {
 }
 
 /// Remote sample collector: parses the tagged lines emitted by
-/// [`REMOTE_STATS_CMD`] (`CS`/`MM`/`NR`/`TS`) and computes CPU/network rates
-/// from deltas between successive samples.
+/// [`REMOTE_STATS_CMD`] (`CS`/`CP`/`MM`/`NR`/`DK`/`LD`/`TS`) and computes
+/// CPU/network rates from deltas between successive samples.
 #[derive(Debug, Default)]
 pub struct RemoteStatsTracker {
     cpu_busy: Option<u64>,
     cpu_total: Option<u64>,
+    /// Direct CPU usage percentage (0..100) for targets without `/proc/stat`
+    /// jiffy counters (e.g. macOS `top` sample).
+    cpu_pct: Option<f64>,
     rx: u64,
     tx: u64,
     memory: f64,
@@ -365,6 +368,11 @@ impl RemoteStatsTracker {
                         self.cpu_busy = Some(busy);
                         self.cpu_total = Some(total);
                     }
+                }
+            }
+            "CP" => {
+                if let Some(pct) = parts.next().and_then(|x| x.parse::<f64>().ok()) {
+                    self.cpu_pct = Some(pct.clamp(0.0, 100.0));
                 }
             }
             "MM" => {
@@ -417,7 +425,9 @@ impl RemoteStatsTracker {
     /// Compute rates when a full sample (with a fresh timestamp) arrives.
     fn finalize_sample(&mut self, time: u64) {
         let mut cpu = 0.0;
-        if let (Some(busy), Some(total)) = (self.cpu_busy, self.cpu_total) {
+        if let Some(pct) = self.cpu_pct.take() {
+            cpu = pct;
+        } else if let (Some(busy), Some(total)) = (self.cpu_busy, self.cpu_total) {
             if let Some((prev_busy, prev_total)) = self.prev_cpu {
                 let busy_delta = busy.saturating_sub(prev_busy);
                 let total_delta = total.saturating_sub(prev_total);
@@ -462,25 +472,66 @@ impl RemoteStatsTracker {
     }
 }
 
-/// Command executed on the remote host to sample `/proc` once per second.
+/// Command executed on the remote host to sample host metrics once per second.
 ///
-/// Each sample emits one `CS` (cpu busy/total jiffies), one `MM` (memtotal /
-/// memory available in KB), an `NR` line per non-loopback interface (rx / tx
-/// bytes) and one `TS` (unix time). The loop is a single long-lived channel so
-/// no process is forked on the remote every second.
-const REMOTE_STATS_CMD: &str = r#"while :; do
+/// Linux reads `/proc` (`stat`, `meminfo`, `net/dev`, `loadavg`) plus `df`;
+/// macOS (`Darwin`) uses `top -l 2 -n 0 -s 1`, `sysctl`, `vm_stat`, `netstat`,
+/// and `df` (avoiding `/proc` and GNU-awk `systime()`).
+///
+/// Each sample emits `CS` (busy/total jiffies) or `CP` (direct CPU%), `MM`
+/// (memtotal / memavail in KiB), an `NR` line per non-loopback interface
+/// (rx / tx bytes), `DK` (root disk%), `LD` (1/5/15m load), and `TS` (unix
+/// seconds) last to commit the sample.
+const REMOTE_STATS_CMD: &str = r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/sbin:/sbin"
+if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+while :; do
+t0=$(date +%s 2>/dev/null)
+top -l 2 -n 0 -s 1 2>/dev/null | awk '
+/^CPU usage:/ { for (i=1; i<=NF; i++) if ($(i+1) ~ /^idle/) { v=$i; gsub(/%/, "", v); p=100-(v+0) } }
+END { if (p != "") printf "CP %.2f\n", (p < 0 ? 0 : (p > 100 ? 100 : p)) }
+'
+mt=$(sysctl -n hw.memsize 2>/dev/null)
+vm_stat 2>/dev/null | awk -v mt="$mt" '
+NR==1 { for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+$/) ps=$i+0 }
+/^Pages active:/ { gsub(/\./, "", $NF); active=$NF+0 }
+/^Pages wired down:/ { gsub(/\./, "", $NF); wired=$NF+0 }
+/^Pages purgeable:/ { gsub(/\./, "", $NF); purg=$NF+0 }
+/^Anonymous pages:/ { gsub(/\./, "", $NF); anon=$NF+0 }
+/^Pages occupied by compressor:/ { gsub(/\./, "", $NF); comp=$NF+0 }
+END {
+  if (ps <= 0) ps=4096
+  tk=int((mt+0)/1024)
+  if (tk > 0) {
+    up=(anon > 0 ? (anon > purg ? anon - purg : 0) : active) + wired + comp
+    uk=int(up * ps / 1024)
+    if (uk > tk) uk=tk
+    printf "MM %.0f %.0f\n", tk, tk - uk
+  }
+}
+'
+netstat -ibn 2>/dev/null | awk '$3 ~ /^<Link#/ && NF >= 10 { n=$1; gsub(/\*$/, "", n); if (n ~ /^lo[0-9]*$/ || seen[n]++) next; rx=$(NF-4); tx=$(NF-1); if (rx ~ /^[0-9]+$/ && tx ~ /^[0-9]+$/) printf "NR %s %s\n", rx, tx }'
+sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk 'NF >= 3 { printf "LD %s %s %s\n", $1, $2, $3 }'
+(df -Pk /System/Volumes/Data 2>/dev/null || df -Pk / 2>/dev/null) | awk 'NR==2 && $2+0 > 0 { printf "DK %.1f%%\n", ($2-$4)*100/$2 }'
+t1=$(date +%s 2>/dev/null)
+printf 'TS %s\n' "$t1"
+[ "$t1" = "$t0" ] && sleep 1
+done
+else
+while :; do
 awk '
-FILENAME ~ /\/stat$/ && /^cpu / { tot=0; idle=0; for (i=2;i<=NF;i++){ tot+=$i; if (i==5||i==6) idle+=$i } printf "CS %d %d\n", tot-idle, tot }
+FILENAME ~ /\/stat$/ && /^cpu / { tot=0; idle=0; for (i=2;i<=NF;i++){ tot+=$i; if (i==5||i==6) idle+=$i } printf "CS %.0f %.0f\n", tot-idle, tot }
 FILENAME ~ /\/meminfo$/ && /^MemTotal:/ { mt=$2 }
-FILENAME ~ /\/meminfo$/ && /^MemAvailable:/ { printf "MM %d %d\n", mt, $2; has=1 }
+FILENAME ~ /\/meminfo$/ && /^MemAvailable:/ { printf "MM %s %s\n", mt, $2; has=1 }
 FILENAME ~ /\/meminfo$/ && /^MemFree:/ { free=$2 }
-FILENAME ~ /\/net\/dev$/ && /^ *[A-Za-z0-9_.-]+:/ && $1 != "lo:" && NF >= 10 { printf "NR %s %s\n", $2, $10 }
+FILENAME ~ /\/net\/dev$/ && /^ *[A-Za-z0-9_.-]+:/ { sub(":", " "); if ($1 != "lo" && NF >= 10) printf "NR %s %s\n", $2, $10 }
 FILENAME ~ /\/loadavg$/ { printf "LD %s %s %s\n", $1, $2, $3 }
-END { if (!has) printf "MM %d %d\n", mt, free; printf "TS %d\n", systime() }
+END { if (!has && mt > 0) printf "MM %s %s\n", mt, free }
 ' /proc/stat /proc/meminfo /proc/net/dev /proc/loadavg 2>/dev/null
 df -P / 2>/dev/null | awk 'NR==2 { printf "DK %s\n", $5 }'
+printf 'TS %s\n' "$(date +%s 2>/dev/null)"
 sleep 1
-done"#;
+done
+fi"#;
 
 /// Open a second exec channel on the SSH connection that samples the remote
 /// host's `/proc` once per second.
@@ -565,6 +616,30 @@ mod tests {
         assert!((stats.down - 600.0).abs() < 0.01);
         assert!((stats.up - 600.0).abs() < 0.01);
         assert_eq!(stats.time, 101);
+    }
+
+    #[test]
+    fn remote_tracker_supports_direct_cpu_percent_for_macos() {
+        let mut tracker = RemoteStatsTracker::default();
+        lines(
+            &mut tracker,
+            "CP 23.45\nMM 16777216 8388608\nNR 10000 5000\nLD 1.50 1.25 1.10\nDK 61.5%\nTS 1000\n",
+        );
+        let first = tracker.last().clone();
+        assert!(first.available());
+        assert!((first.cpu - 23.45).abs() < 0.01);
+        assert!((first.memory - 50.0).abs() < 0.01);
+        assert!((first.disk - 61.5).abs() < 0.01);
+        assert_eq!(first.load, "1.50 1.25 1.10");
+
+        lines(
+            &mut tracker,
+            "CP 40.00\nMM 16777216 8388608\nNR 12000 9000\nLD 1.60 1.30 1.12\nDK 61.5%\nTS 1002\n",
+        );
+        let second = tracker.last().clone();
+        assert!((second.cpu - 40.0).abs() < 0.01);
+        assert!((second.down - 1000.0).abs() < 0.01);
+        assert!((second.up - 2000.0).abs() < 0.01);
     }
 
     #[test]

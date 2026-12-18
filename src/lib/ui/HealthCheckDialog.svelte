@@ -105,36 +105,63 @@
           <span>{t($lang, "ops.healthProbing")}</span>
         </div>
       {:else}
-        <table class="w-full border-collapse text-left text-xs">
+        <table
+          class="w-full min-w-[740px] table-fixed border-collapse text-left text-xs"
+        >
+          <colgroup>
+            <col class="w-[23%]" />
+            <col class="w-[10%]" />
+            <col class="w-[10%]" />
+            <col class="w-[8%]" />
+            <col class="w-[8%]" />
+            <col class="w-[15%]" />
+            <col class="w-[26%]" />
+          </colgroup>
           <thead
-            class="sticky top-0 border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
+            class="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
           >
             <tr>
-              <th class="px-3 py-2 font-medium">{t($lang, "ops.colHost")}</th>
-              <th class="px-3 py-2 font-medium">{t($lang, "ops.colStatus")}</th>
-              <th class="px-3 py-2 text-right font-medium">
+              <th class="whitespace-nowrap px-3 py-2 font-medium">
+                {t($lang, "ops.colHost")}
+              </th>
+              <th class="whitespace-nowrap px-3 py-2 font-medium">
+                {t($lang, "ops.colStatus")}
+              </th>
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">
                 {t($lang, "ops.colLatency")}
               </th>
-              <th class="px-3 py-2 text-right font-medium">
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">
                 {t($lang, "ops.colMem")}
               </th>
-              <th class="px-3 py-2 text-right font-medium">
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">
                 {t($lang, "ops.colDisk")}
               </th>
-              <th class="px-3 py-2 font-medium">{t($lang, "ops.colLoad")}</th>
-              <th class="px-3 py-2 font-medium">{t($lang, "ops.colUptime")}</th>
+              <th class="whitespace-nowrap px-3 py-2 font-medium">
+                {t($lang, "ops.colLoad")}
+              </th>
+              <th class="whitespace-nowrap px-3 py-2 font-medium">
+                {t($lang, "ops.colUptime")}
+              </th>
             </tr>
           </thead>
           <tbody class="divide-y divide-zinc-800/70">
             {#each items as item (item.id)}
               <tr class="hover:bg-zinc-800/40">
                 <td class="px-3 py-2">
-                  <div class="font-medium text-zinc-200">{item.name}</div>
-                  <div class="font-mono text-[11px] text-zinc-500">
+                  <div
+                    class="truncate font-medium text-zinc-200"
+                    title={item.name}
+                  >
+                    {item.name}
+                  </div>
+                  <div
+                    class="truncate font-mono text-[11px] text-zinc-500"
+                    title={item.target}
+                  >
                     {item.target}
                   </div>
                 </td>
-                <td class="px-3 py-2">
+                <td class="whitespace-nowrap px-3 py-2">
                   {#if item.ok}
                     <span
                       class="inline-flex items-center gap-1 rounded bg-emerald-950/60 px-1.5 py-0.5 text-[11px] text-emerald-300"
@@ -154,32 +181,42 @@
                   {/if}
                 </td>
                 <td
-                  class="px-3 py-2 text-right font-mono tabular-nums text-zinc-300"
+                  class="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums text-zinc-300"
                 >
                   {item.latencyMs}ms
                 </td>
                 <td
-                  class="px-3 py-2 text-right font-mono tabular-nums {pctColor(
+                  class="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums {pctColor(
                     item.memory,
                   )}"
                 >
                   {fmtPct(item.memory)}
                 </td>
                 <td
-                  class="px-3 py-2 text-right font-mono tabular-nums {pctColor(
+                  class="whitespace-nowrap px-3 py-2 text-right font-mono tabular-nums {pctColor(
                     item.disk,
                   )}"
                 >
                   {fmtPct(item.disk)}
                 </td>
-                <td class="px-3 py-2 font-mono text-[11px] text-zinc-300">
+                <td
+                  class="truncate whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-300"
+                  title={item.load || undefined}
+                >
                   {item.load || "-"}
                 </td>
                 <td class="px-3 py-2 font-mono text-[11px] text-zinc-400">
                   {#if item.ok}
-                    {item.uptime || "-"}
+                    <div class="truncate" title={item.uptime || undefined}>
+                      {item.uptime || "-"}
+                    </div>
                   {:else}
-                    <span class="text-red-400">{item.error || "-"}</span>
+                    <div
+                      class="truncate text-red-400"
+                      title={item.error || undefined}
+                    >
+                      {item.error || "-"}
+                    </div>
                   {/if}
                 </td>
               </tr>

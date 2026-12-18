@@ -401,18 +401,46 @@ struct HealthCheckItem {
     error: Option<String>,
 }
 
-const HEALTH_PROBE_CMD: &str = concat!(
-    "awk '",
-    "FILENAME ~ /\\/meminfo$/ && /^MemTotal:/ { mt=$2 } ",
-    "FILENAME ~ /\\/meminfo$/ && /^MemAvailable:/ { ma=$2; has=1 } ",
-    "FILENAME ~ /\\/meminfo$/ && /^MemFree:/ { mf=$2 } ",
-    "FILENAME ~ /\\/loadavg$/ { ld=$1\" \"$2\" \"$3 } ",
-    "FILENAME ~ /\\/uptime$/ { up=int($1) } ",
-    "END { if (!has) ma=mf; if (mt>0) printf \"MEM %.1f\\n\", (mt-ma)*100/mt; ",
-    "printf \"LOAD %s\\nUP %d\\n\", ld, up }' /proc/meminfo /proc/loadavg /proc/uptime \
-     2>/dev/null; ",
-    "df -P / 2>/dev/null | awk 'NR==2 { printf \"DISK %s\\n\", $5 }'"
-);
+const HEALTH_PROBE_CMD: &str = r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/sbin:/sbin"
+if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+mt=$(sysctl -n hw.memsize 2>/dev/null)
+vm_stat 2>/dev/null | awk -v mt="$mt" '
+NR==1 { for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+$/) ps=$i+0 }
+/^Pages active:/ { gsub(/\./, "", $NF); active=$NF+0 }
+/^Pages wired down:/ { gsub(/\./, "", $NF); wired=$NF+0 }
+/^Pages purgeable:/ { gsub(/\./, "", $NF); purg=$NF+0 }
+/^Anonymous pages:/ { gsub(/\./, "", $NF); anon=$NF+0 }
+/^Pages occupied by compressor:/ { gsub(/\./, "", $NF); comp=$NF+0 }
+END {
+  if (ps <= 0) ps=4096
+  tk=int((mt+0)/1024)
+  if (tk > 0) {
+    up=(anon > 0 ? (anon > purg ? anon - purg : 0) : active) + wired + comp
+    uk=int(up * ps / 1024)
+    if (uk > tk) uk=tk
+    printf "MEM %.1f\n", uk * 100 / tk
+  }
+}'
+sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk 'NF >= 3 { printf "LOAD %s %s %s\n", $1, $2, $3 }'
+bt=$(sysctl -n kern.boottime 2>/dev/null | awk -F'sec = ' 'NF>1 { split($2, a, ","); gsub(/[^0-9]/, "", a[1]); print a[1] }')
+now=$(date +%s 2>/dev/null)
+if [ -n "$bt" ] && [ -n "$now" ]; then printf 'UP %s\n' "$((now - bt))"; fi
+(df -Pk /System/Volumes/Data 2>/dev/null || df -Pk / 2>/dev/null) | awk 'NR==2 && $2+0 > 0 { printf "DISK %.1f%%\n", ($2-$4)*100/$2 }'
+else
+awk '
+FILENAME ~ /\/meminfo$/ && /^MemTotal:/ { mt=$2 }
+FILENAME ~ /\/meminfo$/ && /^MemAvailable:/ { ma=$2; has=1 }
+FILENAME ~ /\/meminfo$/ && /^MemFree:/ { mf=$2 }
+FILENAME ~ /\/loadavg$/ { ld=$1" "$2" "$3 }
+FILENAME ~ /\/uptime$/ { up=int($1) }
+END {
+  if (!has) ma=mf
+  if (mt>0) printf "MEM %.1f\n", (mt-ma)*100/mt
+  if (ld!="") printf "LOAD %s\n", ld
+  if (up>0) printf "UP %d\n", up
+}' /proc/meminfo /proc/loadavg /proc/uptime 2>/dev/null
+df -P / 2>/dev/null | awk 'NR==2 { printf "DISK %s\n", $5 }'
+fi"#;
 
 pub(crate) async fn post_health_check(
     ConnectInfo(addr): ConnectInfo<PeerInfo>,
@@ -1065,24 +1093,62 @@ struct HostDetailResponse {
     processes: Vec<ProcessDetail>,
 }
 
-const HOST_DETAIL_CMD: &str = concat!(
-    "echo '===HOST==='; hostname 2>/dev/null || uname -n; ",
-    "echo '===KERN==='; uname -srm 2>/dev/null; ",
-    "echo '===CORES==='; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || \
-     echo 1; ",
-    "echo '===UP==='; awk '{print int($1)}' /proc/uptime 2>/dev/null; ",
-    "echo '===LOAD==='; awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null; ",
-    "echo '===MEM==='; awk \
-     '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{print $1, $2}' \
-     /proc/meminfo 2>/dev/null; ",
-    "echo '===DISK==='; df -Pk 2>/dev/null | awk 'NR>1 && $1 !~ \
-     /^(tmpfs|devtmpfs|overlay|squashfs|udev|none|shm)$/ {print \
-     $1\"\\t\"$2\"\\t\"$3\"\\t\"$4\"\\t\"$5\"\\t\"$6}'; ",
-    "echo '===NET==='; awk 'NR>2 {gsub(\":\",\" \",$1); print $1\"\\t\"$2\"\\t\"$10}' \
-     /proc/net/dev 2>/dev/null; ",
-    "echo '===PROC==='; ps -eo pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null | head \
-     -n 35 || ps -eo pid=,user=,pcpu=,pmem=,rss=,args= 2>/dev/null | head -n 35"
-);
+const HOST_DETAIL_CMD: &str = r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/sbin:/sbin"
+OS=$(uname -s 2>/dev/null)
+echo '===HOST==='; hostname 2>/dev/null || uname -n
+echo '===KERN==='; uname -srm 2>/dev/null
+if [ "$OS" = Darwin ]; then
+echo '===CORES==='; sysctl -n hw.ncpu 2>/dev/null || echo 1
+echo '===UP==='; bt=$(sysctl -n kern.boottime 2>/dev/null | awk -F'sec = ' 'NF>1 { split($2, a, ","); gsub(/[^0-9]/, "", a[1]); print a[1] }'); now=$(date +%s 2>/dev/null); if [ -n "$bt" ] && [ -n "$now" ]; then printf '%s\n' "$((now - bt))"; fi
+echo '===LOAD==='; sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk 'NF >= 3 { print $1, $2, $3 }'
+echo '===MEM==='
+mt=$(sysctl -n hw.memsize 2>/dev/null)
+vm_stat 2>/dev/null | awk -v mt="$mt" '
+NR==1 { for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+$/) ps=$i+0 }
+/^Pages active:/ { gsub(/\./, "", $NF); active=$NF+0 }
+/^Pages wired down:/ { gsub(/\./, "", $NF); wired=$NF+0 }
+/^Pages purgeable:/ { gsub(/\./, "", $NF); purg=$NF+0 }
+/^Anonymous pages:/ { gsub(/\./, "", $NF); anon=$NF+0 }
+/^Pages occupied by compressor:/ { gsub(/\./, "", $NF); comp=$NF+0 }
+END {
+  if (ps <= 0) ps=4096
+  tk=int((mt+0)/1024)
+  if (tk > 0) {
+    up=(anon > 0 ? (anon > purg ? anon - purg : 0) : active) + wired + comp
+    uk=int(up * ps / 1024)
+    if (uk > tk) uk=tk
+    printf "MemTotal: %.0f\nMemAvailable: %.0f\n", tk, tk - uk
+  }
+}'
+sysctl -n vm.swapusage 2>/dev/null | awk '
+function to_kb(s, v) { v=s+0; if (s ~ /[Gg]$/) return int(v*1048576); if (s ~ /[Mm]$/) return int(v*1024); return int(v) }
+{ for (i=1; i<=NF; i++) { if ($i=="total") st=to_kb($(i+2)); if ($i=="free") sf=to_kb($(i+2)) } }
+END { if (st > 0) printf "SwapTotal: %.0f\nSwapFree: %.0f\n", st, sf }'
+echo '===DISK==='
+df -Pk 2>/dev/null | awk 'NR>1 && $1 !~ /^(devfs|map|autofs|fdesc)$/ && $2 ~ /^[0-9]+$/ {
+  mnt=$6; for (i=7; i<=NF; i++) mnt=mnt" "$i
+  if (mnt ~ /^\/System\/Volumes\/(VM|Preboot|Update|xarts|iSCPreboot|Hardware)(\/|$)/) next
+  printf "%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $5, mnt
+}'
+echo '===NET==='
+netstat -ibn 2>/dev/null | awk '$3 ~ /^<Link#/ && NF >= 10 {
+  n=$1; gsub(/\*$/, "", n)
+  if (n ~ /^lo[0-9]*$/ || seen[n]++) next
+  rx=$(NF-4); tx=$(NF-1)
+  if (rx ~ /^[0-9]+$/ && tx ~ /^[0-9]+$/ && (rx+0 > 0 || tx+0 > 0 || n ~ /^en[0-9]+$/))
+    printf "%s\t%s\t%s\n", n, rx, tx
+}'
+echo '===PROC==='
+ps -erww -o pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1' | head -n 35
+else
+echo '===CORES==='; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1
+echo '===UP==='; awk '{print int($1)}' /proc/uptime 2>/dev/null
+echo '===LOAD==='; awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null
+echo '===MEM==='; awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{print $1, $2}' /proc/meminfo 2>/dev/null
+echo '===DISK==='; df -Pk 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|squashfs|udev|none|shm)$/ { mnt=$6; for (i=7; i<=NF; i++) mnt=mnt" "$i; print $1"\t"$2"\t"$3"\t"$4"\t"$5"\t"mnt }'
+echo '===NET==='; awk 'NR>2 { sub(":", " "); if ($1 != "lo" && NF >= 10) print $1"\t"$2"\t"$10 }' /proc/net/dev 2>/dev/null
+echo '===PROC==='; (ps -eww -o pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null || ps -eo pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1') | head -n 35
+fi"#;
 
 pub(crate) async fn get_host_detail(
     State(state): State<Arc<ServerState>>,
@@ -1261,7 +1327,7 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
                 let cols: Vec<&str> = trimmed.split_whitespace().collect();
                 if cols.len() >= 3 {
                     let iface = cols[0].trim_end_matches(':');
-                    if iface == "lo" {
+                    if iface == "lo" || iface == "lo0" {
                         continue;
                     }
                     let rx_bytes = cols[1].parse::<u64>().unwrap_or(0);
@@ -1389,5 +1455,56 @@ eth0\t123456789\t987654321
         assert_eq!(detail.processes.len(), 2);
         assert_eq!(detail.processes[0].pid, 1234);
         assert_eq!(detail.processes[0].command, "/usr/bin/sshweb -p 2223");
+    }
+
+    #[test]
+    fn parse_host_detail_handles_macos_output() {
+        let sample = "\
+===HOST===
+MacBook-Pro.local
+===KERN===
+Darwin 23.5.0 arm64
+===CORES===
+10
+===UP===
+172860
+===LOAD===
+2.15 1.98 1.87
+===MEM===
+MemTotal: 16777216
+MemAvailable: 6710886
+SwapTotal: 2097152
+SwapFree: 1572864
+===DISK===
+/dev/disk3s1s1\t482797652\t10027412\t206172836\t5%\t/
+/dev/disk3s5\t482797652\t260000000\t206172836\t56%\t/System/Volumes/Data
+/dev/disk4s1\t976762584\t400000000\t576762584\t41%\t/Volumes/External Drive
+===NET===
+lo0\t99999\t99999
+en0\t987654321\t654321987
+===PROC===
+  4218 alice            18.4  2.1 524288 /Applications/Google Chrome.app/Contents/MacOS/Google \
+                      Chrome
+";
+        let detail = parse_host_detail("alice@mac.local:22".into(), "MacBook".into(), sample);
+        assert_eq!(detail.hostname, "MacBook-Pro.local");
+        assert_eq!(detail.kernel, "Darwin 23.5.0 arm64");
+        assert_eq!(detail.cpu_cores, 10);
+        assert_eq!(detail.uptime, "2d 0h");
+        assert_eq!(detail.load, "2.15 1.98 1.87");
+        assert_eq!(detail.memory.total_kb, 16_777_216);
+        assert_eq!(detail.memory.avail_kb, 6_710_886);
+        assert_eq!(detail.memory.swap_total_kb, 2_097_152);
+        assert_eq!(detail.memory.swap_used_kb, 524_288);
+        assert_eq!(detail.disks.len(), 3);
+        assert_eq!(detail.disks[2].mount, "/Volumes/External Drive");
+        assert_eq!(detail.networks.len(), 1);
+        assert_eq!(detail.networks[0].iface, "en0");
+        assert_eq!(detail.processes.len(), 1);
+        assert_eq!(detail.processes[0].pid, 4218);
+        assert_eq!(
+            detail.processes[0].command,
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        );
     }
 }
