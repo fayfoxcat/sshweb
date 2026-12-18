@@ -112,10 +112,10 @@
           {t($lang, "ops.fwdTitle")}
         </h3>
       </div>
-      <div class="flex items-center gap-1.5">
+      <div class="flex items-center gap-1">
         <button
           type="button"
-          class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+          class="icon-btn"
           onclick={refresh}
           title={t($lang, "ops.healthRefresh")}
         >
@@ -123,11 +123,11 @@
         </button>
         <button
           type="button"
-          class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+          class="icon-btn"
           onclick={onClose}
           title={t($lang, "common.close")}
         >
-          <XIcon size="15" />
+          <XIcon size="16" />
         </button>
       </div>
     </div>
@@ -216,7 +216,7 @@
         <button
           type="submit"
           disabled={creating || !serverId}
-          class="inline-flex items-center gap-1 rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+          class="btn-primary-sm shrink-0"
         >
           {#if creating}
             <RefreshCwIcon size="12" class="animate-spin" />
@@ -265,7 +265,7 @@
             </div>
             <button
               type="button"
-              class="rounded p-1.5 text-red-400 hover:bg-red-900/40"
+              class="icon-btn-sm text-red-400 hover:bg-red-900/40 hover:text-red-300"
               onclick={() => stop(fwd.id)}
               title={t($lang, "ops.fwdStop")}
             >

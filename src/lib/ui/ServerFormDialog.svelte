@@ -578,7 +578,7 @@
         />
         {#if macMenuOpen}
           <div
-            class="no-scrollbar absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-lg"
+            class="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-lg"
           >
             {#each MAC_ALGORITHMS as algo}
               <label
@@ -765,16 +765,12 @@
 </OverlayMenu>
 
 <style lang="postcss">
-  .btn-secondary {
-    @apply rounded-md px-3 py-1.5 text-sm text-zinc-300 transition-colors hover:bg-zinc-700;
-  }
-
   .btn-test {
-    @apply inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-sm font-medium text-emerald-300 transition-colors hover:bg-emerald-900/40 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-emerald-700/60 bg-emerald-950/50 px-3.5 py-1.5 text-sm font-medium text-emerald-200 transition-colors hover:bg-emerald-900/60 disabled:cursor-not-allowed disabled:opacity-50;
   }
 
   .btn-mini {
-    @apply inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-700 px-2 py-2.5 text-xs text-zinc-300 transition-colors hover:bg-zinc-700 hover:text-zinc-100;
+    @apply inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-zinc-700/80 bg-zinc-800/80 px-2.5 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700;
   }
 
   .section {

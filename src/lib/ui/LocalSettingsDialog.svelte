@@ -227,10 +227,6 @@
     @apply text-xs text-amber-400/90;
   }
 
-  .btn-secondary {
-    @apply rounded-md px-3 py-1.5 text-sm text-zinc-300 transition-colors hover:bg-zinc-700;
-  }
-
   :global(select option) {
     background: #1c1c1c;
     color: #e4e4e7;

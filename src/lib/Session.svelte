@@ -112,6 +112,33 @@
   /** Terminal component refs, so the snippet panel can hand the keyboard back
    *  after typing a command in (`focusTerminal`). */
   const termRefs: Record<number, any> = {};
+  /** Terminal pane wrapper elements for directional tab-switch animation. */
+  const termPaneEls: Record<number, HTMLDivElement | undefined> = {};
+  let lastAnimatedSid = -1;
+  let lastAnimatedIdx = -1;
+
+  $effect(() => {
+    const sid = activeId;
+    const idx = shells.findIndex(([id]) => id === sid);
+    if (sid >= 0 && sid !== lastAnimatedSid) {
+      const dir =
+        lastAnimatedIdx >= 0 && idx >= 0 && idx < lastAnimatedIdx ? -1 : 1;
+      const shouldAnimate = lastAnimatedSid >= 0;
+      lastAnimatedSid = sid;
+      lastAnimatedIdx = idx;
+      if (shouldAnimate) {
+        const el = termPaneEls[sid];
+        if (el) {
+          el.classList.remove("tab-slide-left", "tab-slide-right");
+          void el.offsetWidth;
+          el.classList.add(dir >= 0 ? "tab-slide-left" : "tab-slide-right");
+        }
+      }
+    } else if (sid < 0) {
+      lastAnimatedSid = -1;
+      lastAnimatedIdx = -1;
+    }
+  });
   /** Shells seen on the last `shells` snapshot, so the cleanup effect above can
    *  tell which ones were closed (a `$state` record would re-run it forever). */
   const recordedShells: Record<number, true> = {};
@@ -408,6 +435,7 @@
         linkQuality.forget(closedSid);
         delete recordedShells[closedSid];
         delete termRefs[closedSid];
+        delete termPaneEls[closedSid];
         // The bound writer closure keeps the (disposed) xterm alive, and the
         // lock only exists to serialize writes into that terminal. A chunk that
         // arrives for this sid afterwards is dropped by `onChunks`.
@@ -1263,6 +1291,7 @@
               effectiveSplitId !== null && shellId === effectiveSplitId}
             {@const visible = isPrimary || isSecondary}
             <div
+              bind:this={termPaneEls[shellId]}
               class="absolute p-3 {isSecondary
                 ? 'border-l border-zinc-800'
                 : ''}"

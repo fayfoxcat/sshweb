@@ -49,11 +49,11 @@
       </div>
       <button
         type="button"
-        class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+        class="icon-btn"
         onclick={onClose}
         title={t($lang, "common.close")}
       >
-        <XIcon size="15" />
+        <XIcon size="16" />
       </button>
     </div>
 
@@ -83,17 +83,10 @@
     </div>
 
     <div class="mt-4 flex justify-end gap-2">
-      <button
-        type="button"
-        class="rounded-md bg-zinc-800 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700"
-        onclick={onClose}
-      >
+      <button type="button" class="btn-secondary" onclick={onClose}>
         {t($lang, "common.cancel")}
       </button>
-      <button
-        type="submit"
-        class="rounded-md bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
-      >
+      <button type="submit" class="btn-primary">
         {t($lang, "snippet.typeIn")}
       </button>
     </div>

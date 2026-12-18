@@ -150,7 +150,7 @@
       id="settings-theme-listbox"
       bind:this={listEl}
       role="listbox"
-      class="no-scrollbar absolute left-0 right-0 top-full z-40 mt-1 max-h-72 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900/95 py-1 shadow-xl backdrop-blur-sm"
+      class="absolute left-0 right-0 top-full z-40 mt-1 max-h-72 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900/95 py-1 shadow-xl backdrop-blur-sm"
       transition:fly={{ y: -4, duration: 120, easing: cubicOut }}
     >
       {#each themeGroups as group, gi (group.key)}

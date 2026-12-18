@@ -68,22 +68,13 @@
         @apply border border-zinc-800 bg-zinc-900/90 backdrop-blur-sm rounded-xl pointer-events-auto;
     }
 
-    /* Hide scrollbars (mouse-wheel scrolling still works). */
-    .no-scrollbar {
-        scrollbar-width: none;
-    }
-
-    .no-scrollbar::-webkit-scrollbar {
-        display: none;
-    }
-
-    /* Shared icon buttons (toolbar rows / server cards). */
+    /* Shared icon buttons (toolbar rows / server cards / dialog headers). */
     .icon-btn {
-        @apply rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200 disabled:opacity-40 disabled:hover:bg-transparent;
+        @apply inline-flex items-center justify-center rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent;
     }
 
     .icon-btn-sm {
-        @apply rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200;
+        @apply inline-flex items-center justify-center rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent;
     }
 
     /* Shared form field input (text / number / password / select). Used by
@@ -121,47 +112,112 @@
         @apply flex flex-col gap-1 text-sm text-zinc-300;
     }
 
-    /* Shared primary action button. Canonical look is the in-panel primary
-       used by Servers.svelte's form footer (indigo-900 / py-1.5). AuthGate's
-       login CTA reuses the same class: as a flex item in a column layout it
-       blockifies to `flex justify-center`, so its label stays centred. */
+    /* Unified button hierarchy across all modals, forms, and toolbars.
+       Same-level actions share exact height, radius, typography, and colors. */
     .btn-primary {
-        @apply inline-flex items-center justify-center gap-1 rounded-md bg-indigo-900 px-3 py-1.5 text-sm font-medium text-indigo-100 transition-colors hover:bg-indigo-800 disabled:cursor-not-allowed disabled:opacity-50;
+        @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-indigo-700 px-3.5 py-1.5 text-sm font-medium text-white transition-colors hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-50;
+    }
+
+    .btn-primary-sm {
+        @apply inline-flex items-center justify-center gap-1.5 rounded-md bg-indigo-700 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-50;
+    }
+
+    .btn-secondary {
+        @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-800/80 px-3.5 py-1.5 text-sm font-medium text-zinc-200 transition-colors hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50;
+    }
+
+    .btn-secondary-sm {
+        @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-800/80 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50;
+    }
+
+    .btn-danger {
+        @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-red-800/70 bg-red-900/70 px-3.5 py-1.5 text-sm font-medium text-red-100 transition-colors hover:bg-red-800/80 disabled:cursor-not-allowed disabled:opacity-50;
+    }
+
+    .btn-danger-sm {
+        @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-red-800/70 bg-red-950/60 px-2.5 py-1.5 text-xs font-medium text-red-200 transition-colors hover:bg-red-900/70 disabled:cursor-not-allowed disabled:opacity-50;
+    }
+
+    /* Unified tab bar used by Settings and ServerMonitorDialog. */
+    .tab-strip {
+        @apply flex items-center gap-1 rounded-lg border border-zinc-800/90 bg-zinc-900/70 p-1 text-xs;
+    }
+
+    .tab-btn {
+        @apply inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-zinc-800/80 hover:text-zinc-200;
+    }
+
+    .tab-btn-active {
+        @apply bg-indigo-700 text-white shadow-sm hover:bg-indigo-600 hover:text-white;
+    }
+
+    /* Directional tab-panel switch animations (shared across Settings,
+       ServerMonitorDialog, and terminal tab transitions). */
+    .tab-slide-left {
+        animation: tab-slide-left 170ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .tab-slide-right {
+        animation: tab-slide-right 170ms cubic-bezier(0.16, 1, 0.3, 1);
     }
 }
 
-/* Thin, translucent scrollbar shared by the terminal (xterm), the CodeMirror
-   editor, and the SFTP file list (.fm-list). The editor's extra `height` is
-   harmless for vertical-only scrollbars, so all three look identical. */
-.xterm-viewport,
-.cm-editor .cm-scroller,
-.fm-list {
+@keyframes tab-slide-left {
+    from {
+        opacity: 0;
+        transform: translateX(12px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
+@keyframes tab-slide-right {
+    from {
+        opacity: 0;
+        transform: translateX(-12px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
+/* Global thin translucent scrollbar matching the terminal (xterm) everywhere
+   across all pages, sidebars, modals, editors, and tables. `.no-scrollbar`
+   overrides this only on horizontal single-row tab strips. */
+* {
     scrollbar-width: thin;
     scrollbar-color: rgba(255, 255, 255, 0.15) transparent;
 }
 
-.xterm-viewport::-webkit-scrollbar,
-.cm-editor .cm-scroller::-webkit-scrollbar,
-.fm-list::-webkit-scrollbar {
+*::-webkit-scrollbar {
     width: 6px;
     height: 6px;
 }
 
-.xterm-viewport::-webkit-scrollbar-track,
-.cm-editor .cm-scroller::-webkit-scrollbar-track,
-.fm-list::-webkit-scrollbar-track {
+*::-webkit-scrollbar-track {
     background: transparent;
 }
 
-.xterm-viewport::-webkit-scrollbar-thumb,
-.cm-editor .cm-scroller::-webkit-scrollbar-thumb,
-.fm-list::-webkit-scrollbar-thumb {
+*::-webkit-scrollbar-thumb {
     background: rgba(255, 255, 255, 0.15);
     border-radius: 3px;
 }
 
-.xterm-viewport::-webkit-scrollbar-thumb:hover,
-.cm-editor .cm-scroller::-webkit-scrollbar-thumb:hover,
-.fm-list::-webkit-scrollbar-thumb:hover {
+*::-webkit-scrollbar-thumb:hover {
     background: rgba(255, 255, 255, 0.25);
+}
+
+*::-webkit-scrollbar-corner {
+    background: transparent;
+}
+
+.no-scrollbar {
+    scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+    display: none;
 }

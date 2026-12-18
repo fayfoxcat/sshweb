@@ -13,6 +13,10 @@
     description?: string;
     showCloseButton?: boolean;
     maxWidth?: number;
+    /** Keep a fixed modal height (`78vh`, max `740px`) so switching tabs never
+     *  resizes the dialog box; inner content scrolls with the terminal-style
+     *  scrollbar. */
+    fixedHeight?: boolean;
     open: boolean;
     children?: Snippet;
   }
@@ -22,6 +26,7 @@
     description = "",
     showCloseButton = false,
     maxWidth = 768,
+    fixedHeight = false,
     open,
     children,
   }: Props = $props();
@@ -38,26 +43,34 @@
   panelStyle="max-width:{maxWidth}px"
 >
   <div
-    class="relative bg-[#111] sm:border border-zinc-800 px-6 py-10 sm:py-6
-     h-screen sm:h-auto max-h-screen sm:rounded-lg overflow-y-auto no-scrollbar"
+    class="relative bg-[#111] sm:border border-zinc-800 px-6 py-8 sm:py-6 sm:rounded-lg {fixedHeight
+      ? 'flex h-screen sm:h-[78vh] sm:max-h-[740px] flex-col overflow-hidden'
+      : 'h-screen sm:h-auto max-h-screen overflow-y-auto'}"
   >
     {#if showCloseButton}
       <button
-        class="absolute top-4 right-4 p-1 rounded hover:bg-zinc-700 active:bg-indigo-700 transition-colors"
+        type="button"
+        class="icon-btn absolute top-4 right-4"
         aria-label={t($lang, "common.close")}
         onclick={close}
       >
-        <XIcon class="h-5 w-5" />
+        <XIcon size="18" />
       </button>
     {/if}
 
-    <div class="mb-8 text-center">
-      <h2 class="text-xl font-medium mb-2">{title}</h2>
+    <div class="{fixedHeight ? 'mb-4 shrink-0' : 'mb-6'} text-center">
+      <h2 class="text-xl font-medium mb-1">{title}</h2>
       {#if description}
-        <p class="text-zinc-400">{description}</p>
+        <p class="text-sm text-zinc-400">{description}</p>
       {/if}
     </div>
 
-    {@render children?.()}
+    {#if fixedHeight}
+      <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {@render children?.()}
+      </div>
+    {:else}
+      {@render children?.()}
+    {/if}
   </div>
 </Dialog>

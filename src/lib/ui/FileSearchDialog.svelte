@@ -73,11 +73,11 @@
       </div>
       <button
         type="button"
-        class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+        class="icon-btn"
         onclick={onClose}
         title={t($lang, "common.close")}
       >
-        <XIcon size="15" />
+        <XIcon size="16" />
       </button>
     </div>
 
@@ -99,23 +99,17 @@
         />
       </div>
 
-      <div
-        class="inline-flex overflow-hidden rounded border border-zinc-700 bg-zinc-900 text-xs"
-      >
+      <div class="tab-strip">
         <button
           type="button"
-          class="px-2.5 py-1.5 transition-colors {contentMode
-            ? 'bg-indigo-600 text-white'
-            : 'text-zinc-400 hover:text-zinc-200'}"
+          class="tab-btn {contentMode ? 'tab-btn-active' : ''}"
           onclick={() => (contentMode = true)}
         >
           {t($lang, "file.grepModeContent")}
         </button>
         <button
           type="button"
-          class="px-2.5 py-1.5 transition-colors {!contentMode
-            ? 'bg-indigo-600 text-white'
-            : 'text-zinc-400 hover:text-zinc-200'}"
+          class="tab-btn {!contentMode ? 'tab-btn-active' : ''}"
           onclick={() => (contentMode = false)}
         >
           {t($lang, "file.grepModeName")}
@@ -124,9 +118,7 @@
 
       <button
         type="button"
-        class="rounded border px-2 py-1.5 font-mono text-xs transition-colors {regexMode
-          ? 'border-indigo-500 bg-indigo-600 text-white'
-          : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'}"
+        class="font-mono {regexMode ? 'btn-primary-sm' : 'btn-secondary-sm'}"
         onclick={() => (regexMode = !regexMode)}
         title={t($lang, "file.searchRegex")}
       >
@@ -136,7 +128,7 @@
       <button
         type="submit"
         disabled={loading || !query.trim()}
-        class="inline-flex items-center gap-1.5 rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+        class="btn-primary-sm shrink-0"
       >
         {#if loading}
           <RefreshCwIcon size="12" class="animate-spin" />

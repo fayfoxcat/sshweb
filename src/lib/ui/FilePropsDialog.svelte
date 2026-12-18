@@ -220,7 +220,7 @@
         </div>
         <button
           type="button"
-          class="rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200"
+          class="icon-btn"
           onclick={onClose}
           title={t($lang, "common.close")}
         >
@@ -391,7 +391,7 @@
             <button
               type="button"
               disabled={!octalValid}
-              class="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-indigo-500 disabled:opacity-40"
+              class="btn-primary-sm"
               onclick={applyChmod}
             >
               {t($lang, "file.chmodApply")}
@@ -401,11 +401,7 @@
       {/if}
 
       <div class="mt-5 flex justify-end">
-        <button
-          type="button"
-          class="rounded-md bg-zinc-800 px-3.5 py-1.5 text-sm text-zinc-200 transition-colors hover:bg-zinc-700"
-          onclick={onClose}
-        >
+        <button type="button" class="btn-secondary" onclick={onClose}>
           {t($lang, "common.close")}
         </button>
       </div>

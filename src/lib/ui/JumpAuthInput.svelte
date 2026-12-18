@@ -90,7 +90,7 @@
   />
   {#if open}
     <div
-      class="no-scrollbar absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-lg"
+      class="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-lg"
     >
       {#if keys.length === 0}
         <p class="px-3 py-1.5 text-xs text-zinc-500">

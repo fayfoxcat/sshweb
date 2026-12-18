@@ -134,11 +134,11 @@
       </div>
       <button
         type="button"
-        class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+        class="icon-btn"
         onclick={onClose}
         title={t($lang, "common.close")}
       >
-        <XIcon size="15" />
+        <XIcon size="16" />
       </button>
     </div>
 
@@ -148,14 +148,14 @@
         <span class="text-zinc-400">{t($lang, "ops.batchTargets")}</span>
         <button
           type="button"
-          class="rounded bg-zinc-800 px-2 py-0.5 text-zinc-300 hover:bg-zinc-700"
+          class="btn-secondary-sm !py-0.5 !px-2"
           onclick={selectAll}
         >
           {t($lang, "ops.selectAll")}
         </button>
         <button
           type="button"
-          class="rounded bg-zinc-800 px-2 py-0.5 text-zinc-300 hover:bg-zinc-700"
+          class="btn-secondary-sm !py-0.5 !px-2"
           onclick={selectNone}
         >
           {t($lang, "ops.selectNone")}
@@ -242,7 +242,7 @@
         <button
           type="button"
           disabled={running || selectedIds.size === 0 || !command.trim()}
-          class="inline-flex items-center gap-1.5 rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+          class="btn-primary-sm shrink-0"
           onclick={execute}
         >
           {#if running}
@@ -341,7 +341,7 @@
         <button
           type="button"
           disabled={results.length === 0}
-          class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+          class="btn-secondary-sm"
           onclick={copyReport}
         >
           <CopyIcon size="12" />
@@ -350,7 +350,7 @@
         <button
           type="button"
           disabled={results.length === 0}
-          class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+          class="btn-secondary-sm"
           onclick={downloadReport}
         >
           <DownloadIcon size="12" />

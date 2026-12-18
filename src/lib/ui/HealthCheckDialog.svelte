@@ -75,11 +75,11 @@
           </span>
         {/if}
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-1.5">
         <button
           type="button"
           disabled={loading}
-          class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+          class="btn-secondary-sm"
           onclick={probe}
         >
           <RefreshCwIcon size="12" class={loading ? "animate-spin" : ""} />
@@ -87,11 +87,11 @@
         </button>
         <button
           type="button"
-          class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+          class="icon-btn"
           onclick={onClose}
           title={t($lang, "common.close")}
         >
-          <XIcon size="15" />
+          <XIcon size="16" />
         </button>
       </div>
     </div>

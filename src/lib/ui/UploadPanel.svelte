@@ -77,7 +77,7 @@
             </button>
           </div>
         </div>
-        <div class="no-scrollbar max-h-72 overflow-y-auto p-2">
+        <div class="max-h-72 overflow-y-auto p-2">
           {#each $uploadTasks as task (task.id)}
             <div
               class="mb-1 rounded-md px-2 py-1.5 transition-colors hover:bg-zinc-800/60"

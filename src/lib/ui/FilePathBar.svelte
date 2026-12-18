@@ -197,7 +197,7 @@
       {#if suggestions.length > 0}
         <div
           id="fm-path-suggest"
-          class="no-scrollbar absolute left-0 right-0 top-full z-30 mt-0.5 max-h-56 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
+          class="absolute left-0 right-0 top-full z-30 mt-0.5 max-h-56 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
           role="listbox"
           tabindex="-1"
           transition:fly={{ y: -4, duration: 120, easing: cubicOut }}

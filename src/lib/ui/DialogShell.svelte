@@ -41,7 +41,8 @@
   <div class="flex items-start justify-between">
     <h3 class="text-base font-medium text-zinc-100">{title}</h3>
     <button
-      class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
+      type="button"
+      class="icon-btn"
       onclick={onCancel}
       title={t($lang, "common.close")}
     >
@@ -49,28 +50,21 @@
     </button>
   </div>
   {#if message}
-    <p class="mt-2 text-sm text-zinc-400">{message}</p>
+    <p class="mt-2 whitespace-pre-line text-sm text-zinc-400">{message}</p>
   {/if}
   {@render children?.()}
   <div class="mt-5 flex justify-end gap-2">
-    <button
-      class="rounded-md px-3 py-1.5 text-sm text-zinc-300 transition-colors hover:bg-zinc-700"
-      onclick={onCancel}
-    >
+    <button type="button" class="btn-secondary" onclick={onCancel}>
       {t($lang, "common.cancel")}
     </button>
     {#if middleText}
-      <button
-        class="rounded-md px-3 py-1.5 text-sm text-zinc-300 transition-colors hover:bg-zinc-700"
-        onclick={onMiddle}
-      >
+      <button type="button" class="btn-secondary" onclick={onMiddle}>
         {middleText}
       </button>
     {/if}
     <button
-      class="rounded-md px-3 py-1.5 text-sm font-medium text-white transition-colors {danger
-        ? 'bg-red-700 hover:bg-red-600'
-        : 'bg-indigo-700 hover:bg-indigo-600'}"
+      type="button"
+      class={danger ? "btn-danger" : "btn-primary"}
       onclick={onConfirm}
     >
       {confirmText}

@@ -141,11 +141,11 @@
       </div>
       <button
         type="button"
-        class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+        class="icon-btn"
         onclick={onClose}
         title={t($lang, "common.close")}
       >
-        <XIcon size="15" />
+        <XIcon size="16" />
       </button>
     </div>
 
@@ -164,7 +164,7 @@
 
       <button
         type="button"
-        class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+        class="btn-secondary-sm"
         onclick={() => onRequest(maxBytes)}
         disabled={loading}
       >
@@ -174,9 +174,9 @@
 
       <button
         type="button"
-        class="inline-flex items-center gap-1 rounded border px-2.5 py-1 transition-colors {autoFollow
-          ? 'border-emerald-600/60 bg-emerald-950/50 text-emerald-300'
-          : 'border-zinc-700 bg-zinc-800 text-zinc-300 hover:bg-zinc-700'}"
+        class={autoFollow
+          ? "btn-primary-sm !bg-emerald-700 hover:!bg-emerald-600"
+          : "btn-secondary-sm"}
         onclick={() => (autoFollow = !autoFollow)}
       >
         {#if autoFollow}
@@ -212,7 +212,7 @@
 
       <button
         type="button"
-        class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
+        class="btn-secondary-sm"
         onclick={copyContent}
         title={t($lang, "common.copy")}
       >

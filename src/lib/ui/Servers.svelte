@@ -381,7 +381,7 @@
   </div>
 
   <!-- Server list -->
-  <div class="no-scrollbar flex-1 overflow-y-auto p-2">
+  <div class="flex-1 overflow-y-auto p-2">
     <div class="flex flex-col gap-2">
       <!-- Local machine row -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->

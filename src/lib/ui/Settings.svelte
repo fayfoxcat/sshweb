@@ -84,7 +84,22 @@
   let { open }: Props = $props();
 
   type SettingsTab = "general" | "security" | "governance" | "maintenance";
+  const SETTINGS_TABS: readonly SettingsTab[] = [
+    "general",
+    "security",
+    "governance",
+    "maintenance",
+  ];
   let activeTab = $state<SettingsTab>("general");
+  let tabDirection = $state<1 | -1>(1);
+
+  function switchSettingsTab(next: SettingsTab) {
+    if (next === activeTab) return;
+    tabDirection =
+      SETTINGS_TABS.indexOf(next) >= SETTINGS_TABS.indexOf(activeTab) ? 1 : -1;
+    activeTab = next;
+    if (next === "governance") void refreshGovernance();
+  }
 
   let inputTheme = $state<ThemeName>($settings.theme);
   let inputScrollback = $state($settings.scrollback);
@@ -626,916 +641,941 @@
   description={t($lang, "settings.description")}
   showCloseButton
   maxWidth={680}
+  fixedHeight
   {open}
   on:close={close}
 >
-  <div
-    class="mb-3.5 flex flex-wrap gap-1 rounded-lg border border-zinc-800/90 bg-zinc-900/60 p-1 text-xs"
-  >
+  <div class="tab-strip mb-3.5 shrink-0 flex-wrap">
     {#each [{ id: "general", label: t($lang, "settings.tabGeneral") }, { id: "security", label: t($lang, "settings.tabSecurity") }, { id: "governance", label: t($lang, "settings.tabGovernance") }, { id: "maintenance", label: t($lang, "settings.tabMaintenance") }] as tab}
       <button
         type="button"
-        class="flex-1 rounded-md px-2.5 py-1.5 font-medium transition-colors {activeTab ===
-        tab.id
-          ? 'bg-indigo-600 text-white'
-          : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-200'}"
-        onclick={() => {
-          activeTab = tab.id as SettingsTab;
-          if (tab.id === "governance") void refreshGovernance();
-        }}
+        class="tab-btn flex-1 {activeTab === tab.id ? 'tab-btn-active' : ''}"
+        onclick={() => switchSettingsTab(tab.id as SettingsTab)}
       >
         {tab.label}
       </button>
     {/each}
   </div>
 
-  <div class="flex flex-col gap-3.5">
-    {#if activeTab === "general"}
-      <!-- General & terminal preferences grouped into one compact list card -->
-      <div class="group-card divide-y divide-zinc-800/70">
-        <div class="pref-row">
-          <p class="item-title">{t($lang, "settings.language")}</p>
-          <div class="w-full sm:w-48">
-            <select
-              class="input-base"
-              bind:value={inputLang}
-              onchange={() => setLang(inputLang)}
-            >
-              <option value="zh-CN">简体中文</option>
-              <option value="en">English</option>
-            </select>
-          </div>
-        </div>
+  <div
+    class="min-h-0 flex-1 overflow-y-auto pr-1"
+    style="scrollbar-gutter: stable;"
+  >
+    {#key activeTab}
+      <div
+        class="flex flex-col gap-3.5 {tabDirection >= 0
+          ? 'tab-slide-left'
+          : 'tab-slide-right'}"
+      >
+        {#if activeTab === "general"}
+          <!-- General & terminal preferences grouped into one compact list card -->
+          <div class="group-card divide-y divide-zinc-800/70">
+            <div class="pref-row">
+              <p class="item-title">{t($lang, "settings.language")}</p>
+              <div class="w-full sm:w-48">
+                <select
+                  class="input-base"
+                  bind:value={inputLang}
+                  onchange={() => setLang(inputLang)}
+                >
+                  <option value="zh-CN">简体中文</option>
+                  <option value="en">English</option>
+                </select>
+              </div>
+            </div>
 
-        <div class="pref-row">
-          <p class="item-title">{t($lang, "settings.fontSize")}</p>
-          <div class="w-full sm:w-48">
-            <!-- Only in-range values are written through: a half-typed number
+            <div class="pref-row">
+              <p class="item-title">{t($lang, "settings.fontSize")}</p>
+              <div class="w-full sm:w-48">
+                <!-- Only in-range values are written through: a half-typed number
                ("2" on the way to "20") must not resize the terminal twice, and
                `settings.ts` clamps whatever ends up stored anyway. -->
-            <input
-              type="number"
-              class="input-base"
-              bind:value={inputFontSize}
-              oninput={() => {
-                if (
-                  inputFontSize >= FONT_SIZE_MIN &&
-                  inputFontSize <= FONT_SIZE_MAX
-                ) {
-                  updateSettings({ fontSize: inputFontSize });
-                }
-              }}
-              min={FONT_SIZE_MIN}
-              max={FONT_SIZE_MAX}
-              step="1"
-            />
+                <input
+                  type="number"
+                  class="input-base"
+                  bind:value={inputFontSize}
+                  oninput={() => {
+                    if (
+                      inputFontSize >= FONT_SIZE_MIN &&
+                      inputFontSize <= FONT_SIZE_MAX
+                    ) {
+                      updateSettings({ fontSize: inputFontSize });
+                    }
+                  }}
+                  min={FONT_SIZE_MIN}
+                  max={FONT_SIZE_MAX}
+                  step="1"
+                />
+              </div>
+            </div>
+
+            <div class="pref-row">
+              <p class="item-title">{t($lang, "settings.theme")}</p>
+              <ThemeSelect
+                value={inputTheme}
+                parentOpen={open}
+                onChange={(name) => {
+                  inputTheme = name;
+                  updateSettings({ theme: name });
+                }}
+              />
+            </div>
+
+            <div class="pref-row">
+              <p class="item-title">{t($lang, "settings.scrollback")}</p>
+              <div class="w-full sm:w-48">
+                <input
+                  type="number"
+                  class="input-base"
+                  bind:value={inputScrollback}
+                  oninput={() => {
+                    if (inputScrollback >= 0) {
+                      updateSettings({ scrollback: inputScrollback });
+                    }
+                  }}
+                  step="100"
+                />
+              </div>
+            </div>
+
+            <div class="pref-row">
+              <p class="item-title">{t($lang, "settings.commandTime")}</p>
+              <label class="relative inline-flex cursor-pointer items-center">
+                <input
+                  type="checkbox"
+                  class="peer sr-only"
+                  bind:checked={inputCommandTime}
+                  onchange={() =>
+                    updateSettings({ commandTime: inputCommandTime })}
+                />
+                <span
+                  class="h-5 w-9 rounded-full border border-zinc-700 bg-zinc-800 transition-colors duration-150 peer-checked:border-indigo-500/80 peer-checked:bg-indigo-600 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-500/50"
+                ></span>
+                <span
+                  class="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-zinc-300 shadow transition-transform duration-150 peer-checked:translate-x-4 peer-checked:bg-white"
+                ></span>
+              </label>
+            </div>
           </div>
-        </div>
 
-        <div class="pref-row">
-          <p class="item-title">{t($lang, "settings.theme")}</p>
-          <ThemeSelect
-            value={inputTheme}
-            parentOpen={open}
-            onChange={(name) => {
-              inputTheme = name;
-              updateSettings({ theme: name });
-            }}
-          />
-        </div>
-
-        <div class="pref-row">
-          <p class="item-title">{t($lang, "settings.scrollback")}</p>
-          <div class="w-full sm:w-48">
-            <input
-              type="number"
-              class="input-base"
-              bind:value={inputScrollback}
-              oninput={() => {
-                if (inputScrollback >= 0) {
-                  updateSettings({ scrollback: inputScrollback });
-                }
-              }}
-              step="100"
-            />
-          </div>
-        </div>
-
-        <div class="pref-row">
-          <p class="item-title">{t($lang, "settings.commandTime")}</p>
-          <label class="relative inline-flex cursor-pointer items-center">
-            <input
-              type="checkbox"
-              class="peer sr-only"
-              bind:checked={inputCommandTime}
-              onchange={() => updateSettings({ commandTime: inputCommandTime })}
-            />
-            <span
-              class="h-5 w-9 rounded-full border border-zinc-700 bg-zinc-800 transition-colors duration-150 peer-checked:border-indigo-500/80 peer-checked:bg-indigo-600 peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-500/50"
-            ></span>
-            <span
-              class="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-zinc-300 shadow transition-transform duration-150 peer-checked:translate-x-4 peer-checked:bg-white"
-            ></span>
-          </label>
-        </div>
-      </div>
-
-      <!-- Terminal-scoped customizable shortcuts -->
-      <div class="item-stack">
-        <div class="flex items-center justify-between gap-2">
-          <div>
-            <p class="item-title">{t($lang, "settings.shortcutsTitle")}</p>
-            <p class="mt-0.5 text-[11px] text-zinc-500">
-              {t($lang, "settings.shortcutsHint")}
-            </p>
-          </div>
-          <button
-            type="button"
-            class="shrink-0 rounded-md bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 transition-colors hover:bg-zinc-700"
-            onclick={resetShortcuts}
-          >
-            {t($lang, "settings.shortcutReset")}
-          </button>
-        </div>
-        <div
-          class="divide-y divide-zinc-800/70 overflow-hidden rounded-md border border-zinc-800/90 bg-zinc-900/45"
-        >
-          {#each TERMINAL_SHORTCUT_ACTIONS as action}
-            {@const activeCapture = capturingShortcut === action}
-            {@const binding = inputShortcuts[action]}
-            <div
-              class="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-            >
-              <span class="text-zinc-300">
-                {t($lang, SHORTCUT_LABEL_KEY[action])}
-              </span>
+          <!-- Terminal-scoped customizable shortcuts -->
+          <div class="item-stack">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <p class="item-title">{t($lang, "settings.shortcutsTitle")}</p>
+                <p class="mt-0.5 text-[11px] text-zinc-500">
+                  {t($lang, "settings.shortcutsHint")}
+                </p>
+              </div>
               <button
                 type="button"
-                class="min-w-[140px] rounded border px-2.5 py-1 text-center font-mono text-xs transition-colors outline-none {activeCapture
-                  ? 'border-indigo-500 bg-indigo-950/60 text-indigo-200 ring-1 ring-indigo-500/50'
-                  : binding
-                    ? 'border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-zinc-500'
-                    : 'border-zinc-800 bg-zinc-950/50 text-zinc-500 hover:border-zinc-600'}"
-                onclick={() => {
-                  capturingShortcut = activeCapture ? null : action;
-                }}
-                onkeydown={(e) => handleShortcutKeydown(action, e)}
-                onblur={() => {
-                  if (capturingShortcut === action) capturingShortcut = null;
-                }}
-                title={t($lang, "settings.shortcutCaptureTip")}
+                class="btn-secondary-sm shrink-0"
+                onclick={resetShortcuts}
               >
-                {#if activeCapture}
-                  {t($lang, "settings.shortcutPress")}
-                {:else if binding}
-                  {binding}
-                {:else}
-                  {t($lang, "settings.shortcutUnbound")}
-                {/if}
+                {t($lang, "settings.shortcutReset")}
               </button>
             </div>
-          {/each}
-        </div>
-      </div>
-
-      <!-- SSH keys -->
-      <div class="item-stack">
-        <div class="flex items-center gap-2">
-          <p class="item-title">{t($lang, "settings.keys")}</p>
-          {#if $keys.length > 0}
-            <span
-              class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
+            <div
+              class="divide-y divide-zinc-800/70 overflow-hidden rounded-md border border-zinc-800/90 bg-zinc-900/45"
             >
-              {$keys.length}
-            </span>
-          {/if}
-        </div>
-        {#if $keys.length > 0}
-          <div
-            class="divide-y divide-zinc-800/80 overflow-hidden rounded-md border border-zinc-800/90 bg-zinc-900/45"
-          >
-            {#each $keys as key (key.id)}
-              <div
-                class="flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-zinc-800/40"
-                animate:flip={{ duration: 180, easing: cubicOut }}
-                transition:slide={{ duration: 150, easing: cubicOut }}
-              >
-                <KeyIcon size="14" class="shrink-0 text-zinc-500" />
-                {#if renameKeyId === key.id}
-                  <input
-                    class="input-base min-w-0 flex-1 py-1 font-mono text-xs"
-                    bind:value={renameDraft}
-                    use:enterEscape={{
-                      onEnter: () => submitRename(key),
-                      onEscape: cancelRename,
-                      preventDefault: true,
+              {#each TERMINAL_SHORTCUT_ACTIONS as action}
+                {@const activeCapture = capturingShortcut === action}
+                {@const binding = inputShortcuts[action]}
+                <div
+                  class="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                >
+                  <span class="text-zinc-300">
+                    {t($lang, SHORTCUT_LABEL_KEY[action])}
+                  </span>
+                  <button
+                    type="button"
+                    class="min-w-[140px] rounded border px-2.5 py-1 text-center font-mono text-xs transition-colors outline-none {activeCapture
+                      ? 'border-indigo-500 bg-indigo-950/60 text-indigo-200 ring-1 ring-indigo-500/50'
+                      : binding
+                        ? 'border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-zinc-500'
+                        : 'border-zinc-800 bg-zinc-950/50 text-zinc-500 hover:border-zinc-600'}"
+                    onclick={() => {
+                      capturingShortcut = activeCapture ? null : action;
                     }}
+                    onkeydown={(e) => handleShortcutKeydown(action, e)}
                     onblur={() => {
-                      if (renameKeyId === key.id) submitRename(key);
+                      if (capturingShortcut === action)
+                        capturingShortcut = null;
                     }}
-                  />
-                  <button
-                    class="icon-btn shrink-0"
-                    title={t($lang, "common.ok")}
-                    onmousedown={(e) => e.stopPropagation()}
-                    onclick={() => submitRename(key)}
+                    title={t($lang, "settings.shortcutCaptureTip")}
                   >
-                    <CheckIcon size="14" />
+                    {#if activeCapture}
+                      {t($lang, "settings.shortcutPress")}
+                    {:else if binding}
+                      {binding}
+                    {:else}
+                      {t($lang, "settings.shortcutUnbound")}
+                    {/if}
                   </button>
-                {:else}
-                  <div class="min-w-0 flex-1">
-                    <p class="truncate text-sm text-zinc-200" title={key.name}>
-                      {key.name}
-                    </p>
-                    <p
-                      class="truncate font-mono text-[11px] text-zinc-500"
-                      title={key.fingerprint}
-                    >
-                      {key.fingerprint}
-                    </p>
+                </div>
+              {/each}
+            </div>
+          </div>
+
+          <!-- SSH keys -->
+          <div class="item-stack">
+            <div class="flex items-center gap-2">
+              <p class="item-title">{t($lang, "settings.keys")}</p>
+              {#if $keys.length > 0}
+                <span
+                  class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
+                >
+                  {$keys.length}
+                </span>
+              {/if}
+            </div>
+            {#if $keys.length > 0}
+              <div
+                class="divide-y divide-zinc-800/80 overflow-hidden rounded-md border border-zinc-800/90 bg-zinc-900/45"
+              >
+                {#each $keys as key (key.id)}
+                  <div
+                    class="flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-zinc-800/40"
+                    animate:flip={{ duration: 180, easing: cubicOut }}
+                    transition:slide={{ duration: 150, easing: cubicOut }}
+                  >
+                    <KeyIcon size="14" class="shrink-0 text-zinc-500" />
+                    {#if renameKeyId === key.id}
+                      <input
+                        class="input-base min-w-0 flex-1 py-1 font-mono text-xs"
+                        bind:value={renameDraft}
+                        use:enterEscape={{
+                          onEnter: () => submitRename(key),
+                          onEscape: cancelRename,
+                          preventDefault: true,
+                        }}
+                        onblur={() => {
+                          if (renameKeyId === key.id) submitRename(key);
+                        }}
+                      />
+                      <button
+                        class="icon-btn shrink-0"
+                        title={t($lang, "common.ok")}
+                        onmousedown={(e) => e.stopPropagation()}
+                        onclick={() => submitRename(key)}
+                      >
+                        <CheckIcon size="14" />
+                      </button>
+                    {:else}
+                      <div class="min-w-0 flex-1">
+                        <p
+                          class="truncate text-sm text-zinc-200"
+                          title={key.name}
+                        >
+                          {key.name}
+                        </p>
+                        <p
+                          class="truncate font-mono text-[11px] text-zinc-500"
+                          title={key.fingerprint}
+                        >
+                          {key.fingerprint}
+                        </p>
+                      </div>
+                    {/if}
+                    {#if deleteArmedId === key.id}
+                      <button
+                        class="btn-danger-sm shrink-0"
+                        onclick={() => confirmDelete(key)}
+                      >
+                        {t($lang, "settings.confirmDeleteKey")}
+                      </button>
+                      <button
+                        class="btn-secondary-sm shrink-0"
+                        onclick={() => (deleteArmedId = null)}
+                      >
+                        {t($lang, "common.cancel")}
+                      </button>
+                    {:else if renameKeyId !== key.id}
+                      <button
+                        class="icon-btn shrink-0"
+                        title={t($lang, "settings.renameKey")}
+                        onclick={() => startRename(key)}
+                      >
+                        <EditIcon size="14" />
+                      </button>
+                      <button
+                        class="icon-btn shrink-0 hover:!text-red-400"
+                        title={t($lang, "settings.deleteKey")}
+                        onclick={() => armDelete(key)}
+                      >
+                        <TrashIcon size="14" />
+                      </button>
+                    {/if}
                   </div>
-                {/if}
-                {#if deleteArmedId === key.id}
-                  <button
-                    class="shrink-0 rounded-md border border-red-800/60 bg-red-950/60 px-2 py-1 text-xs font-medium text-red-300 transition-colors hover:bg-red-900/60"
-                    onclick={() => confirmDelete(key)}
-                  >
-                    {t($lang, "settings.confirmDeleteKey")}
-                  </button>
-                  <button
-                    class="shrink-0 rounded-md px-2 py-1 text-xs text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200"
-                    onclick={() => (deleteArmedId = null)}
-                  >
-                    {t($lang, "common.cancel")}
-                  </button>
-                {:else if renameKeyId !== key.id}
-                  <button
-                    class="icon-btn shrink-0"
-                    title={t($lang, "settings.renameKey")}
-                    onclick={() => startRename(key)}
-                  >
-                    <EditIcon size="14" />
-                  </button>
-                  <button
-                    class="icon-btn shrink-0 hover:!text-red-400"
-                    title={t($lang, "settings.deleteKey")}
-                    onclick={() => armDelete(key)}
-                  >
-                    <TrashIcon size="14" />
-                  </button>
-                {/if}
+                {/each}
               </div>
-            {/each}
+            {/if}
+            <div class="flex items-center gap-2">
+              <input
+                class="input-base min-w-0 flex-1 font-mono text-xs"
+                placeholder={t($lang, "settings.newKeyPlaceholder")}
+                bind:value={newKeyName}
+                use:enterEscape={{
+                  onEnter: generateKey,
+                  preventDefault: true,
+                }}
+              />
+              <button
+                class="btn-primary-sm shrink-0"
+                onclick={generateKey}
+                disabled={keysBusy}
+              >
+                <PlusIcon size="13" />
+                <span>{t($lang, "settings.genKey")}</span>
+              </button>
+            </div>
           </div>
         {/if}
-        <div class="flex items-center gap-2">
-          <input
-            class="input-base min-w-0 flex-1 font-mono text-xs"
-            placeholder={t($lang, "settings.newKeyPlaceholder")}
-            bind:value={newKeyName}
-            use:enterEscape={{
-              onEnter: generateKey,
-              preventDefault: true,
-            }}
-          />
-          <button
-            class="btn-primary shrink-0 px-3 py-2 text-xs"
-            onclick={generateKey}
-            disabled={keysBusy}
-          >
-            <PlusIcon size="13" />
-            <span>{t($lang, "settings.genKey")}</span>
-          </button>
-        </div>
-      </div>
-    {/if}
 
-    {#if activeTab === "security"}
-      <!-- Reset access password: full-width single-row layout -->
-      <div class="item-stack">
-        <p class="item-title">{t($lang, "settings.chgPwd")}</p>
-        <form
-          class="flex flex-col gap-2"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void submitPasswordChange();
-          }}
-        >
-          <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <input
-              type="password"
-              class="input-base min-w-0 flex-1 text-xs"
-              placeholder={t($lang, "settings.curPwd")}
-              autocomplete="current-password"
-              bind:value={curPassword}
-              use:enterEscape={{
-                onEnter: submitPasswordChange,
-                preventDefault: true,
+        {#if activeTab === "security"}
+          <!-- Reset access password: full-width single-row layout -->
+          <div class="item-stack">
+            <p class="item-title">{t($lang, "settings.chgPwd")}</p>
+            <form
+              class="flex flex-col gap-2"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void submitPasswordChange();
               }}
-            />
-            <input
-              type="password"
-              class="input-base min-w-0 flex-1 text-xs"
-              placeholder={t($lang, "settings.newPwd")}
-              autocomplete="new-password"
-              bind:value={newPassword}
-              use:enterEscape={{
-                onEnter: submitPasswordChange,
-                preventDefault: true,
-              }}
-            />
-            <input
-              type="password"
-              class="input-base min-w-0 flex-1 text-xs"
-              placeholder={t($lang, "settings.newPwdConfirm")}
-              autocomplete="new-password"
-              bind:value={confirmNewPassword}
-              use:enterEscape={{
-                onEnter: submitPasswordChange,
-                preventDefault: true,
-              }}
-            />
-            <button
-              class="btn-primary shrink-0 px-3.5 py-2 text-xs"
-              type="submit"
-              disabled={changeBusy}
-              title={t($lang, "settings.chgPwd")}
             >
-              {changeBusy
-                ? t($lang, "settings.changing")
-                : t($lang, "settings.changeBtn")}
-            </button>
-          </div>
-          {#if changeError}
-            <p
-              class="text-xs text-red-400"
-              transition:slide={{ duration: 140, easing: cubicOut }}
-            >
-              {changeError}
-            </p>
-          {/if}
-        </form>
-      </div>
-
-      <!-- TOTP 2FA -->
-      <div class="item-stack">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <ShieldIcon size="15" class="text-emerald-400" />
-            <p class="item-title">{t($lang, "settings.totpTitle")}</p>
-          </div>
-          <span
-            class="rounded-full px-2 py-0.5 text-[11px] font-medium {$servers.totpEnabled
-              ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/50'
-              : 'bg-zinc-800 text-zinc-400'}"
-          >
-            {$servers.totpEnabled
-              ? t($lang, "settings.totpEnabled")
-              : t($lang, "settings.totpDisabled")}
-          </span>
-        </div>
-
-        {#if $servers.totpEnabled}
-          <form
-            class="flex flex-col gap-2 sm:flex-row sm:items-center"
-            onsubmit={submitDisableTotp}
-          >
-            <input
-              type="password"
-              class="input-base min-w-0 flex-1 text-xs"
-              autocomplete="current-password"
-              placeholder={t($lang, "settings.totpDisablePwdPh")}
-              bind:value={totpDisablePwd}
-            />
-            <button
-              type="submit"
-              disabled={totpBusy || !totpDisablePwd}
-              class="shrink-0 rounded-md border border-red-800/60 bg-red-950/50 px-3 py-2 text-xs font-medium text-red-300 hover:bg-red-900/60 disabled:opacity-40"
-            >
-              {t($lang, "settings.totpDisableBtn")}
-            </button>
-          </form>
-        {:else if totpSetup}
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-start">
-            <div
-              class="h-36 w-36 shrink-0 overflow-hidden rounded-md bg-white p-1.5"
-            >
-              {@html qrToSvg(totpSetup.otpauthUri)}
-            </div>
-            <div class="flex min-w-0 flex-1 flex-col gap-2 text-xs">
-              <p class="text-zinc-400">{t($lang, "settings.totpScanHint")}</p>
-              <div
-                class="flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5"
-              >
-                <span class="text-zinc-500"
-                  >{t($lang, "settings.totpSecretLabel")}:</span
-                >
-                <code
-                  class="min-w-0 flex-1 truncate font-mono text-emerald-300 select-all"
-                >
-                  {totpSetup.secret}
-                </code>
-                <button
-                  type="button"
-                  class="text-zinc-400 hover:text-zinc-100"
-                  onclick={() => {
-                    void copyText(totpSetup?.secret ?? "").then((ok) =>
-                      makeToast({
-                        kind: ok ? "success" : "error",
-                        message: ok
-                          ? t($lang, "common.copied")
-                          : t($lang, "common.copyFailed"),
-                      }),
-                    );
+              <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <input
+                  type="password"
+                  class="input-base min-w-0 flex-1 text-xs"
+                  placeholder={t($lang, "settings.curPwd")}
+                  autocomplete="current-password"
+                  bind:value={curPassword}
+                  use:enterEscape={{
+                    onEnter: submitPasswordChange,
+                    preventDefault: true,
                   }}
+                />
+                <input
+                  type="password"
+                  class="input-base min-w-0 flex-1 text-xs"
+                  placeholder={t($lang, "settings.newPwd")}
+                  autocomplete="new-password"
+                  bind:value={newPassword}
+                  use:enterEscape={{
+                    onEnter: submitPasswordChange,
+                    preventDefault: true,
+                  }}
+                />
+                <input
+                  type="password"
+                  class="input-base min-w-0 flex-1 text-xs"
+                  placeholder={t($lang, "settings.newPwdConfirm")}
+                  autocomplete="new-password"
+                  bind:value={confirmNewPassword}
+                  use:enterEscape={{
+                    onEnter: submitPasswordChange,
+                    preventDefault: true,
+                  }}
+                />
+                <button
+                  class="btn-primary-sm shrink-0"
+                  type="submit"
+                  disabled={changeBusy}
+                  title={t($lang, "settings.chgPwd")}
                 >
-                  <CopyIcon size="13" />
+                  {changeBusy
+                    ? t($lang, "settings.changing")
+                    : t($lang, "settings.changeBtn")}
                 </button>
               </div>
-              <form class="flex items-center gap-2" onsubmit={submitEnableTotp}>
+              {#if changeError}
+                <p
+                  class="text-xs text-red-400"
+                  transition:slide={{ duration: 140, easing: cubicOut }}
+                >
+                  {changeError}
+                </p>
+              {/if}
+            </form>
+          </div>
+
+          <!-- TOTP 2FA -->
+          <div class="item-stack">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <ShieldIcon size="15" class="text-emerald-400" />
+                <p class="item-title">{t($lang, "settings.totpTitle")}</p>
+              </div>
+              <span
+                class="rounded-full px-2 py-0.5 text-[11px] font-medium {$servers.totpEnabled
+                  ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/50'
+                  : 'bg-zinc-800 text-zinc-400'}"
+              >
+                {$servers.totpEnabled
+                  ? t($lang, "settings.totpEnabled")
+                  : t($lang, "settings.totpDisabled")}
+              </span>
+            </div>
+
+            {#if $servers.totpEnabled}
+              <form
+                class="flex flex-col gap-2 sm:flex-row sm:items-center"
+                onsubmit={submitDisableTotp}
+              >
                 <input
-                  type="text"
-                  inputmode="numeric"
-                  maxlength="8"
-                  autocomplete="one-time-code"
-                  class="input-base w-36 font-mono text-xs tracking-widest"
-                  placeholder={t($lang, "settings.totpCodePh")}
-                  bind:value={totpVerifyCode}
+                  type="password"
+                  class="input-base min-w-0 flex-1 text-xs"
+                  autocomplete="current-password"
+                  placeholder={t($lang, "settings.totpDisablePwdPh")}
+                  bind:value={totpDisablePwd}
                 />
                 <button
                   type="submit"
-                  disabled={totpBusy || totpVerifyCode.trim().length < 6}
-                  class="btn-primary px-3 py-1.5 text-xs"
+                  disabled={totpBusy || !totpDisablePwd}
+                  class="btn-danger-sm shrink-0"
                 >
-                  {t($lang, "settings.totpEnableBtn")}
+                  {t($lang, "settings.totpDisableBtn")}
                 </button>
+              </form>
+            {:else if totpSetup}
+              <div class="flex flex-col gap-3 sm:flex-row sm:items-start">
+                <div
+                  class="h-36 w-36 shrink-0 overflow-hidden rounded-md bg-white p-1.5"
+                >
+                  {@html qrToSvg(totpSetup.otpauthUri)}
+                </div>
+                <div class="flex min-w-0 flex-1 flex-col gap-2 text-xs">
+                  <p class="text-zinc-400">
+                    {t($lang, "settings.totpScanHint")}
+                  </p>
+                  <div
+                    class="flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5"
+                  >
+                    <span class="text-zinc-500"
+                      >{t($lang, "settings.totpSecretLabel")}:</span
+                    >
+                    <code
+                      class="min-w-0 flex-1 truncate font-mono text-emerald-300 select-all"
+                    >
+                      {totpSetup.secret}
+                    </code>
+                    <button
+                      type="button"
+                      class="text-zinc-400 hover:text-zinc-100"
+                      onclick={() => {
+                        void copyText(totpSetup?.secret ?? "").then((ok) =>
+                          makeToast({
+                            kind: ok ? "success" : "error",
+                            message: ok
+                              ? t($lang, "common.copied")
+                              : t($lang, "common.copyFailed"),
+                          }),
+                        );
+                      }}
+                    >
+                      <CopyIcon size="13" />
+                    </button>
+                  </div>
+                  <form
+                    class="flex items-center gap-2"
+                    onsubmit={submitEnableTotp}
+                  >
+                    <input
+                      type="text"
+                      inputmode="numeric"
+                      maxlength="8"
+                      autocomplete="one-time-code"
+                      class="input-base w-36 font-mono text-xs tracking-widest"
+                      placeholder={t($lang, "settings.totpCodePh")}
+                      bind:value={totpVerifyCode}
+                    />
+                    <button
+                      type="submit"
+                      disabled={totpBusy || totpVerifyCode.trim().length < 6}
+                      class="btn-primary-sm"
+                    >
+                      {t($lang, "settings.totpEnableBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary-sm"
+                      onclick={() => (totpSetup = null)}
+                    >
+                      {t($lang, "common.cancel")}
+                    </button>
+                  </form>
+                </div>
+              </div>
+            {:else}
+              <div>
                 <button
                   type="button"
-                  class="rounded-md bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700"
-                  onclick={() => (totpSetup = null)}
+                  disabled={totpBusy}
+                  class="btn-primary-sm"
+                  onclick={startTotpSetup}
                 >
-                  {t($lang, "common.cancel")}
+                  {t($lang, "settings.totpSetupBtn")}
+                </button>
+              </div>
+            {/if}
+          </div>
+
+          <!-- High-risk command guard -->
+          <div class="item-stack">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="item-title">{t($lang, "settings.dangerTitle")}</p>
+              <div class="flex items-center gap-3 text-xs text-zinc-300">
+                <label class="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    class="h-3.5 w-3.5 accent-indigo-500"
+                    bind:checked={guardEnabled}
+                  />
+                  <span>{t($lang, "settings.dangerEnable")}</span>
+                </label>
+                <label class="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    class="h-3.5 w-3.5 accent-indigo-500"
+                    bind:checked={guardProdOnly}
+                    disabled={!guardEnabled}
+                  />
+                  <span>{t($lang, "settings.dangerProdOnly")}</span>
+                </label>
+              </div>
+            </div>
+            <label class="flex flex-col gap-1 text-xs text-zinc-400">
+              <span>{t($lang, "settings.dangerPatternsLabel")}</span>
+              <textarea
+                rows="5"
+                class="input-base font-mono text-xs leading-5"
+                bind:value={guardPatternsText}
+              ></textarea>
+            </label>
+            <div class="flex items-center justify-between">
+              <button
+                type="button"
+                class="btn-secondary-sm"
+                onclick={() =>
+                  (guardPatternsText = defaultDangerPatterns().join("\n"))}
+              >
+                {t($lang, "settings.dangerResetDefaults")}
+              </button>
+              <button
+                type="button"
+                disabled={guardBusy}
+                class="btn-primary-sm"
+                onclick={saveDangerGuard}
+              >
+                {t($lang, "common.save")}
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if activeTab === "governance"}
+          <!-- Active login & terminal sessions -->
+          <div class="item-stack">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <UsersIcon size="15" class="text-sky-400" />
+                <p class="item-title">{t($lang, "settings.sessionsTitle")}</p>
+              </div>
+              <button
+                type="button"
+                disabled={sessionsLoading}
+                class="icon-btn"
+                onclick={refreshGovernance}
+                title={t($lang, "ops.healthRefresh")}
+              >
+                <RefreshCwIcon
+                  size="13"
+                  class={sessionsLoading ? "animate-spin" : ""}
+                />
+              </button>
+            </div>
+
+            <div class="space-y-2 text-xs">
+              <p class="font-medium text-zinc-400">
+                {t($lang, "settings.authSessions")}
+              </p>
+              {#if !sessionsData || sessionsData.authSessions.length === 0}
+                <p class="text-zinc-500">{t($lang, "settings.noSessions")}</p>
+              {:else}
+                <div
+                  class="divide-y divide-zinc-800/70 rounded-md border border-zinc-800 bg-zinc-950/50"
+                >
+                  {#each sessionsData.authSessions as sess (sess.id)}
+                    <div
+                      class="flex items-center justify-between gap-2 px-3 py-2"
+                    >
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-1.5">
+                          <span class="font-mono text-zinc-200"
+                            >{sess.ip || "-"}</span
+                          >
+                          {#if sess.current}
+                            <span
+                              class="rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300"
+                            >
+                              {t($lang, "settings.currentSessionBadge")}
+                            </span>
+                          {/if}
+                          <span class="text-[11px] text-zinc-500">
+                            {formatDateTime(sess.createdAt)}
+                          </span>
+                        </div>
+                        <p
+                          class="truncate text-[11px] text-zinc-500"
+                          title={sess.userAgent}
+                        >
+                          {sess.userAgent || "-"}
+                        </p>
+                      </div>
+                      {#if !sess.current}
+                        <button
+                          type="button"
+                          class="btn-danger-sm shrink-0"
+                          onclick={() => handleRevokeAuth(sess.id)}
+                        >
+                          {t($lang, "settings.revokeSession")}
+                        </button>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+
+              <p class="pt-1 font-medium text-zinc-400">
+                {t($lang, "settings.termSessions")}
+              </p>
+              {#if !sessionsData || sessionsData.terminalSessions.length === 0}
+                <p class="text-zinc-500">{t($lang, "settings.noSessions")}</p>
+              {:else}
+                <div
+                  class="divide-y divide-zinc-800/70 rounded-md border border-zinc-800 bg-zinc-950/50"
+                >
+                  {#each sessionsData.terminalSessions as ts (ts.name)}
+                    <div
+                      class="flex items-center justify-between gap-2 px-3 py-2"
+                    >
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-2">
+                          <span class="font-mono text-zinc-200">{ts.name}</span>
+                          <span
+                            class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400"
+                          >
+                            {ts.clients} WS · {ts.shells.length} shells
+                          </span>
+                        </div>
+                        <p class="truncate text-[11px] text-zinc-500">
+                          {ts.shells.map((s) => s.target).join(", ") || "-"}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn-danger-sm shrink-0"
+                        onclick={() => handleKillTerm(ts.name)}
+                      >
+                        {t($lang, "settings.killTermSession")}
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          </div>
+
+          <!-- Operation audit log -->
+          <div class="item-stack">
+            <div class="flex flex-wrap items-center gap-2">
+              <p class="item-title flex-1">{t($lang, "settings.auditTitle")}</p>
+              <input
+                type="text"
+                class="input-base w-44 py-1 text-xs"
+                placeholder={t($lang, "settings.auditFilterPh")}
+                bind:value={auditFilter}
+              />
+              <a
+                href={auditDownloadUrl()}
+                download="sshweb-audit.jsonl"
+                class="btn-secondary-sm shrink-0"
+              >
+                <DownloadIcon size="12" />
+                <span>{t($lang, "settings.auditDownload")}</span>
+              </a>
+            </div>
+
+            <div
+              class="max-h-60 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/60"
+            >
+              {#if auditLoading && auditEntries.length === 0}
+                <p class="py-6 text-center text-xs text-zinc-500">
+                  {t($lang, "common.loading")}
+                </p>
+              {:else if filteredAudit.length === 0}
+                <p class="py-6 text-center text-xs text-zinc-500">
+                  {t($lang, "settings.auditEmpty")}
+                </p>
+              {:else}
+                <div class="divide-y divide-zinc-800/60 text-[11px]">
+                  {#each filteredAudit as entry (entry.id)}
+                    <div class="flex items-start gap-2 px-3 py-1.5">
+                      <span
+                        class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full {entry.ok
+                          ? 'bg-emerald-400'
+                          : 'bg-red-400'}"
+                      ></span>
+                      <div class="min-w-0 flex-1">
+                        <div
+                          class="flex flex-wrap items-center gap-1.5 font-mono"
+                        >
+                          <span class="text-indigo-300">{entry.action}</span>
+                          {#if entry.target}
+                            <span class="truncate text-zinc-300"
+                              >{entry.target}</span
+                            >
+                          {/if}
+                          <span class="ml-auto text-[10px] text-zinc-500">
+                            {entry.ip ? `${entry.ip} · ` : ""}{formatDateTime(
+                              entry.time,
+                            )}
+                          </span>
+                        </div>
+                        {#if entry.detail}
+                          <p
+                            class="truncate text-zinc-400"
+                            title={entry.detail}
+                          >
+                            {entry.detail}
+                          </p>
+                        {/if}
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
+        {#if activeTab === "maintenance"}
+          <!-- Web encrypted config backup export / import -->
+          <div class="item-stack">
+            <p class="item-title">{t($lang, "settings.backupTitle")}</p>
+            <form
+              class="flex flex-col gap-2 sm:flex-row sm:items-center"
+              onsubmit={submitExportBackup}
+            >
+              <input
+                type="password"
+                class="input-base min-w-0 flex-1 text-xs"
+                autocomplete="current-password"
+                placeholder={t($lang, "settings.backupExportHint")}
+                bind:value={exportPwd}
+              />
+              <button
+                type="submit"
+                disabled={exportBusy || !exportPwd}
+                class="btn-primary-sm shrink-0"
+              >
+                <DownloadIcon size="13" />
+                <span>{t($lang, "settings.backupExportBtn")}</span>
+              </button>
+            </form>
+
+            <div class="border-t border-zinc-800/80 pt-2.5">
+              <p class="mb-2 text-xs text-zinc-400">
+                {t($lang, "settings.backupImportHint")}
+              </p>
+              <input
+                bind:this={importFileInput}
+                type="file"
+                accept=".enc,.json"
+                class="hidden"
+                onchange={(e) => {
+                  const f = e.currentTarget.files?.[0] ?? null;
+                  e.currentTarget.value = "";
+                  importFile = f;
+                }}
+              />
+              <form
+                class="flex flex-col gap-2 sm:flex-row sm:items-center"
+                onsubmit={submitImportBackup}
+              >
+                <button
+                  type="button"
+                  class="btn-secondary-sm shrink-0"
+                  onclick={() => importFileInput?.click()}
+                >
+                  {importFile
+                    ? importFile.name
+                    : t($lang, "settings.backupPickFile")}
+                </button>
+                <input
+                  type="password"
+                  class="input-base min-w-0 flex-1 text-xs"
+                  autocomplete="off"
+                  placeholder={t($lang, "settings.backupPwdPh")}
+                  bind:value={importPwd}
+                />
+                <button
+                  type="submit"
+                  disabled={importBusy || !importFile || !importPwd}
+                  class="btn-primary-sm shrink-0"
+                >
+                  <UploadIcon size="13" />
+                  <span>{t($lang, "settings.backupImportBtn")}</span>
                 </button>
               </form>
             </div>
           </div>
-        {:else}
-          <div>
-            <button
-              type="button"
-              disabled={totpBusy}
-              class="btn-primary px-3 py-1.5 text-xs"
-              onclick={startTotpSetup}
-            >
-              {t($lang, "settings.totpSetupBtn")}
-            </button>
-          </div>
-        {/if}
-      </div>
 
-      <!-- High-risk command guard -->
-      <div class="item-stack">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <p class="item-title">{t($lang, "settings.dangerTitle")}</p>
-          <div class="flex items-center gap-3 text-xs text-zinc-300">
-            <label class="inline-flex cursor-pointer items-center gap-1.5">
-              <input
-                type="checkbox"
-                class="h-3.5 w-3.5 accent-indigo-500"
-                bind:checked={guardEnabled}
-              />
-              <span>{t($lang, "settings.dangerEnable")}</span>
-            </label>
-            <label class="inline-flex cursor-pointer items-center gap-1.5">
-              <input
-                type="checkbox"
-                class="h-3.5 w-3.5 accent-indigo-500"
-                bind:checked={guardProdOnly}
-                disabled={!guardEnabled}
-              />
-              <span>{t($lang, "settings.dangerProdOnly")}</span>
-            </label>
-          </div>
-        </div>
-        <label class="flex flex-col gap-1 text-xs text-zinc-400">
-          <span>{t($lang, "settings.dangerPatternsLabel")}</span>
-          <textarea
-            rows="5"
-            class="input-base font-mono text-xs leading-5"
-            bind:value={guardPatternsText}
-          ></textarea>
-        </label>
-        <div class="flex items-center justify-between">
-          <button
-            type="button"
-            class="rounded-md bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700"
-            onclick={() =>
-              (guardPatternsText = defaultDangerPatterns().join("\n"))}
-          >
-            {t($lang, "settings.dangerResetDefaults")}
-          </button>
-          <button
-            type="button"
-            disabled={guardBusy}
-            class="btn-primary px-3 py-1.5 text-xs"
-            onclick={saveDangerGuard}
-          >
-            {t($lang, "common.save")}
-          </button>
-        </div>
-      </div>
-    {/if}
-
-    {#if activeTab === "governance"}
-      <!-- Active login & terminal sessions -->
-      <div class="item-stack">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <UsersIcon size="15" class="text-sky-400" />
-            <p class="item-title">{t($lang, "settings.sessionsTitle")}</p>
-          </div>
-          <button
-            type="button"
-            disabled={sessionsLoading}
-            class="icon-btn"
-            onclick={refreshGovernance}
-            title={t($lang, "ops.healthRefresh")}
-          >
-            <RefreshCwIcon
-              size="13"
-              class={sessionsLoading ? "animate-spin" : ""}
-            />
-          </button>
-        </div>
-
-        <div class="space-y-2 text-xs">
-          <p class="font-medium text-zinc-400">
-            {t($lang, "settings.authSessions")}
-          </p>
-          {#if !sessionsData || sessionsData.authSessions.length === 0}
-            <p class="text-zinc-500">{t($lang, "settings.noSessions")}</p>
-          {:else}
-            <div
-              class="divide-y divide-zinc-800/70 rounded-md border border-zinc-800 bg-zinc-950/50"
-            >
-              {#each sessionsData.authSessions as sess (sess.id)}
-                <div class="flex items-center justify-between gap-2 px-3 py-2">
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center gap-1.5">
-                      <span class="font-mono text-zinc-200"
-                        >{sess.ip || "-"}</span
-                      >
-                      {#if sess.current}
-                        <span
-                          class="rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300"
-                        >
-                          {t($lang, "settings.currentSessionBadge")}
-                        </span>
-                      {/if}
-                      <span class="text-[11px] text-zinc-500">
-                        {formatDateTime(sess.createdAt)}
-                      </span>
-                    </div>
-                    <p
-                      class="truncate text-[11px] text-zinc-500"
-                      title={sess.userAgent}
-                    >
-                      {sess.userAgent || "-"}
-                    </p>
-                  </div>
-                  {#if !sess.current}
-                    <button
-                      type="button"
-                      class="shrink-0 rounded border border-red-800/60 bg-red-950/40 px-2 py-1 text-[11px] text-red-300 hover:bg-red-900/60"
-                      onclick={() => handleRevokeAuth(sess.id)}
-                    >
-                      {t($lang, "settings.revokeSession")}
-                    </button>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          {/if}
-
-          <p class="pt-1 font-medium text-zinc-400">
-            {t($lang, "settings.termSessions")}
-          </p>
-          {#if !sessionsData || sessionsData.terminalSessions.length === 0}
-            <p class="text-zinc-500">{t($lang, "settings.noSessions")}</p>
-          {:else}
-            <div
-              class="divide-y divide-zinc-800/70 rounded-md border border-zinc-800 bg-zinc-950/50"
-            >
-              {#each sessionsData.terminalSessions as ts (ts.name)}
-                <div class="flex items-center justify-between gap-2 px-3 py-2">
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center gap-2">
-                      <span class="font-mono text-zinc-200">{ts.name}</span>
-                      <span
-                        class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400"
-                      >
-                        {ts.clients} WS · {ts.shells.length} shells
-                      </span>
-                    </div>
-                    <p class="truncate text-[11px] text-zinc-500">
-                      {ts.shells.map((s) => s.target).join(", ") || "-"}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    class="shrink-0 rounded border border-red-800/60 bg-red-950/40 px-2 py-1 text-[11px] text-red-300 hover:bg-red-900/60"
-                    onclick={() => handleKillTerm(ts.name)}
-                  >
-                    {t($lang, "settings.killTermSession")}
-                  </button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      </div>
-
-      <!-- Operation audit log -->
-      <div class="item-stack">
-        <div class="flex flex-wrap items-center gap-2">
-          <p class="item-title flex-1">{t($lang, "settings.auditTitle")}</p>
-          <input
-            type="text"
-            class="input-base w-44 py-1 text-xs"
-            placeholder={t($lang, "settings.auditFilterPh")}
-            bind:value={auditFilter}
-          />
-          <a
-            href={auditDownloadUrl()}
-            download="sshweb-audit.jsonl"
-            class="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
-          >
-            <DownloadIcon size="12" />
-            <span>{t($lang, "settings.auditDownload")}</span>
-          </a>
-        </div>
-
-        <div
-          class="slim-scroll max-h-60 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/60"
-        >
-          {#if auditLoading && auditEntries.length === 0}
-            <p class="py-6 text-center text-xs text-zinc-500">
-              {t($lang, "common.loading")}
-            </p>
-          {:else if filteredAudit.length === 0}
-            <p class="py-6 text-center text-xs text-zinc-500">
-              {t($lang, "settings.auditEmpty")}
-            </p>
-          {:else}
-            <div class="divide-y divide-zinc-800/60 text-[11px]">
-              {#each filteredAudit as entry (entry.id)}
-                <div class="flex items-start gap-2 px-3 py-1.5">
-                  <span
-                    class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full {entry.ok
-                      ? 'bg-emerald-400'
-                      : 'bg-red-400'}"
-                  ></span>
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-1.5 font-mono">
-                      <span class="text-indigo-300">{entry.action}</span>
-                      {#if entry.target}
-                        <span class="truncate text-zinc-300"
-                          >{entry.target}</span
-                        >
-                      {/if}
-                      <span class="ml-auto text-[10px] text-zinc-500">
-                        {entry.ip ? `${entry.ip} · ` : ""}{formatDateTime(
-                          entry.time,
-                        )}
-                      </span>
-                    </div>
-                    {#if entry.detail}
-                      <p class="truncate text-zinc-400" title={entry.detail}>
-                        {entry.detail}
-                      </p>
-                    {/if}
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      </div>
-    {/if}
-
-    {#if activeTab === "maintenance"}
-      <!-- Web encrypted config backup export / import -->
-      <div class="item-stack">
-        <p class="item-title">{t($lang, "settings.backupTitle")}</p>
-        <form
-          class="flex flex-col gap-2 sm:flex-row sm:items-center"
-          onsubmit={submitExportBackup}
-        >
-          <input
-            type="password"
-            class="input-base min-w-0 flex-1 text-xs"
-            autocomplete="current-password"
-            placeholder={t($lang, "settings.backupExportHint")}
-            bind:value={exportPwd}
-          />
-          <button
-            type="submit"
-            disabled={exportBusy || !exportPwd}
-            class="btn-primary shrink-0 px-3 py-2 text-xs"
-          >
-            <DownloadIcon size="13" />
-            <span>{t($lang, "settings.backupExportBtn")}</span>
-          </button>
-        </form>
-
-        <div class="border-t border-zinc-800/80 pt-2.5">
-          <p class="mb-2 text-xs text-zinc-400">
-            {t($lang, "settings.backupImportHint")}
-          </p>
-          <input
-            bind:this={importFileInput}
-            type="file"
-            accept=".enc,.json"
-            class="hidden"
-            onchange={(e) => {
-              const f = e.currentTarget.files?.[0] ?? null;
-              e.currentTarget.value = "";
-              importFile = f;
-            }}
-          />
-          <form
-            class="flex flex-col gap-2 sm:flex-row sm:items-center"
-            onsubmit={submitImportBackup}
-          >
-            <button
-              type="button"
-              class="shrink-0 rounded-md border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-700"
-              onclick={() => importFileInput?.click()}
-            >
-              {importFile
-                ? importFile.name
-                : t($lang, "settings.backupPickFile")}
-            </button>
-            <input
-              type="password"
-              class="input-base min-w-0 flex-1 text-xs"
-              autocomplete="off"
-              placeholder={t($lang, "settings.backupPwdPh")}
-              bind:value={importPwd}
-            />
-            <button
-              type="submit"
-              disabled={importBusy || !importFile || !importPwd}
-              class="btn-primary shrink-0 px-3 py-2 text-xs"
-            >
-              <UploadIcon size="13" />
-              <span>{t($lang, "settings.backupImportBtn")}</span>
-            </button>
-          </form>
-        </div>
-      </div>
-
-      <!-- Online binary upgrade -->
-      <div class="item-stack">
-        <div class="flex flex-wrap items-center gap-2">
-          <p class="item-title">{t($lang, "settings.upgrade")}</p>
-          <span
-            class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
-          >
-            v{upgradeInfo?.version ?? __APP_VERSION__}{upgradeInfo?.arch
-              ? ` · ${upgradeInfo.arch}`
-              : ""}
-          </span>
-        </div>
-
-        <input
-          bind:this={upgradeFileInput}
-          type="file"
-          class="hidden"
-          onchange={handleUpgradeFileChange}
-        />
-
-        {#if upgradeInfo && !upgradeInfo.canUpgrade}
-          <p
-            class="rounded-md border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-300"
-          >
-            {upgradeInfo.reason}
-          </p>
-        {:else}
-          <div
-            class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div
-              class="min-w-0 flex-1 truncate rounded-md border border-zinc-800/90 bg-zinc-900/45 px-3 py-2 font-mono text-xs text-zinc-300"
-              title={upgradeFile ? upgradeFile.name : undefined}
-            >
-              {#if upgradeFile}
-                <span>{upgradeFile.name}</span>
-                <span class="ml-2 text-zinc-500">
-                  ({formatSize(upgradeFile.size)})
-                </span>
-              {:else}
-                <span class="text-zinc-500">
-                  {t($lang, "settings.upgradeEmpty")}
-                </span>
-              {/if}
-            </div>
-            <div class="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                class="rounded-md border border-zinc-700/80 bg-zinc-800/70 px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700/80 disabled:cursor-not-allowed disabled:opacity-50"
-                onclick={pickUpgradeFile}
-                disabled={upgradeBusy}
+          <!-- Online binary upgrade -->
+          <div class="item-stack">
+            <div class="flex flex-wrap items-center gap-2">
+              <p class="item-title">{t($lang, "settings.upgrade")}</p>
+              <span
+                class="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-400"
               >
-                {upgradeFile
-                  ? t($lang, "settings.upgradeChange")
-                  : t($lang, "settings.upgradePick")}
-              </button>
-              <button
-                type="button"
-                class="btn-primary shrink-0 px-3 py-2 text-xs"
-                onclick={requestUpgradeConfirm}
-                disabled={!upgradeFile || upgradeBusy}
-              >
-                <UploadIcon size="13" />
-                <span>{t($lang, "settings.upgradeStart")}</span>
-              </button>
-            </div>
-          </div>
-        {/if}
-
-        {#if upgradeStage === "uploading" || upgradeStage === "verifying" || upgradeStage === "restarting" || upgradeStage === "done"}
-          <div
-            class="flex flex-col gap-1.5 rounded-md border border-zinc-800/90 bg-zinc-900/60 px-3 py-2.5 text-xs"
-            transition:slide={{ duration: 140, easing: cubicOut }}
-          >
-            <div class="flex items-center gap-2 text-zinc-200">
-              <RefreshCwIcon
-                size="13"
-                class="shrink-0 text-indigo-400 {upgradeStage === 'done'
-                  ? ''
-                  : 'animate-spin'}"
-              />
-              <span>
-                {#if upgradeStage === "uploading"}
-                  {t($lang, "settings.upgradeUploading", {
-                    percent: upgradePercent,
-                  })}
-                {:else if upgradeStage === "verifying"}
-                  {t($lang, "settings.upgradeVerifying")}
-                {:else if upgradeStage === "restarting"}
-                  {t($lang, "settings.upgradeRestarting", {
-                    old: upgradeVersions?.oldVersion ?? __APP_VERSION__,
-                    new: upgradeVersions?.newVersion ?? "",
-                  })}
-                {:else}
-                  {t($lang, "settings.upgradeDone", {
-                    old: upgradeVersions?.oldVersion ?? __APP_VERSION__,
-                    new: upgradeVersions?.newVersion ?? "",
-                  })}
-                {/if}
+                v{upgradeInfo?.version ?? __APP_VERSION__}{upgradeInfo?.arch
+                  ? ` · ${upgradeInfo.arch}`
+                  : ""}
               </span>
             </div>
-            {#if upgradeStage === "uploading"}
+
+            <input
+              bind:this={upgradeFileInput}
+              type="file"
+              class="hidden"
+              onchange={handleUpgradeFileChange}
+            />
+
+            {#if upgradeInfo && !upgradeInfo.canUpgrade}
+              <p
+                class="rounded-md border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-300"
+              >
+                {upgradeInfo.reason}
+              </p>
+            {:else}
               <div
-                class="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800"
+                class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
               >
                 <div
-                  class="h-full bg-indigo-500 transition-[width] duration-150"
-                  style="width: {upgradePercent}%"
-                ></div>
+                  class="min-w-0 flex-1 truncate rounded-md border border-zinc-800/90 bg-zinc-900/45 px-3 py-2 font-mono text-xs text-zinc-300"
+                  title={upgradeFile ? upgradeFile.name : undefined}
+                >
+                  {#if upgradeFile}
+                    <span>{upgradeFile.name}</span>
+                    <span class="ml-2 text-zinc-500">
+                      ({formatSize(upgradeFile.size)})
+                    </span>
+                  {:else}
+                    <span class="text-zinc-500">
+                      {t($lang, "settings.upgradeEmpty")}
+                    </span>
+                  {/if}
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    class="btn-secondary-sm shrink-0"
+                    onclick={pickUpgradeFile}
+                    disabled={upgradeBusy}
+                  >
+                    {upgradeFile
+                      ? t($lang, "settings.upgradeChange")
+                      : t($lang, "settings.upgradePick")}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-primary-sm shrink-0"
+                    onclick={requestUpgradeConfirm}
+                    disabled={!upgradeFile || upgradeBusy}
+                  >
+                    <UploadIcon size="13" />
+                    <span>{t($lang, "settings.upgradeStart")}</span>
+                  </button>
+                </div>
               </div>
             {/if}
-          </div>
-        {:else if upgradeStage === "timeout"}
-          <div
-            class="flex items-center justify-between gap-3 rounded-md border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-300"
-            transition:slide={{ duration: 140, easing: cubicOut }}
-          >
-            <span>{t($lang, "settings.upgradeTimeout")}</span>
-            <button
-              type="button"
-              class="shrink-0 rounded-md border border-amber-700/60 bg-amber-900/40 px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-800/60"
-              onclick={() => window.location.reload()}
-            >
-              {t($lang, "settings.upgradeReload")}
-            </button>
-          </div>
-        {/if}
 
-        {#if upgradeError}
-          <p
-            class="text-xs text-red-400"
-            transition:slide={{ duration: 140, easing: cubicOut }}
-          >
-            {upgradeError}
-          </p>
+            {#if upgradeStage === "uploading" || upgradeStage === "verifying" || upgradeStage === "restarting" || upgradeStage === "done"}
+              <div
+                class="flex flex-col gap-1.5 rounded-md border border-zinc-800/90 bg-zinc-900/60 px-3 py-2.5 text-xs"
+                transition:slide={{ duration: 140, easing: cubicOut }}
+              >
+                <div class="flex items-center gap-2 text-zinc-200">
+                  <RefreshCwIcon
+                    size="13"
+                    class="shrink-0 text-indigo-400 {upgradeStage === 'done'
+                      ? ''
+                      : 'animate-spin'}"
+                  />
+                  <span>
+                    {#if upgradeStage === "uploading"}
+                      {t($lang, "settings.upgradeUploading", {
+                        percent: upgradePercent,
+                      })}
+                    {:else if upgradeStage === "verifying"}
+                      {t($lang, "settings.upgradeVerifying")}
+                    {:else if upgradeStage === "restarting"}
+                      {t($lang, "settings.upgradeRestarting", {
+                        old: upgradeVersions?.oldVersion ?? __APP_VERSION__,
+                        new: upgradeVersions?.newVersion ?? "",
+                      })}
+                    {:else}
+                      {t($lang, "settings.upgradeDone", {
+                        old: upgradeVersions?.oldVersion ?? __APP_VERSION__,
+                        new: upgradeVersions?.newVersion ?? "",
+                      })}
+                    {/if}
+                  </span>
+                </div>
+                {#if upgradeStage === "uploading"}
+                  <div
+                    class="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800"
+                  >
+                    <div
+                      class="h-full bg-indigo-500 transition-[width] duration-150"
+                      style="width: {upgradePercent}%"
+                    ></div>
+                  </div>
+                {/if}
+              </div>
+            {:else if upgradeStage === "timeout"}
+              <div
+                class="flex items-center justify-between gap-3 rounded-md border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-300"
+                transition:slide={{ duration: 140, easing: cubicOut }}
+              >
+                <span>{t($lang, "settings.upgradeTimeout")}</span>
+                <button
+                  type="button"
+                  class="shrink-0 rounded-md border border-amber-700/60 bg-amber-900/40 px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-800/60"
+                  onclick={() => window.location.reload()}
+                >
+                  {t($lang, "settings.upgradeReload")}
+                </button>
+              </div>
+            {/if}
+
+            {#if upgradeError}
+              <p
+                class="text-xs text-red-400"
+                transition:slide={{ duration: 140, easing: cubicOut }}
+              >
+                {upgradeError}
+              </p>
+            {/if}
+          </div>
         {/if}
       </div>
-    {/if}
+    {/key}
   </div>
 
-  <p class="mt-4 text-right text-xs text-zinc-500">
+  <p
+    class="mt-3 shrink-0 border-t border-zinc-800/70 pt-2 text-right text-xs text-zinc-500"
+  >
     <a
       target="_blank"
       rel="noreferrer"

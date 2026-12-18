@@ -48,7 +48,23 @@
   }: Props = $props();
 
   type MonitorTab = "overview" | "processes" | "health";
+  const MONITOR_TABS: readonly MonitorTab[] = [
+    "overview",
+    "processes",
+    "health",
+  ];
   let activeTab = $state<MonitorTab>("overview");
+  let tabDirection = $state<1 | -1>(1);
+
+  function switchMonitorTab(next: MonitorTab) {
+    if (next === activeTab) return;
+    tabDirection =
+      MONITOR_TABS.indexOf(next) >= MONITOR_TABS.indexOf(activeTab) ? 1 : -1;
+    activeTab = next;
+    if (next === "health" && !healthLoaded && !healthLoading) {
+      void loadHealth();
+    }
+  }
 
   // ---- Host detail (Overview + Processes) --------------------------------
   let detail = $state<HostDetail | null>(null);
@@ -219,22 +235,22 @@
         {#if activeTab !== "health"}
           <button
             type="button"
-            class="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs transition-colors {autoRefresh
-              ? 'border-emerald-600/60 bg-emerald-950/50 text-emerald-300'
-              : 'border-zinc-700 bg-zinc-800 text-zinc-300 hover:bg-zinc-700'}"
+            class={autoRefresh
+              ? "btn-primary-sm !bg-emerald-700 hover:!bg-emerald-600"
+              : "btn-secondary-sm"}
             onclick={() => (autoRefresh = !autoRefresh)}
           >
             {#if autoRefresh}
-              <PauseIcon size="11" />
+              <PauseIcon size="12" />
             {:else}
-              <PlayIcon size="11" />
+              <PlayIcon size="12" />
             {/if}
             <span>{t($lang, "monitor.autoRefresh")}</span>
           </button>
           <button
             type="button"
             disabled={detailLoading}
-            class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+            class="btn-secondary-sm"
             onclick={() => void loadDetail()}
           >
             <RefreshCwIcon
@@ -247,7 +263,7 @@
           <button
             type="button"
             disabled={healthLoading}
-            class="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+            class="btn-secondary-sm"
             onclick={() => void loadHealth()}
           >
             <RefreshCwIcon
@@ -259,496 +275,523 @@
         {/if}
         <button
           type="button"
-          class="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+          class="icon-btn"
           onclick={onClose}
           title={t($lang, "common.close")}
         >
-          <XIcon size="15" />
+          <XIcon size="16" />
         </button>
       </div>
     </div>
 
     <!-- Tabs -->
-    <div
-      class="flex items-center gap-1 border-b border-zinc-800 bg-zinc-950/60 px-4 py-1.5 text-xs"
-    >
-      {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "health", label: t($lang, "monitor.tabHealth") }] as tab}
-        <button
-          type="button"
-          class="rounded-md px-3 py-1 font-medium transition-colors {activeTab ===
-          tab.id
-            ? 'bg-indigo-600 text-white'
-            : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'}"
-          onclick={() => {
-            activeTab = tab.id as MonitorTab;
-            if (tab.id === "health" && !healthLoaded && !healthLoading) {
-              void loadHealth();
-            }
-          }}
-        >
-          {tab.label}
-        </button>
-      {/each}
+    <div class="border-b border-zinc-800 bg-zinc-950/60 px-4 py-2">
+      <div class="tab-strip inline-flex">
+        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "health", label: t($lang, "monitor.tabHealth") }] as tab}
+          <button
+            type="button"
+            class="tab-btn {activeTab === tab.id ? 'tab-btn-active' : ''}"
+            onclick={() => switchMonitorTab(tab.id as MonitorTab)}
+          >
+            {tab.label}
+          </button>
+        {/each}
+      </div>
     </div>
 
     <!-- Body -->
-    <div class="slim-scroll min-h-0 flex-1 overflow-y-auto p-4">
-      {#if activeTab === "overview"}
-        {#if detailLoading && !detail}
-          <div
-            class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
-          >
-            <RefreshCwIcon size="14" class="animate-spin" />
-            <span>{t($lang, "common.loading")}</span>
-          </div>
-        {:else}
-          {#if detailError}
-            <p
-              class="mb-3 rounded border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300"
-            >
-              {detailError}
-            </p>
-          {/if}
-
-          <!-- Host summary strip -->
-          <div class="mb-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
-            <div class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5">
-              <p class="text-[11px] text-zinc-500">
-                {t($lang, "monitor.hostname")}
-              </p>
-              <p
-                class="mt-0.5 truncate font-mono text-zinc-200"
-                title={detail?.hostname}
-              >
-                {detail?.hostname || "-"}
-              </p>
-            </div>
-            <div class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5">
-              <p class="text-[11px] text-zinc-500">
-                {t($lang, "monitor.kernel")}
-              </p>
-              <p
-                class="mt-0.5 truncate font-mono text-zinc-200"
-                title={detail?.kernel}
-              >
-                {detail?.kernel || "-"}
-              </p>
-            </div>
-            <div class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5">
-              <p class="text-[11px] text-zinc-500">
-                {t($lang, "monitor.uptime")}
-              </p>
-              <p class="mt-0.5 truncate font-mono text-zinc-200">
-                {detail?.uptime || "-"}
-              </p>
-            </div>
-            <div class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5">
-              <p class="text-[11px] text-zinc-500">
-                {t($lang, "monitor.loadAvg")}
-              </p>
-              <p class="mt-0.5 truncate font-mono text-zinc-200">
-                {detail?.load || stats?.load || "-"}
-              </p>
-            </div>
-          </div>
-
-          <!-- CPU / Memory / Live Network cards -->
-          <div class="mb-4 grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
-            <!-- CPU -->
-            <div class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3">
-              <div class="flex items-center justify-between">
-                <span class="font-medium text-zinc-300">CPU</span>
-                <span class="font-mono text-zinc-100">
-                  {liveCpu.toFixed(1)}%
-                </span>
-              </div>
+    <div
+      class="min-h-0 flex-1 overflow-y-auto p-4"
+      style="scrollbar-gutter: stable;"
+    >
+      {#key activeTab}
+        <div class={tabDirection >= 0 ? "tab-slide-left" : "tab-slide-right"}>
+          {#if activeTab === "overview"}
+            {#if detailLoading && !detail}
               <div
-                class="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800"
+                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
               >
-                <div
-                  class="h-full transition-all duration-300 {barColor(liveCpu)}"
-                  style:width={`${Math.min(100, Math.max(0, liveCpu))}%`}
-                ></div>
+                <RefreshCwIcon size="14" class="animate-spin" />
+                <span>{t($lang, "common.loading")}</span>
               </div>
-              <p class="mt-2 text-[11px] text-zinc-500">
-                {t($lang, "monitor.cores", { n: detail?.cpuCores ?? 1 })}
-              </p>
-            </div>
-
-            <!-- Memory -->
-            <div class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3">
-              <div class="flex items-center justify-between">
-                <span class="font-medium text-zinc-300">
-                  {t($lang, "stats.mem")}
-                </span>
-                <span class="font-mono text-zinc-100">
-                  {liveMem.toFixed(1)}%
-                </span>
-              </div>
-              <div
-                class="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800"
-              >
-                <div
-                  class="h-full transition-all duration-300 {barColor(liveMem)}"
-                  style:width={`${Math.min(100, Math.max(0, liveMem))}%`}
-                ></div>
-              </div>
-              <p class="mt-2 font-mono text-[11px] text-zinc-500">
-                {#if detail && detail.memory.totalKb > 0}
-                  {fmtKb(detail.memory.usedKb)} / {fmtKb(detail.memory.totalKb)}
-                  {#if detail.memory.swapTotalKb > 0}
-                    · Swap {fmtKb(detail.memory.swapUsedKb)}/{fmtKb(
-                      detail.memory.swapTotalKb,
-                    )}
-                  {/if}
-                {:else}
-                  -
-                {/if}
-              </p>
-            </div>
-
-            <!-- Network live rate -->
-            <div class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3">
-              <div class="flex items-center justify-between">
-                <span class="font-medium text-zinc-300">
-                  {t($lang, "stats.net")}
-                </span>
-                <span class="font-mono text-[11px] text-zinc-400">
-                  {totalRtt !== null ? `RTT ${totalRtt}ms` : "-"}
-                </span>
-              </div>
-              <div
-                class="mt-2 flex items-center justify-between font-mono text-xs"
-              >
-                <span class="text-emerald-300">
-                  ↑ {formatRateValue(liveUp)}
-                  {formatRateUnit(liveUp)}
-                </span>
-                <span class="text-sky-300">
-                  ↓ {formatRateValue(liveDown)}
-                  {formatRateUnit(liveDown)}
-                </span>
-              </div>
-              <p class="mt-2 text-[11px] text-zinc-500">
-                {#if linkState.serverMs !== null}
-                  {linkState.remoteMs !== null
-                    ? t($lang, "session.latencyParts", {
-                        server: Math.round(linkState.serverMs),
-                        remote: Math.round(linkState.remoteMs),
-                      })
-                    : t($lang, "session.latencyLocal")}
-                {:else}
-                  {t($lang, "session.disconnected")}
-                {/if}
-              </p>
-            </div>
-          </div>
-
-          <!-- Disks -->
-          <div class="mb-4 rounded-md border border-zinc-800 bg-zinc-950/60">
-            <div
-              class="flex items-center gap-1.5 border-b border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-300"
-            >
-              <HardDriveIcon size="13" class="text-amber-400" />
-              <span>{t($lang, "monitor.disks")}</span>
-            </div>
-            {#if !detail || detail.disks.length === 0}
-              <p class="px-3 py-3 text-xs text-zinc-500">-</p>
             {:else}
-              <div class="divide-y divide-zinc-800/60">
-                {#each detail.disks as d (d.mount)}
-                  <div
-                    class="grid grid-cols-[minmax(80px,1fr)_minmax(100px,1.2fr)_140px_90px] items-center gap-2 px-3 py-2 text-xs"
+              {#if detailError}
+                <p
+                  class="mb-3 rounded border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300"
+                >
+                  {detailError}
+                </p>
+              {/if}
+
+              <!-- Host summary strip -->
+              <div class="mb-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                >
+                  <p class="text-[11px] text-zinc-500">
+                    {t($lang, "monitor.hostname")}
+                  </p>
+                  <p
+                    class="mt-0.5 truncate font-mono text-zinc-200"
+                    title={detail?.hostname}
                   >
-                    <span
-                      class="truncate font-mono text-zinc-200"
-                      title={d.mount}
-                    >
-                      {d.mount}
+                    {detail?.hostname || "-"}
+                  </p>
+                </div>
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                >
+                  <p class="text-[11px] text-zinc-500">
+                    {t($lang, "monitor.kernel")}
+                  </p>
+                  <p
+                    class="mt-0.5 truncate font-mono text-zinc-200"
+                    title={detail?.kernel}
+                  >
+                    {detail?.kernel || "-"}
+                  </p>
+                </div>
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                >
+                  <p class="text-[11px] text-zinc-500">
+                    {t($lang, "monitor.uptime")}
+                  </p>
+                  <p class="mt-0.5 truncate font-mono text-zinc-200">
+                    {detail?.uptime || "-"}
+                  </p>
+                </div>
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5"
+                >
+                  <p class="text-[11px] text-zinc-500">
+                    {t($lang, "monitor.loadAvg")}
+                  </p>
+                  <p class="mt-0.5 truncate font-mono text-zinc-200">
+                    {detail?.load || stats?.load || "-"}
+                  </p>
+                </div>
+              </div>
+
+              <!-- CPU / Memory / Live Network cards -->
+              <div class="mb-4 grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
+                <!-- CPU -->
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3"
+                >
+                  <div class="flex items-center justify-between">
+                    <span class="font-medium text-zinc-300">CPU</span>
+                    <span class="font-mono text-zinc-100">
+                      {liveCpu.toFixed(1)}%
                     </span>
-                    <span
-                      class="truncate font-mono text-[11px] text-zinc-500"
-                      title={d.fs}
-                    >
-                      {d.fs}
+                  </div>
+                  <div
+                    class="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800"
+                  >
+                    <div
+                      class="h-full transition-all duration-300 {barColor(
+                        liveCpu,
+                      )}"
+                      style:width={`${Math.min(100, Math.max(0, liveCpu))}%`}
+                    ></div>
+                  </div>
+                  <p class="mt-2 text-[11px] text-zinc-500">
+                    {t($lang, "monitor.cores", { n: detail?.cpuCores ?? 1 })}
+                  </p>
+                </div>
+
+                <!-- Memory -->
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3"
+                >
+                  <div class="flex items-center justify-between">
+                    <span class="font-medium text-zinc-300">
+                      {t($lang, "stats.mem")}
                     </span>
-                    <span
-                      class="text-right font-mono text-[11px] text-zinc-400"
-                    >
-                      {fmtKb(d.usedKb)} / {fmtKb(d.sizeKb)}
+                    <span class="font-mono text-zinc-100">
+                      {liveMem.toFixed(1)}%
                     </span>
-                    <div class="flex items-center gap-1.5">
+                  </div>
+                  <div
+                    class="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800"
+                  >
+                    <div
+                      class="h-full transition-all duration-300 {barColor(
+                        liveMem,
+                      )}"
+                      style:width={`${Math.min(100, Math.max(0, liveMem))}%`}
+                    ></div>
+                  </div>
+                  <p class="mt-2 font-mono text-[11px] text-zinc-500">
+                    {#if detail && detail.memory.totalKb > 0}
+                      {fmtKb(detail.memory.usedKb)} / {fmtKb(
+                        detail.memory.totalKb,
+                      )}
+                      {#if detail.memory.swapTotalKb > 0}
+                        · Swap {fmtKb(detail.memory.swapUsedKb)}/{fmtKb(
+                          detail.memory.swapTotalKb,
+                        )}
+                      {/if}
+                    {:else}
+                      -
+                    {/if}
+                  </p>
+                </div>
+
+                <!-- Network live rate -->
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3"
+                >
+                  <div class="flex items-center justify-between">
+                    <span class="font-medium text-zinc-300">
+                      {t($lang, "stats.net")}
+                    </span>
+                    <span class="font-mono text-[11px] text-zinc-400">
+                      {totalRtt !== null ? `RTT ${totalRtt}ms` : "-"}
+                    </span>
+                  </div>
+                  <div
+                    class="mt-2 flex items-center justify-between font-mono text-xs"
+                  >
+                    <span class="text-emerald-300">
+                      ↑ {formatRateValue(liveUp)}
+                      {formatRateUnit(liveUp)}
+                    </span>
+                    <span class="text-sky-300">
+                      ↓ {formatRateValue(liveDown)}
+                      {formatRateUnit(liveDown)}
+                    </span>
+                  </div>
+                  <p class="mt-2 text-[11px] text-zinc-500">
+                    {#if linkState.serverMs !== null}
+                      {linkState.remoteMs !== null
+                        ? t($lang, "session.latencyParts", {
+                            server: Math.round(linkState.serverMs),
+                            remote: Math.round(linkState.remoteMs),
+                          })
+                        : t($lang, "session.latencyLocal")}
+                    {:else}
+                      {t($lang, "session.disconnected")}
+                    {/if}
+                  </p>
+                </div>
+              </div>
+
+              <!-- Disks -->
+              <div
+                class="mb-4 rounded-md border border-zinc-800 bg-zinc-950/60"
+              >
+                <div
+                  class="flex items-center gap-1.5 border-b border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-300"
+                >
+                  <HardDriveIcon size="13" class="text-amber-400" />
+                  <span>{t($lang, "monitor.disks")}</span>
+                </div>
+                {#if !detail || detail.disks.length === 0}
+                  <p class="px-3 py-3 text-xs text-zinc-500">-</p>
+                {:else}
+                  <div class="divide-y divide-zinc-800/60">
+                    {#each detail.disks as d (d.mount)}
                       <div
-                        class="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800"
+                        class="grid grid-cols-[minmax(80px,1fr)_minmax(100px,1.2fr)_140px_90px] items-center gap-2 px-3 py-2 text-xs"
                       >
-                        <div
-                          class="h-full {barColor(d.percent)}"
-                          style:width={`${Math.min(100, d.percent)}%`}
-                        ></div>
+                        <span
+                          class="truncate font-mono text-zinc-200"
+                          title={d.mount}
+                        >
+                          {d.mount}
+                        </span>
+                        <span
+                          class="truncate font-mono text-[11px] text-zinc-500"
+                          title={d.fs}
+                        >
+                          {d.fs}
+                        </span>
+                        <span
+                          class="text-right font-mono text-[11px] text-zinc-400"
+                        >
+                          {fmtKb(d.usedKb)} / {fmtKb(d.sizeKb)}
+                        </span>
+                        <div class="flex items-center gap-1.5">
+                          <div
+                            class="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800"
+                          >
+                            <div
+                              class="h-full {barColor(d.percent)}"
+                              style:width={`${Math.min(100, d.percent)}%`}
+                            ></div>
+                          </div>
+                          <span
+                            class="w-8 text-right font-mono text-[11px] {pctTextColor(
+                              d.percent,
+                            )}"
+                          >
+                            {d.percent.toFixed(0)}%
+                          </span>
+                        </div>
                       </div>
-                      <span
-                        class="w-8 text-right font-mono text-[11px] {pctTextColor(
-                          d.percent,
-                        )}"
-                      >
-                        {d.percent.toFixed(0)}%
-                      </span>
-                    </div>
+                    {/each}
                   </div>
-                {/each}
+                {/if}
+              </div>
+
+              <!-- Network interfaces -->
+              <div class="rounded-md border border-zinc-800 bg-zinc-950/60">
+                <div
+                  class="flex items-center gap-1.5 border-b border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-300"
+                >
+                  <ServerIcon size="13" class="text-sky-400" />
+                  <span>{t($lang, "monitor.netIfaces")}</span>
+                </div>
+                {#if !detail || detail.networks.length === 0}
+                  <p class="px-3 py-3 text-xs text-zinc-500">-</p>
+                {:else}
+                  <div class="divide-y divide-zinc-800/60 text-xs">
+                    {#each detail.networks as net (net.iface)}
+                      <div
+                        class="flex items-center justify-between gap-3 px-3 py-1.5 font-mono"
+                      >
+                        <span class="text-zinc-200">{net.iface}</span>
+                        <div class="flex items-center gap-4 text-[11px]">
+                          <span class="text-sky-300"
+                            >RX {formatSize(net.rxBytes)}</span
+                          >
+                          <span class="text-emerald-300"
+                            >TX {formatSize(net.txBytes)}</span
+                          >
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
               </div>
             {/if}
-          </div>
-
-          <!-- Network interfaces -->
-          <div class="rounded-md border border-zinc-800 bg-zinc-950/60">
-            <div
-              class="flex items-center gap-1.5 border-b border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-300"
-            >
-              <ServerIcon size="13" class="text-sky-400" />
-              <span>{t($lang, "monitor.netIfaces")}</span>
+          {:else if activeTab === "processes"}
+            <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
+              <div
+                class="flex min-w-[180px] flex-1 items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
+              >
+                <SearchIcon size="13" class="shrink-0 text-zinc-500" />
+                <input
+                  type="text"
+                  bind:value={procFilter}
+                  placeholder={t($lang, "monitor.procFilterPh")}
+                  class="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
+                />
+              </div>
+              <div class="tab-strip">
+                <button
+                  type="button"
+                  class="tab-btn {procSort === 'cpu' ? 'tab-btn-active' : ''}"
+                  onclick={() => (procSort = "cpu")}
+                >
+                  CPU%
+                </button>
+                <button
+                  type="button"
+                  class="tab-btn {procSort === 'mem' ? 'tab-btn-active' : ''}"
+                  onclick={() => (procSort = "mem")}
+                >
+                  MEM%
+                </button>
+              </div>
             </div>
-            {#if !detail || detail.networks.length === 0}
-              <p class="px-3 py-3 text-xs text-zinc-500">-</p>
+
+            {#if detailLoading && !detail}
+              <div
+                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
+              >
+                <RefreshCwIcon size="14" class="animate-spin" />
+                <span>{t($lang, "common.loading")}</span>
+              </div>
+            {:else if filteredProcesses.length === 0}
+              <div class="py-10 text-center text-xs text-zinc-500">
+                {t($lang, "monitor.procEmpty")}
+              </div>
             {:else}
-              <div class="divide-y divide-zinc-800/60 text-xs">
-                {#each detail.networks as net (net.iface)}
-                  <div
-                    class="flex items-center justify-between gap-3 px-3 py-1.5 font-mono"
+              <div
+                class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
+              >
+                <table
+                  class="w-full border-collapse text-left font-mono text-xs"
+                >
+                  <thead
+                    class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
                   >
-                    <span class="text-zinc-200">{net.iface}</span>
-                    <div class="flex items-center gap-4 text-[11px]">
-                      <span class="text-sky-300"
-                        >RX {formatSize(net.rxBytes)}</span
-                      >
-                      <span class="text-emerald-300"
-                        >TX {formatSize(net.txBytes)}</span
-                      >
-                    </div>
-                  </div>
-                {/each}
+                    <tr>
+                      <th class="px-2.5 py-2 font-medium">PID</th>
+                      <th class="px-2.5 py-2 font-medium">USER</th>
+                      <th class="px-2.5 py-2 text-right font-medium">CPU%</th>
+                      <th class="px-2.5 py-2 text-right font-medium">MEM%</th>
+                      <th class="px-2.5 py-2 text-right font-medium">RSS</th>
+                      <th class="px-2.5 py-2 font-medium">COMMAND</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-zinc-800/60">
+                    {#each filteredProcesses as p (p.pid)}
+                      <tr class="hover:bg-zinc-800/40">
+                        <td class="px-2.5 py-1.5 text-zinc-400">{p.pid}</td>
+                        <td class="px-2.5 py-1.5 text-zinc-300">{p.user}</td>
+                        <td
+                          class="px-2.5 py-1.5 text-right tabular-nums {pctTextColor(
+                            p.cpu,
+                          )}"
+                        >
+                          {p.cpu.toFixed(1)}
+                        </td>
+                        <td
+                          class="px-2.5 py-1.5 text-right tabular-nums {pctTextColor(
+                            p.mem,
+                          )}"
+                        >
+                          {p.mem.toFixed(1)}
+                        </td>
+                        <td
+                          class="px-2.5 py-1.5 text-right tabular-nums text-zinc-400"
+                        >
+                          {fmtKb(p.rssKb)}
+                        </td>
+                        <td
+                          class="max-w-[360px] select-text truncate px-2.5 py-1.5 text-zinc-200"
+                          title={p.command}
+                        >
+                          {p.command}
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
               </div>
             {/if}
-          </div>
-        {/if}
-      {:else if activeTab === "processes"}
-        <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
-          <div
-            class="flex min-w-[180px] flex-1 items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
-          >
-            <SearchIcon size="13" class="shrink-0 text-zinc-500" />
-            <input
-              type="text"
-              bind:value={procFilter}
-              placeholder={t($lang, "monitor.procFilterPh")}
-              class="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
-            />
-          </div>
-          <div
-            class="inline-flex overflow-hidden rounded border border-zinc-700 bg-zinc-950 text-xs"
-          >
-            <button
-              type="button"
-              class="px-2.5 py-1.5 {procSort === 'cpu'
-                ? 'bg-indigo-600 text-white'
-                : 'text-zinc-400 hover:text-zinc-200'}"
-              onclick={() => (procSort = "cpu")}
-            >
-              CPU%
-            </button>
-            <button
-              type="button"
-              class="px-2.5 py-1.5 {procSort === 'mem'
-                ? 'bg-indigo-600 text-white'
-                : 'text-zinc-400 hover:text-zinc-200'}"
-              onclick={() => (procSort = "mem")}
-            >
-              MEM%
-            </button>
-          </div>
+          {:else}
+            <!-- Fleet Health Check tab -->
+            {#if healthLoading && healthItems.length === 0}
+              <div
+                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
+              >
+                <RefreshCwIcon size="14" class="animate-spin" />
+                <span>{t($lang, "ops.healthProbing")}</span>
+              </div>
+            {:else}
+              <div class="mb-2 flex items-center gap-2 text-xs text-zinc-400">
+                <ActivityIcon size="14" class="text-emerald-400" />
+                <span>
+                  {t($lang, "ops.healthSummary", {
+                    ok: healthItems.filter((i) => i.ok).length,
+                    total: healthItems.length,
+                  })}
+                </span>
+              </div>
+              <div
+                class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
+              >
+                <table class="w-full border-collapse text-left text-xs">
+                  <thead
+                    class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
+                  >
+                    <tr>
+                      <th class="px-3 py-2 font-medium"
+                        >{t($lang, "ops.colHost")}</th
+                      >
+                      <th class="px-3 py-2 font-medium"
+                        >{t($lang, "ops.colStatus")}</th
+                      >
+                      <th class="px-3 py-2 text-right font-medium">
+                        {t($lang, "ops.colLatency")}
+                      </th>
+                      <th class="px-3 py-2 text-right font-medium">
+                        {t($lang, "ops.colMem")}
+                      </th>
+                      <th class="px-3 py-2 text-right font-medium">
+                        {t($lang, "ops.colDisk")}
+                      </th>
+                      <th class="px-3 py-2 font-medium"
+                        >{t($lang, "ops.colLoad")}</th
+                      >
+                      <th class="px-3 py-2 font-medium"
+                        >{t($lang, "ops.colUptime")}</th
+                      >
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-zinc-800/70">
+                    {#each healthItems as item (item.id)}
+                      <tr class="hover:bg-zinc-800/40">
+                        <td class="px-3 py-2">
+                          <div class="font-medium text-zinc-200">
+                            {item.name}
+                          </div>
+                          <div class="font-mono text-[11px] text-zinc-500">
+                            {item.target}
+                          </div>
+                        </td>
+                        <td class="px-3 py-2">
+                          {#if item.ok}
+                            <span
+                              class="inline-flex items-center gap-1 rounded bg-emerald-950/60 px-1.5 py-0.5 text-[11px] text-emerald-300"
+                            >
+                              <span
+                                class="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                              ></span>
+                              {t($lang, "ops.statusOk")}
+                            </span>
+                          {:else}
+                            <span
+                              class="inline-flex items-center gap-1 rounded bg-red-950/60 px-1.5 py-0.5 text-[11px] text-red-300"
+                              title={item.error}
+                            >
+                              <span class="h-1.5 w-1.5 rounded-full bg-red-400"
+                              ></span>
+                              {t($lang, "ops.statusFail")}
+                            </span>
+                          {/if}
+                        </td>
+                        <td
+                          class="px-3 py-2 text-right font-mono tabular-nums text-zinc-300"
+                        >
+                          {item.latencyMs}ms
+                        </td>
+                        <td
+                          class="px-3 py-2 text-right font-mono tabular-nums {pctTextColor(
+                            item.memory,
+                          )}"
+                        >
+                          {item.memory === null
+                            ? "-"
+                            : `${item.memory.toFixed(0)}%`}
+                        </td>
+                        <td
+                          class="px-3 py-2 text-right font-mono tabular-nums {pctTextColor(
+                            item.disk,
+                          )}"
+                        >
+                          {item.disk === null
+                            ? "-"
+                            : `${item.disk.toFixed(0)}%`}
+                        </td>
+                        <td
+                          class="px-3 py-2 font-mono text-[11px] text-zinc-300"
+                        >
+                          {item.load || "-"}
+                        </td>
+                        <td
+                          class="px-3 py-2 font-mono text-[11px] text-zinc-400"
+                        >
+                          {#if item.ok}
+                            {item.uptime || "-"}
+                          {:else}
+                            <span class="text-red-400">{item.error || "-"}</span
+                            >
+                          {/if}
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+          {/if}
         </div>
-
-        {#if detailLoading && !detail}
-          <div
-            class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
-          >
-            <RefreshCwIcon size="14" class="animate-spin" />
-            <span>{t($lang, "common.loading")}</span>
-          </div>
-        {:else if filteredProcesses.length === 0}
-          <div class="py-10 text-center text-xs text-zinc-500">
-            {t($lang, "monitor.procEmpty")}
-          </div>
-        {:else}
-          <div
-            class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
-          >
-            <table class="w-full border-collapse text-left font-mono text-xs">
-              <thead
-                class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
-              >
-                <tr>
-                  <th class="px-2.5 py-2 font-medium">PID</th>
-                  <th class="px-2.5 py-2 font-medium">USER</th>
-                  <th class="px-2.5 py-2 text-right font-medium">CPU%</th>
-                  <th class="px-2.5 py-2 text-right font-medium">MEM%</th>
-                  <th class="px-2.5 py-2 text-right font-medium">RSS</th>
-                  <th class="px-2.5 py-2 font-medium">COMMAND</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-zinc-800/60">
-                {#each filteredProcesses as p (p.pid)}
-                  <tr class="hover:bg-zinc-800/40">
-                    <td class="px-2.5 py-1.5 text-zinc-400">{p.pid}</td>
-                    <td class="px-2.5 py-1.5 text-zinc-300">{p.user}</td>
-                    <td
-                      class="px-2.5 py-1.5 text-right tabular-nums {pctTextColor(
-                        p.cpu,
-                      )}"
-                    >
-                      {p.cpu.toFixed(1)}
-                    </td>
-                    <td
-                      class="px-2.5 py-1.5 text-right tabular-nums {pctTextColor(
-                        p.mem,
-                      )}"
-                    >
-                      {p.mem.toFixed(1)}
-                    </td>
-                    <td
-                      class="px-2.5 py-1.5 text-right tabular-nums text-zinc-400"
-                    >
-                      {fmtKb(p.rssKb)}
-                    </td>
-                    <td
-                      class="max-w-[360px] select-text truncate px-2.5 py-1.5 text-zinc-200"
-                      title={p.command}
-                    >
-                      {p.command}
-                    </td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        {/if}
-      {:else}
-        <!-- Fleet Health Check tab -->
-        {#if healthLoading && healthItems.length === 0}
-          <div
-            class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
-          >
-            <RefreshCwIcon size="14" class="animate-spin" />
-            <span>{t($lang, "ops.healthProbing")}</span>
-          </div>
-        {:else}
-          <div class="mb-2 flex items-center gap-2 text-xs text-zinc-400">
-            <ActivityIcon size="14" class="text-emerald-400" />
-            <span>
-              {t($lang, "ops.healthSummary", {
-                ok: healthItems.filter((i) => i.ok).length,
-                total: healthItems.length,
-              })}
-            </span>
-          </div>
-          <div
-            class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
-          >
-            <table class="w-full border-collapse text-left text-xs">
-              <thead
-                class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
-              >
-                <tr>
-                  <th class="px-3 py-2 font-medium"
-                    >{t($lang, "ops.colHost")}</th
-                  >
-                  <th class="px-3 py-2 font-medium"
-                    >{t($lang, "ops.colStatus")}</th
-                  >
-                  <th class="px-3 py-2 text-right font-medium">
-                    {t($lang, "ops.colLatency")}
-                  </th>
-                  <th class="px-3 py-2 text-right font-medium">
-                    {t($lang, "ops.colMem")}
-                  </th>
-                  <th class="px-3 py-2 text-right font-medium">
-                    {t($lang, "ops.colDisk")}
-                  </th>
-                  <th class="px-3 py-2 font-medium"
-                    >{t($lang, "ops.colLoad")}</th
-                  >
-                  <th class="px-3 py-2 font-medium"
-                    >{t($lang, "ops.colUptime")}</th
-                  >
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-zinc-800/70">
-                {#each healthItems as item (item.id)}
-                  <tr class="hover:bg-zinc-800/40">
-                    <td class="px-3 py-2">
-                      <div class="font-medium text-zinc-200">{item.name}</div>
-                      <div class="font-mono text-[11px] text-zinc-500">
-                        {item.target}
-                      </div>
-                    </td>
-                    <td class="px-3 py-2">
-                      {#if item.ok}
-                        <span
-                          class="inline-flex items-center gap-1 rounded bg-emerald-950/60 px-1.5 py-0.5 text-[11px] text-emerald-300"
-                        >
-                          <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"
-                          ></span>
-                          {t($lang, "ops.statusOk")}
-                        </span>
-                      {:else}
-                        <span
-                          class="inline-flex items-center gap-1 rounded bg-red-950/60 px-1.5 py-0.5 text-[11px] text-red-300"
-                          title={item.error}
-                        >
-                          <span class="h-1.5 w-1.5 rounded-full bg-red-400"
-                          ></span>
-                          {t($lang, "ops.statusFail")}
-                        </span>
-                      {/if}
-                    </td>
-                    <td
-                      class="px-3 py-2 text-right font-mono tabular-nums text-zinc-300"
-                    >
-                      {item.latencyMs}ms
-                    </td>
-                    <td
-                      class="px-3 py-2 text-right font-mono tabular-nums {pctTextColor(
-                        item.memory,
-                      )}"
-                    >
-                      {item.memory === null
-                        ? "-"
-                        : `${item.memory.toFixed(0)}%`}
-                    </td>
-                    <td
-                      class="px-3 py-2 text-right font-mono tabular-nums {pctTextColor(
-                        item.disk,
-                      )}"
-                    >
-                      {item.disk === null ? "-" : `${item.disk.toFixed(0)}%`}
-                    </td>
-                    <td class="px-3 py-2 font-mono text-[11px] text-zinc-300">
-                      {item.load || "-"}
-                    </td>
-                    <td class="px-3 py-2 font-mono text-[11px] text-zinc-400">
-                      {#if item.ok}
-                        {item.uptime || "-"}
-                      {:else}
-                        <span class="text-red-400">{item.error || "-"}</span>
-                      {/if}
-                    </td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        {/if}
-      {/if}
+      {/key}
     </div>
   </div>
 </Dialog>

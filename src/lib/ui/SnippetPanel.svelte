@@ -336,7 +336,7 @@
   </div>
 
   <!-- List -->
-  <div class="no-scrollbar flex-1 overflow-y-auto p-2">
+  <div class="flex-1 overflow-y-auto p-2">
     {#key mode}
       <div class={mode === "history" ? "sn-in" : "sn-out"}>
         {#if mode === "snippets"}
