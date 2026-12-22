@@ -178,7 +178,8 @@ impl ForwardRegistry {
         remote_host: String,
         remote_port: u16,
     ) -> Result<ForwardStatus> {
-        // Connect first so bad auth / host-key mismatch fails cleanly before binding.
+        // Connect first so bad auth / host-key mismatch fails cleanly before
+        // binding.
         let handle = Arc::new(
             tokio::time::timeout(CONNECT_TIMEOUT, ssh::connect(&server, Some(&self.config)))
                 .await

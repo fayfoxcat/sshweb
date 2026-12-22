@@ -272,6 +272,9 @@ export type NetIfaceDetail = {
   iface: string;
   rxBytes: number;
   txBytes: number;
+  ip?: string;
+  ipv6?: string;
+  gateway?: string;
 };
 
 export type ProcessDetail = {
@@ -290,6 +293,8 @@ export type HostDetail = {
   kernel: string;
   uptime: string;
   cpuCores: number;
+  cpuPhysCores?: number;
+  cpuTopology?: string;
   load: string;
   memory: MemoryDetail;
   disks: DiskDetail[];
@@ -360,6 +365,69 @@ export async function runContainerAction(payload: {
       runtime: payload.runtime,
       containerId: payload.containerId,
       action: payload.action,
+    }),
+  });
+}
+
+// ---- Host network access records (connections + owning program/exe) --------
+
+export type ConnectionEntry = {
+  proto: string;
+  state: string;
+  direction: "inbound" | "outbound" | "listen";
+  localAddr: string;
+  localPort: number;
+  remoteAddr: string;
+  remotePort: number;
+  pid: number;
+  program: string;
+  exePath: string;
+};
+
+export type HostConnections = {
+  target: string;
+  name: string;
+  timestamp: number;
+  entries: ConnectionEntry[];
+  note: string;
+};
+
+export async function fetchHostConnections(
+  session?: string,
+  sid?: number | null,
+): Promise<HostConnections> {
+  const params = new URLSearchParams();
+  if (session) params.set("session", session);
+  if (sid !== null && sid !== undefined && sid >= 0) {
+    params.set("sid", String(sid));
+  }
+  const qs = params.toString();
+  return request<HostConnections>(
+    qs ? `/api/ops/host-connections?${qs}` : "/api/ops/host-connections",
+  );
+}
+
+export type ContainerProxyResponse = {
+  token: string;
+  url: string;
+};
+
+export async function createContainerProxy(payload: {
+  session?: string;
+  sid?: number | null;
+  port: number;
+  label?: string;
+}): Promise<ContainerProxyResponse> {
+  return request<ContainerProxyResponse>("/api/ops/container-proxy", {
+    method: "POST",
+    body: JSON.stringify({
+      session: payload.session,
+      sid:
+        payload.sid !== null && payload.sid !== undefined && payload.sid >= 0
+          ? payload.sid
+          : undefined,
+      port: payload.port,
+      label: payload.label,
     }),
   });
 }

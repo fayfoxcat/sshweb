@@ -4,6 +4,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import {
+    ExternalLinkIcon,
     FolderIcon,
     HardDriveIcon,
     PauseIcon,
@@ -17,12 +18,17 @@
     XIcon,
   } from "$lib/icons";
 
+  import { withBase } from "$lib/base";
+  import { copyText } from "$lib/clipboard";
   import { formatRateUnit, formatRateValue, formatSize } from "$lib/format";
   import { lang, t } from "$lib/i18n";
   import {
+    createContainerProxy,
+    fetchHostConnections,
     fetchHostContainers,
     fetchHostDetail,
     runContainerAction,
+    type ConnectionEntry,
     type ContainerDetail,
     type HostContainers,
     type HostDetail,
@@ -31,6 +37,7 @@
   import { linkColor, linkGlow, type LinkState } from "$lib/session/latency";
   import type { StatsData } from "$lib/session/stats";
   import { makeToast, toastError } from "$lib/toast";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import Dialog from "./Dialog.svelte";
 
   interface Props {
@@ -57,11 +64,12 @@
     onClose,
   }: Props = $props();
 
-  type MonitorTab = "overview" | "processes" | "containers";
+  type MonitorTab = "overview" | "processes" | "containers" | "connections";
   const MONITOR_TABS: readonly MonitorTab[] = [
     "overview",
     "processes",
     "containers",
+    "connections",
   ];
   let activeTab = $state<MonitorTab>("overview");
   let tabDirection = $state<1 | -1>(1);
@@ -73,6 +81,12 @@
     activeTab = next;
     if (next === "containers" && !containersLoaded && !containersLoading) {
       void loadContainers();
+    } else if (
+      next === "connections" &&
+      !connectionsLoaded &&
+      !connectionsLoading
+    ) {
+      void loadConnections();
     }
   }
 
@@ -94,6 +108,10 @@
   let ctrStateFilter = $state<"all" | "running" | "stopped">("all");
   let ctrSort = $state<"cpu" | "mem" | "name">("cpu");
   let busyContainerIds = $state<Record<string, boolean>>({});
+  let confirmContainerAction = $state<{
+    container: ContainerDetail;
+    action: "stop" | "restart";
+  } | null>(null);
 
   async function handleContainerAction(
     c: ContainerDetail,
@@ -143,6 +161,196 @@
     };
   }
 
+  /** Extract unique published host ports from Docker/Podman port strings
+   *  (e.g. `0.0.0.0:8080->80/tcp, :::8080->80/tcp` → `[8080]`). */
+  function parsePublishedPorts(ports: string): number[] {
+    if (!ports) return [];
+    const seen = new Set<number>();
+    const re = /:(\d+)->/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(ports)) !== null) {
+      const p = Number(m[1]);
+      if (Number.isInteger(p) && p > 0 && p <= 65535) seen.add(p);
+    }
+    return [...seen].sort((a, b) => a - b);
+  }
+
+  let portPicker = $state<{
+    name: string;
+    ports: number[];
+  } | null>(null);
+
+  async function openContainerPort(c: ContainerDetail, port: number) {
+    portPicker = null;
+    try {
+      const res = await createContainerProxy({
+        session: sessionName,
+        sid: activeId >= 0 ? activeId : null,
+        port,
+        label: c.name || c.id,
+      });
+      window.open(withBase(res.url), "_blank", "noopener");
+    } catch (err) {
+      toastError(err);
+    }
+  }
+
+  function handleVisitContainer(c: ContainerDetail) {
+    const ports = parsePublishedPorts(c.ports);
+    if (ports.length === 0) {
+      makeToast({ kind: "info", message: t($lang, "monitor.ctrNoPorts") });
+      return;
+    }
+    if (ports.length === 1) {
+      void openContainerPort(c, ports[0]);
+      return;
+    }
+    portPicker = { name: c.name || c.id, ports };
+  }
+
+  // ---- Access records (connections + owning program/exe) -----------------
+  type RecordedConnection = ConnectionEntry & { key: string; seenAt: number };
+  let connectionsList = $state<RecordedConnection[]>([]);
+  let connectionsLoading = $state(false);
+  let connectionsError = $state("");
+  let connectionsLoaded = false;
+  let connIpFilter = $state("");
+  let connPortFilter = $state("");
+  let connDirFilter = $state<"all" | "inbound" | "outbound" | "listen">("all");
+  const connectionMap = new Map<string, RecordedConnection>();
+
+  async function loadConnections(silent = false) {
+    if (!silent) {
+      connectionsLoading = true;
+      connectionsError = "";
+    }
+    try {
+      const res = await fetchHostConnections(
+        sessionName,
+        activeId >= 0 ? activeId : null,
+      );
+      const now = res.timestamp || Math.floor(Date.now() / 1000);
+      for (const entry of res.entries) {
+        const key = `${entry.proto}|${entry.direction}|${entry.localPort}|${entry.remoteAddr}|${entry.remotePort}|${entry.pid}`;
+        const existing = connectionMap.get(key);
+        connectionMap.set(key, {
+          ...entry,
+          key,
+          seenAt: existing ? existing.seenAt : now,
+        });
+      }
+      // Keep the most recent 1000 records bounded.
+      const all = [...connectionMap.values()].sort(
+        (a, b) => b.seenAt - a.seenAt,
+      );
+      if (all.length > 1000) {
+        for (const old of all.slice(1000)) connectionMap.delete(old.key);
+      }
+      connectionsList = all.slice(0, 1000);
+      connectionsLoaded = true;
+      connectionsError = "";
+    } catch (err) {
+      connectionsError = err instanceof Error ? err.message : String(err);
+      if (!silent) toastError(err);
+    } finally {
+      connectionsLoading = false;
+    }
+  }
+
+  const CONN_PAGE_SIZE = 80;
+  let connVisibleCount = $state(CONN_PAGE_SIZE);
+
+  let filteredConnections = $derived.by(() => {
+    const ipQ = connIpFilter.trim().toLowerCase();
+    const portQ = connPortFilter.trim();
+    return connectionsList.filter((c) => {
+      if (connDirFilter !== "all" && c.direction !== connDirFilter) {
+        return false;
+      }
+      if (
+        ipQ &&
+        !c.remoteAddr.toLowerCase().includes(ipQ) &&
+        !c.localAddr.toLowerCase().includes(ipQ)
+      ) {
+        return false;
+      }
+      if (
+        portQ &&
+        !String(c.localPort).includes(portQ) &&
+        !String(c.remotePort).includes(portQ)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  });
+
+  let visibleConnections = $derived(
+    filteredConnections.slice(0, connVisibleCount),
+  );
+
+  $effect(() => {
+    void connIpFilter;
+    void connPortFilter;
+    void connDirFilter;
+    connVisibleCount = CONN_PAGE_SIZE;
+  });
+
+  function handleBodyScroll(e: Event) {
+    if (activeTab !== "connections") return;
+    const el = e.currentTarget as HTMLElement;
+    if (
+      connVisibleCount < filteredConnections.length &&
+      el.scrollHeight - el.scrollTop - el.clientHeight < 120
+    ) {
+      connVisibleCount = Math.min(
+        filteredConnections.length,
+        connVisibleCount + CONN_PAGE_SIZE,
+      );
+    }
+  }
+
+  function formatEpochTime(sec: number): string {
+    if (!sec) return "-";
+    const d = new Date(sec * 1000);
+    return d.toLocaleTimeString(undefined, { hour12: false });
+  }
+
+  async function copyCell(value: string) {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === "-") return;
+    const ok = await copyText(trimmed);
+    const preview = trimmed.length > 48 ? `${trimmed.slice(0, 48)}…` : trimmed;
+    makeToast({
+      kind: ok ? "success" : "error",
+      message: ok
+        ? t($lang, "monitor.copiedCell", { value: preview })
+        : t($lang, "file.toastCopyFail"),
+    });
+  }
+
+  function connDirBadge(dir: ConnectionEntry["direction"]): {
+    label: string;
+    cls: string;
+  } {
+    if (dir === "inbound") {
+      return {
+        label: t($lang, "monitor.connInbound"),
+        cls: "bg-emerald-950/70 text-emerald-300 border-emerald-800/60",
+      };
+    }
+    if (dir === "outbound") {
+      return {
+        label: t($lang, "monitor.connOutbound"),
+        cls: "bg-sky-950/70 text-sky-300 border-sky-800/60",
+      };
+    }
+    return {
+      label: t($lang, "monitor.connListen"),
+      cls: "bg-zinc-800 text-zinc-300 border-zinc-700",
+    };
+  }
+
   async function loadDetail(silent = false) {
     if (!silent) {
       detailLoading = true;
@@ -185,6 +393,8 @@
   function refreshActive() {
     if (activeTab === "containers") {
       void loadContainers();
+    } else if (activeTab === "connections") {
+      void loadConnections();
     } else {
       void loadDetail();
     }
@@ -208,11 +418,19 @@
       containersData = null;
       containersError = "";
       containersLoaded = false;
+      connectionsList = [];
+      connectionsError = "";
+      connectionsLoaded = false;
+      connectionMap.clear();
+      portPicker = null;
       void loadDetail();
       if (activeTab === "containers") void loadContainers();
+      else if (activeTab === "connections") void loadConnections();
     } else if (!open && prevOpen) {
       autoRefresh = false;
       containersLoaded = false;
+      connectionsLoaded = false;
+      portPicker = null;
       stopAuto();
     }
     prevOpen = open;
@@ -227,6 +445,8 @@
     refreshTimer = setInterval(() => {
       if (activeTab === "containers") {
         if (!containersLoading) void loadContainers(true);
+      } else if (activeTab === "connections") {
+        if (!connectionsLoading) void loadConnections(true);
       } else if (!detailLoading) {
         void loadDetail(true);
       }
@@ -427,7 +647,7 @@
     <!-- Tabs -->
     <div class="border-b border-zinc-800 bg-zinc-950/60 px-4 py-2">
       <div class="tab-strip inline-flex">
-        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "containers", label: t($lang, "monitor.tabContainers") }] as tab}
+        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "containers", label: t($lang, "monitor.tabContainers") }, { id: "connections", label: t($lang, "monitor.tabConnections") }] as tab}
           <button
             type="button"
             class="tab-btn {activeTab === tab.id ? 'tab-btn-active' : ''}"
@@ -443,6 +663,7 @@
     <div
       class="min-h-0 flex-1 overflow-y-auto p-4"
       style="scrollbar-gutter: stable;"
+      onscroll={handleBodyScroll}
     >
       {#key activeTab}
         <div class={tabDirection >= 0 ? "tab-slide-left" : "tab-slide-right"}>
@@ -513,8 +734,10 @@
                 </div>
               </div>
 
-              <!-- CPU / Memory / Live Network cards -->
-              <div class="mb-4 grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
+              <!-- CPU / GPU / Memory / Live Network cards -->
+              <div
+                class="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-4 text-xs"
+              >
                 <!-- CPU -->
                 <div
                   class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3"
@@ -535,8 +758,48 @@
                       style:width={`${Math.min(100, Math.max(0, liveCpu))}%`}
                     ></div>
                   </div>
-                  <p class="mt-2 text-[11px] text-zinc-500">
-                    {t($lang, "monitor.cores", { n: detail?.cpuCores ?? 1 })}
+                  <div class="mt-2 space-y-0.5 text-[11px] text-zinc-500">
+                    <p class="truncate">
+                      {t($lang, "monitor.physCores", {
+                        v:
+                          detail?.cpuTopology ||
+                          String(detail?.cpuPhysCores || detail?.cpuCores || 1),
+                      })}
+                    </p>
+                    <p class="truncate">
+                      {t($lang, "monitor.logicalCores", {
+                        n: detail?.cpuCores ?? 1,
+                      })}
+                    </p>
+                  </div>
+                </div>
+
+                <!-- GPU -->
+                <div
+                  class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3"
+                >
+                  <div class="flex items-center justify-between">
+                    <span class="font-medium text-zinc-300">GPU</span>
+                    <span class="font-mono text-zinc-100">
+                      {stats?.gpu !== undefined && stats?.gpu !== null
+                        ? `${stats.gpu.toFixed(1)}%`
+                        : "-"}
+                    </span>
+                  </div>
+                  <div
+                    class="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800"
+                  >
+                    <div
+                      class="h-full transition-all duration-300 {barColor(
+                        stats?.gpu ?? 0,
+                      )}"
+                      style:width={`${Math.min(100, Math.max(0, stats?.gpu ?? 0))}%`}
+                    ></div>
+                  </div>
+                  <p class="mt-2 truncate text-[11px] text-zinc-500">
+                    {stats?.gpu !== undefined && stats?.gpu !== null
+                      ? "dGPU / DRM"
+                      : "未检测到 GPU"}
                   </p>
                 </div>
 
@@ -562,20 +825,26 @@
                       style:width={`${Math.min(100, Math.max(0, liveMem))}%`}
                     ></div>
                   </div>
-                  <p class="mt-2 font-mono text-[11px] text-zinc-500">
+                  <div
+                    class="mt-2 space-y-0.5 font-mono text-[11px] text-zinc-500"
+                  >
                     {#if detail && detail.memory.totalKb > 0}
-                      {fmtKb(detail.memory.usedKb)} / {fmtKb(
-                        detail.memory.totalKb,
-                      )}
-                      {#if detail.memory.swapTotalKb > 0}
-                        · Swap {fmtKb(detail.memory.swapUsedKb)}/{fmtKb(
-                          detail.memory.swapTotalKb,
+                      <p class="truncate">
+                        {fmtKb(detail.memory.usedKb)} / {fmtKb(
+                          detail.memory.totalKb,
                         )}
+                      </p>
+                      {#if detail.memory.swapTotalKb > 0}
+                        <p class="truncate">
+                          Swap {fmtKb(detail.memory.swapUsedKb)} / {fmtKb(
+                            detail.memory.swapTotalKb,
+                          )}
+                        </p>
                       {/if}
                     {:else}
-                      -
+                      <p>-</p>
                     {/if}
-                  </p>
+                  </div>
                 </div>
 
                 <!-- Network live rate -->
@@ -633,7 +902,7 @@
                   <div class="divide-y divide-zinc-800/60">
                     {#each detail.disks as d (d.mount)}
                       <div
-                        class="grid grid-cols-[minmax(80px,1fr)_minmax(100px,1.2fr)_140px_90px] items-center gap-2 px-3 py-2 text-xs"
+                        class="grid grid-cols-[minmax(72px,0.7fr)_minmax(100px,1.2fr)_minmax(160px,auto)_100px] items-center gap-3 px-3 py-2 text-xs"
                       >
                         <span
                           class="truncate font-mono text-zinc-200"
@@ -648,7 +917,7 @@
                           {d.fs}
                         </span>
                         <span
-                          class="text-right font-mono text-[11px] text-zinc-400"
+                          class="whitespace-nowrap text-right font-mono text-[11px] text-zinc-400"
                         >
                           {fmtKb(d.usedKb)} / {fmtKb(d.sizeKb)}
                         </span>
@@ -689,10 +958,35 @@
                   <div class="divide-y divide-zinc-800/60 text-xs">
                     {#each detail.networks as net (net.iface)}
                       <div
-                        class="flex items-center justify-between gap-3 px-3 py-1.5 font-mono"
+                        class="grid grid-cols-[minmax(72px,0.6fr)_minmax(140px,1.6fr)_auto] items-center gap-3 px-3 py-1.5 font-mono"
                       >
-                        <span class="text-zinc-200">{net.iface}</span>
-                        <div class="flex items-center gap-4 text-[11px]">
+                        <span class="truncate text-zinc-200">{net.iface}</span>
+                        <div
+                          class="min-w-0 space-y-0.5 text-[11px] text-zinc-500"
+                          title={[
+                            net.ip ? `IP: ${net.ip}` : "",
+                            net.ipv6 ? `IPv6: ${net.ipv6}` : "",
+                            net.gateway ? `GW: ${net.gateway}` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || undefined}
+                        >
+                          {#if net.ip || net.gateway}
+                            <p class="truncate">
+                              {net.ip || "-"}{net.gateway
+                                ? ` · GW ${net.gateway}`
+                                : ""}
+                            </p>
+                          {/if}
+                          {#if net.ipv6}
+                            <p class="truncate text-zinc-500/90">
+                              IPv6 {net.ipv6}
+                            </p>
+                          {/if}
+                        </div>
+                        <div
+                          class="flex items-center justify-end gap-4 whitespace-nowrap text-[11px]"
+                        >
                           <span class="text-sky-300"
                             >RX {formatSize(net.rxBytes)}</span
                           >
@@ -759,41 +1053,54 @@
                     class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
                   >
                     <tr>
-                      <th class="px-2.5 py-2 font-medium">PID</th>
-                      <th class="px-2.5 py-2 font-medium">USER</th>
-                      <th class="px-2.5 py-2 text-right font-medium">CPU%</th>
-                      <th class="px-2.5 py-2 text-right font-medium">MEM%</th>
-                      <th class="px-2.5 py-2 text-right font-medium">RSS</th>
-                      <th class="px-2.5 py-2 font-medium">COMMAND</th>
+                      <th class="px-2.5 py-2 text-center font-medium">PID</th>
+                      <th class="px-2.5 py-2 text-center font-medium">USER</th>
+                      <th class="px-2.5 py-2 text-center font-medium">CPU%</th>
+                      <th class="px-2.5 py-2 text-center font-medium">MEM%</th>
+                      <th class="px-2.5 py-2 text-center font-medium">RSS</th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        COMMAND
+                      </th>
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-zinc-800/60">
                     {#each filteredProcesses as p (p.pid)}
                       <tr class="hover:bg-zinc-800/40">
-                        <td class="px-2.5 py-1.5 text-zinc-400">{p.pid}</td>
-                        <td class="px-2.5 py-1.5 text-zinc-300">{p.user}</td>
                         <td
-                          class="px-2.5 py-1.5 text-right tabular-nums {pctTextColor(
+                          class="cursor-pointer px-2.5 py-1.5 text-center text-zinc-400 hover:text-indigo-300"
+                          onclick={() => void copyCell(String(p.pid))}
+                        >
+                          {p.pid}
+                        </td>
+                        <td
+                          class="cursor-pointer px-2.5 py-1.5 text-center text-zinc-300 hover:text-indigo-300"
+                          onclick={() => void copyCell(p.user)}
+                        >
+                          {p.user}
+                        </td>
+                        <td
+                          class="px-2.5 py-1.5 text-center tabular-nums {pctTextColor(
                             p.cpu,
                           )}"
                         >
                           {p.cpu.toFixed(1)}
                         </td>
                         <td
-                          class="px-2.5 py-1.5 text-right tabular-nums {pctTextColor(
+                          class="px-2.5 py-1.5 text-center tabular-nums {pctTextColor(
                             p.mem,
                           )}"
                         >
                           {p.mem.toFixed(1)}
                         </td>
                         <td
-                          class="px-2.5 py-1.5 text-right tabular-nums text-zinc-400"
+                          class="px-2.5 py-1.5 text-center tabular-nums text-zinc-400"
                         >
                           {fmtKb(p.rssKb)}
                         </td>
                         <td
-                          class="max-w-[360px] select-text truncate px-2.5 py-1.5 text-zinc-200"
+                          class="max-w-[360px] cursor-pointer select-text truncate px-2.5 py-1.5 text-zinc-200 hover:text-indigo-300"
                           title={p.command}
+                          onclick={() => void copyCell(p.command)}
                         >
                           {p.command}
                         </td>
@@ -803,7 +1110,7 @@
                 </table>
               </div>
             {/if}
-          {:else}
+          {:else if activeTab === "containers"}
             <!-- Containers tab -->
             {#if containersLoading && !containersData}
               <div
@@ -875,7 +1182,7 @@
                 <!-- Filter & Sort toolbar -->
                 <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
                   <div
-                    class="flex min-w-[180px] flex-1 items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
+                    class="flex h-8 min-w-[180px] flex-1 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 focus-within:border-indigo-500/70"
                   >
                     <SearchIcon size="13" class="shrink-0 text-zinc-500" />
                     <input
@@ -954,45 +1261,53 @@
                     class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
                   >
                     <table
-                      class="w-full min-w-[920px] table-fixed border-collapse text-left text-xs"
+                      class="w-full min-w-[940px] table-fixed border-collapse text-left text-xs"
                     >
                       <colgroup>
-                        <col class="w-[22%]" />
+                        <col class="w-[21%]" />
                         <col class="w-[10%]" />
                         <col class="w-[7%]" />
+                        <col class="w-[13%]" />
                         <col class="w-[14%]" />
-                        <col class="w-[14%]" />
+                        <col class="w-[17%]" />
                         <col class="w-[18%]" />
-                        <col class="w-[15%]" />
                       </colgroup>
                       <thead
                         class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
                       >
                         <tr>
-                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                          <th
+                            class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
+                          >
                             {t($lang, "monitor.ctrColContainer")}
                           </th>
-                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                          <th
+                            class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
+                          >
                             {t($lang, "monitor.ctrColState")}
                           </th>
                           <th
-                            class="whitespace-nowrap px-2.5 py-2 text-right font-medium"
+                            class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
                           >
                             CPU%
                           </th>
                           <th
-                            class="whitespace-nowrap px-2.5 py-2 text-right font-medium"
+                            class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
                           >
                             {t($lang, "monitor.ctrColMem")}
                           </th>
-                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                          <th
+                            class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
+                          >
                             {t($lang, "monitor.ctrColIo")}
                           </th>
-                          <th class="whitespace-nowrap px-2.5 py-2 font-medium">
+                          <th
+                            class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
+                          >
                             {t($lang, "monitor.ctrColPorts")}
                           </th>
                           <th
-                            class="whitespace-nowrap px-2.5 py-2 text-right font-medium"
+                            class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
                           >
                             {t($lang, "monitor.ctrColActions")}
                           </th>
@@ -1003,29 +1318,40 @@
                           {@const badge = containerStateBadge(c.state)}
                           {@const isRunning = c.state === "running"}
                           {@const busy = !!busyContainerIds[c.id]}
-                          <tr class="hover:bg-zinc-800/40">
+                          {@const pubPorts = parsePublishedPorts(c.ports)}
+                          <tr
+                            class="hover:bg-zinc-800/40"
+                            ondblclick={() => {
+                              if (!isRunning || busy) return;
+                              const target = toContainerTarget(c);
+                              if (target) onOpenContainerTerminal?.(target);
+                            }}
+                          >
                             <td class="px-2.5 py-2">
                               <div class="flex items-center gap-1.5">
                                 <span
-                                  class="select-text truncate font-medium text-zinc-100"
+                                  class="cursor-pointer select-text truncate font-medium text-zinc-100 hover:text-indigo-300"
                                   title={c.name}
+                                  onclick={() => void copyCell(c.name)}
                                 >
                                   {c.name}
                                 </span>
                                 <span
-                                  class="shrink-0 rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-400"
+                                  class="shrink-0 cursor-pointer rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-400 hover:text-indigo-300"
+                                  onclick={() => void copyCell(c.id)}
                                 >
                                   {c.id}
                                 </span>
                               </div>
                               <div
-                                class="mt-0.5 select-text truncate font-mono text-[11px] text-zinc-500"
+                                class="mt-0.5 cursor-pointer select-text truncate font-mono text-[11px] text-zinc-500 hover:text-indigo-300"
                                 title={c.image}
+                                onclick={() => void copyCell(c.image)}
                               >
                                 {c.image}
                               </div>
                             </td>
-                            <td class="px-2.5 py-2">
+                            <td class="px-2.5 py-2 text-center">
                               <span
                                 class="inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[11px] {badge.pill}"
                                 title={c.status || c.state}
@@ -1043,13 +1369,13 @@
                               </div>
                             </td>
                             <td
-                              class="whitespace-nowrap px-2.5 py-2 text-right font-mono tabular-nums {isRunning
+                              class="whitespace-nowrap px-2.5 py-2 text-center font-mono tabular-nums {isRunning
                                 ? pctTextColor(c.cpuPercent)
                                 : 'text-zinc-500'}"
                             >
                               {isRunning ? `${c.cpuPercent.toFixed(1)}%` : "-"}
                             </td>
-                            <td class="px-2.5 py-2 text-right font-mono">
+                            <td class="px-2.5 py-2 text-center font-mono">
                               {#if isRunning && c.memUsage}
                                 <div
                                   class="tabular-nums {pctTextColor(
@@ -1068,7 +1394,9 @@
                                 <span class="text-zinc-500">-</span>
                               {/if}
                             </td>
-                            <td class="px-2.5 py-2 font-mono text-[10px]">
+                            <td
+                              class="px-2.5 py-2 text-center font-mono text-[10px]"
+                            >
                               {#if isRunning && (c.netIo || c.blockIo)}
                                 <div
                                   class="truncate text-sky-300/90"
@@ -1087,17 +1415,20 @@
                               {/if}
                             </td>
                             <td
-                              class="px-2.5 py-2 font-mono text-[11px] text-zinc-400"
+                              class="px-2.5 py-2 text-center font-mono text-[11px] text-zinc-400"
                             >
                               <div
-                                class="select-text truncate"
+                                class="cursor-pointer select-text truncate hover:text-indigo-300"
                                 title={c.ports || undefined}
+                                onclick={() => void copyCell(c.ports)}
                               >
                                 {c.ports || "-"}
                               </div>
                             </td>
                             <td class="whitespace-nowrap px-2.5 py-2">
-                              <div class="flex items-center justify-end gap-1">
+                              <div
+                                class="flex items-center justify-center gap-1"
+                              >
                                 {#if isRunning}
                                   <button
                                     type="button"
@@ -1105,7 +1436,10 @@
                                     class="icon-btn !h-6 !w-6 text-red-400 hover:!bg-red-950/60 hover:text-red-300 disabled:opacity-40"
                                     title={t($lang, "monitor.ctrStop")}
                                     onclick={() =>
-                                      void handleContainerAction(c, "stop")}
+                                      (confirmContainerAction = {
+                                        container: c,
+                                        action: "stop",
+                                      })}
                                   >
                                     <SquareIcon size="12" />
                                   </button>
@@ -1127,7 +1461,10 @@
                                   class="icon-btn !h-6 !w-6 text-amber-400 hover:!bg-amber-950/60 hover:text-amber-300 disabled:opacity-40"
                                   title={t($lang, "monitor.ctrRestart")}
                                   onclick={() =>
-                                    void handleContainerAction(c, "restart")}
+                                    (confirmContainerAction = {
+                                      container: c,
+                                      action: "restart",
+                                    })}
                                 >
                                   <RotateCcwIcon
                                     size="12"
@@ -1163,6 +1500,21 @@
                                 >
                                   <FolderIcon size="12" />
                                 </button>
+                                <button
+                                  type="button"
+                                  disabled={!isRunning ||
+                                    busy ||
+                                    pubPorts.length === 0}
+                                  class="icon-btn !h-6 !w-6 text-indigo-400 hover:!bg-indigo-950/60 hover:text-indigo-300 disabled:opacity-30"
+                                  title={!isRunning
+                                    ? t($lang, "monitor.ctrNeedRunning")
+                                    : pubPorts.length === 0
+                                      ? t($lang, "monitor.ctrNoPorts")
+                                      : t($lang, "monitor.ctrVisit")}
+                                  onclick={() => handleVisitContainer(c)}
+                                >
+                                  <ExternalLinkIcon size="12" />
+                                </button>
                               </div>
                             </td>
                           </tr>
@@ -1173,9 +1525,310 @@
                 {/if}
               {/if}
             {/if}
+          {:else if activeTab === "connections"}
+            <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
+              <div
+                class="flex h-8 min-w-[160px] flex-1 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 focus-within:border-indigo-500/70"
+              >
+                <SearchIcon size="13" class="shrink-0 text-zinc-500" />
+                <input
+                  type="text"
+                  bind:value={connIpFilter}
+                  placeholder={t($lang, "monitor.connIpPh")}
+                  class="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
+                />
+                {#if connIpFilter}
+                  <button
+                    type="button"
+                    class="text-zinc-500 hover:text-zinc-200"
+                    onclick={() => (connIpFilter = "")}
+                  >
+                    <XIcon size="12" />
+                  </button>
+                {/if}
+              </div>
+              <div
+                class="flex h-8 w-36 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 focus-within:border-indigo-500/70"
+              >
+                <input
+                  type="text"
+                  bind:value={connPortFilter}
+                  placeholder={t($lang, "monitor.connPortPh")}
+                  class="min-w-0 flex-1 bg-transparent font-mono text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
+                />
+                {#if connPortFilter}
+                  <button
+                    type="button"
+                    class="text-zinc-500 hover:text-zinc-200"
+                    onclick={() => (connPortFilter = "")}
+                  >
+                    <XIcon size="12" />
+                  </button>
+                {/if}
+              </div>
+              <div class="tab-strip">
+                {#each [{ id: "all", label: t($lang, "monitor.connAll") }, { id: "inbound", label: t($lang, "monitor.connInbound") }, { id: "outbound", label: t($lang, "monitor.connOutbound") }, { id: "listen", label: t($lang, "monitor.connListen") }] as opt}
+                  <button
+                    type="button"
+                    class="tab-btn {connDirFilter === opt.id
+                      ? 'tab-btn-active'
+                      : ''}"
+                    onclick={() =>
+                      (connDirFilter = opt.id as
+                        "all" | "inbound" | "outbound" | "listen")}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            {#if connectionsError}
+              <p
+                class="mb-3 rounded border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300"
+              >
+                {connectionsError}
+              </p>
+            {/if}
+
+            {#if connectionsLoading && connectionsList.length === 0}
+              <div
+                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
+              >
+                <RefreshCwIcon size="14" class="animate-spin" />
+                <span>{t($lang, "common.loading")}</span>
+              </div>
+            {:else if filteredConnections.length === 0}
+              <div class="py-10 text-center text-xs text-zinc-500">
+                {t($lang, "monitor.connEmpty")}
+              </div>
+            {:else}
+              <div
+                class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
+              >
+                <table
+                  class="w-full min-w-[820px] table-fixed border-collapse text-left text-xs"
+                >
+                  <colgroup>
+                    <col class="w-[7%]" />
+                    <col class="w-[6%]" />
+                    <col class="w-[11%]" />
+                    <col class="w-[8%]" />
+                    <col class="w-[22%]" />
+                    <col class="w-[37%]" />
+                    <col class="w-[9%]" />
+                  </colgroup>
+                  <thead
+                    class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
+                  >
+                    <tr>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.connColDir")}
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.connColProto")}
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.connColRemote")}
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.connColLocal")}
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.connColProgram")}
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.connColExe")}
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.connColTime")}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody
+                    class="divide-y divide-zinc-800/60 font-mono text-[11px]"
+                  >
+                    {#each visibleConnections as conn (conn.key)}
+                      {@const b = connDirBadge(conn.direction)}
+                      <tr class="hover:bg-zinc-800/40">
+                        <td class="px-2.5 py-1.5 text-center">
+                          <span
+                            class="inline-flex rounded border px-1.5 py-0.5 text-[10px] {b.cls}"
+                          >
+                            {b.label}
+                          </span>
+                        </td>
+                        <td
+                          class="px-2.5 py-1.5 text-center uppercase text-zinc-400"
+                        >
+                          {conn.proto}
+                        </td>
+                        <td
+                          class="cursor-pointer select-text truncate px-2.5 py-1.5 text-center text-zinc-200 hover:text-indigo-300"
+                          title={`${conn.remoteAddr}:${conn.remotePort}`}
+                          onclick={() =>
+                            void copyCell(
+                              `${conn.remoteAddr}:${conn.remotePort}`,
+                            )}
+                        >
+                          {conn.remoteAddr}:{conn.remotePort}
+                        </td>
+                        <td
+                          class="cursor-pointer px-2.5 py-1.5 text-center text-zinc-300 hover:text-indigo-300"
+                          onclick={() => void copyCell(String(conn.localPort))}
+                        >
+                          {conn.localPort}
+                        </td>
+                        <td
+                          class="cursor-pointer select-text truncate px-2.5 py-1.5 text-zinc-200 hover:text-indigo-300"
+                          title={conn.program
+                            ? `${conn.program}${conn.pid ? ` (${conn.pid})` : ""}`
+                            : undefined}
+                          onclick={() => void copyCell(conn.program)}
+                        >
+                          {conn.program || "-"}{conn.pid
+                            ? ` (${conn.pid})`
+                            : ""}
+                        </td>
+                        <td
+                          class="cursor-pointer select-text truncate px-2.5 py-1.5 text-zinc-400 hover:text-indigo-300"
+                          title={conn.exePath || undefined}
+                          onclick={() => void copyCell(conn.exePath)}
+                        >
+                          {conn.exePath || "-"}
+                        </td>
+                        <td class="px-2.5 py-1.5 text-center text-zinc-400">
+                          {formatEpochTime(conn.seenAt)}
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+              <div
+                class="mt-2 flex items-center justify-between text-[11px] text-zinc-500"
+              >
+                <span>
+                  {t($lang, "monitor.connShowing", {
+                    shown: visibleConnections.length,
+                    total: filteredConnections.length,
+                  })}
+                </span>
+                {#if visibleConnections.length < filteredConnections.length}
+                  <button
+                    type="button"
+                    class="text-indigo-400 hover:text-indigo-300"
+                    onclick={() =>
+                      (connVisibleCount = Math.min(
+                        filteredConnections.length,
+                        connVisibleCount + CONN_PAGE_SIZE,
+                      ))}
+                  >
+                    {t($lang, "monitor.connLoadMore")}
+                  </button>
+                {/if}
+              </div>
+            {/if}
           {/if}
         </div>
       {/key}
     </div>
   </div>
 </Dialog>
+
+<Dialog
+  open={portPicker !== null}
+  onClose={() => (portPicker = null)}
+  z={80}
+  panelClass="w-full max-w-xs px-4"
+>
+  {#if portPicker}
+    <div
+      class="rounded-lg border border-zinc-700 bg-zinc-900 p-4 text-xs shadow-2xl"
+    >
+      <div class="mb-2 flex items-center justify-between">
+        <h4 class="font-medium text-zinc-100">
+          {t($lang, "monitor.ctrPickPort")}
+        </h4>
+        <button
+          type="button"
+          class="icon-btn !h-6 !w-6"
+          onclick={() => (portPicker = null)}
+        >
+          <XIcon size="14" />
+        </button>
+      </div>
+      <p class="mb-3 truncate font-mono text-[11px] text-zinc-400">
+        {portPicker.name}
+      </p>
+      <div class="flex flex-wrap gap-2">
+        {#each portPicker.ports as port}
+          <button
+            type="button"
+            class="btn-secondary-sm font-mono"
+            onclick={() => {
+              const name = portPicker?.name ?? "";
+              portPicker = null;
+              void createContainerProxy({
+                session: sessionName,
+                sid: activeId >= 0 ? activeId : null,
+                port,
+                label: name,
+              })
+                .then((res) =>
+                  window.open(withBase(res.url), "_blank", "noopener"),
+                )
+                .catch(toastError);
+            }}
+          >
+            :{port}
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
+</Dialog>
+
+<ConfirmDialog
+  open={confirmContainerAction !== null}
+  title={confirmContainerAction
+    ? t($lang, "monitor.ctrConfirmTitle", {
+        action: t(
+          $lang,
+          confirmContainerAction.action === "stop"
+            ? "monitor.ctrActStop"
+            : "monitor.ctrActRestart",
+        ),
+      })
+    : ""}
+  message={confirmContainerAction
+    ? t($lang, "monitor.ctrConfirmMsg", {
+        action: t(
+          $lang,
+          confirmContainerAction.action === "stop"
+            ? "monitor.ctrActStop"
+            : "monitor.ctrActRestart",
+        ),
+        name:
+          confirmContainerAction.container.name ||
+          confirmContainerAction.container.id,
+      })
+    : ""}
+  danger={confirmContainerAction?.action === "stop"}
+  confirmText={confirmContainerAction
+    ? t(
+        $lang,
+        confirmContainerAction.action === "stop"
+          ? "monitor.ctrStop"
+          : "monitor.ctrRestart",
+      )
+    : undefined}
+  on:confirm={() => {
+    const pending = confirmContainerAction;
+    confirmContainerAction = null;
+    if (pending) {
+      void handleContainerAction(pending.container, pending.action);
+    }
+  }}
+  on:cancel={() => (confirmContainerAction = null)}
+/>

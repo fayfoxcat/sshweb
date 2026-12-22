@@ -47,6 +47,9 @@ pub(crate) struct Sample {
     pub memory: f64,
     /// Root filesystem (`/`) disk usage percentage (0.0 to 100.0).
     pub disk: f64,
+    /// Primary GPU utilization percentage (0.0 to 100.0, discrete GPU
+    /// preferred), `None` if unavailable.
+    pub gpu: Option<f64>,
     /// Load average string (`"0.42 0.38 0.35"`), empty if unavailable.
     pub load: String,
     /// Download (host receive) rate in bytes/second.
@@ -110,6 +113,7 @@ impl SystemStats {
     pub(crate) fn sample(&self) -> Sample {
         let mut s = self.sample_with(|| (Counters::read(), memory_usage()));
         s.disk = disk_usage();
+        s.gpu = gpu_usage();
         s.load = load_average();
         s
     }
@@ -134,6 +138,7 @@ impl SystemStats {
             ),
             memory,
             disk: 0.0,
+            gpu: None,
             load: String::new(),
             down,
             up,
@@ -299,6 +304,62 @@ fn load_average() -> String {
     String::new()
 }
 
+/// Sample primary GPU utilization (0..100), preferring discrete GPUs
+/// (`nvidia-smi`, then non-Intel
+/// `/sys/class/drm/card*/device/gpu_busy_percent`).
+#[cfg(target_os = "linux")]
+fn gpu_usage() -> Option<f64> {
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                if let Ok(v) = first.trim().parse::<f64>() {
+                    return Some(v.clamp(0.0, 100.0));
+                }
+            }
+        }
+    }
+    let drm = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut fallback: Option<f64> = None;
+    for entry in drm.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if !s.starts_with("card") || s.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let busy_path = dev.join("gpu_busy_percent");
+        let Ok(raw) = std::fs::read_to_string(&busy_path) else {
+            continue;
+        };
+        let Ok(val) = raw.trim().parse::<f64>() else {
+            continue;
+        };
+        let val = val.clamp(0.0, 100.0);
+        let vendor = std::fs::read_to_string(dev.join("vendor"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if vendor != "0x8086" {
+            return Some(val);
+        }
+        if fallback.is_none() {
+            fallback = Some(val);
+        }
+    }
+    fallback
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_usage() -> Option<f64> {
+    None
+}
+
 // ---- Remote host statistics ----------------------------------------------
 
 /// Combined statistics for one host (local or remote), used by the nav bar
@@ -312,6 +373,9 @@ pub struct HostStats {
     /// Root filesystem (`/`) disk usage percentage (0.0 to 100.0).
     #[serde(default)]
     pub disk: f64,
+    /// Primary GPU utilization percentage (0.0 to 100.0), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<f64>,
     /// System load average (`1m 5m 15m`), empty when unavailable.
     #[serde(default)]
     pub load: String,
@@ -348,6 +412,7 @@ pub struct RemoteStatsTracker {
     tx: u64,
     memory: f64,
     disk: f64,
+    gpu: Option<f64>,
     load: String,
     prev_cpu: Option<(u64, u64)>,
     prev_rx: u64,
@@ -400,6 +465,13 @@ impl RemoteStatsTracker {
                     .and_then(|x| x.trim_end_matches('%').parse::<f64>().ok())
                 {
                     self.disk = pct.clamp(0.0, 100.0);
+                }
+            }
+            "GP" => {
+                if let Some(raw) = parts.next() {
+                    if let Ok(v) = raw.trim().trim_end_matches('%').parse::<f64>() {
+                        self.gpu = Some(v.clamp(0.0, 100.0));
+                    }
                 }
             }
             "LD" => {
@@ -457,6 +529,7 @@ impl RemoteStatsTracker {
             cpu,
             memory: self.memory,
             disk: self.disk,
+            gpu: self.gpu,
             load: self.load.clone(),
             down,
             up,
@@ -512,6 +585,7 @@ END {
 netstat -ibn 2>/dev/null | awk '$3 ~ /^<Link#/ && NF >= 10 { n=$1; gsub(/\*$/, "", n); if (n ~ /^lo[0-9]*$/ || seen[n]++) next; rx=$(NF-4); tx=$(NF-1); if (rx ~ /^[0-9]+$/ && tx ~ /^[0-9]+$/) printf "NR %s %s\n", rx, tx }'
 sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk 'NF >= 3 { printf "LD %s %s %s\n", $1, $2, $3 }'
 (df -Pk /System/Volumes/Data 2>/dev/null || df -Pk / 2>/dev/null) | awk 'NR==2 && $2+0 > 0 { printf "DK %.1f%%\n", ($2-$4)*100/$2 }'
+ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null | grep -oE '"(Device Utilization %|GPU Activity\(%\))"[ ]*=[ ]*[0-9]+' | grep -oE '[0-9]+' | awk 'BEGIN{m=-1}{if($1+0>m)m=$1+0}END{if(m>=0)printf "GP %.1f\n",(m>100?100:m)}'
 t1=$(date +%s 2>/dev/null)
 printf 'TS %s\n' "$t1"
 [ "$t1" = "$t0" ] && sleep 1
@@ -528,21 +602,88 @@ FILENAME ~ /\/loadavg$/ { printf "LD %s %s %s\n", $1, $2, $3 }
 END { if (!has && mt > 0) printf "MM %s %s\n", mt, free }
 ' /proc/stat /proc/meminfo /proc/net/dev /proc/loadavg 2>/dev/null
 df -P / 2>/dev/null | awk 'NR==2 { printf "DK %s\n", $5 }'
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1 | awk '{printf "GP %.1f\n", $1}'
+elif [ -x /usr/lib/wsl/lib/nvidia-smi ]; then
+  /usr/lib/wsl/lib/nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1 | awk '{printf "GP %.1f\n", $1}'
+else
+  fb=""
+  found=""
+  for g in /sys/class/drm/card*/device/gpu_busy_percent; do
+    [ -r "$g" ] || continue
+    v=$(cat "$(dirname "$g")/vendor" 2>/dev/null)
+    if [ "$v" != "0x8086" ]; then awk '{printf "GP %.1f\n", $1; exit}' "$g"; found=1; break; fi
+    [ -z "$fb" ] && fb="$g"
+  done
+  [ -z "$found" ] && [ -n "$fb" ] && awk '{printf "GP %.1f\n", $1; exit}' "$fb"
+fi
 printf 'TS %s\n' "$(date +%s 2>/dev/null)"
 sleep 1
 done
 fi"#;
 
+const WINDOWS_STATS_PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$ErrorActionPreference='SilentlyContinue'
+$ProgressPreference='SilentlyContinue'
+Add-Type -AssemblyName Microsoft.VisualBasic
+$ci=New-Object Microsoft.VisualBasic.Devices.ComputerInfo
+$hasNv=[bool](Get-Command nvidia-smi -CommandType Application)
+$prevBusy=$null;$prevTot=$null;$gpuTick=0;$lastGpu=$null
+while($true){
+$t0=[Environment]::TickCount
+$tm=[int64]($ci.TotalPhysicalMemory/1024)
+$am=[int64]($ci.AvailablePhysicalMemory/1024)
+if($tm -gt 0){"MM $tm $am"}
+[System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()|?{$_.NetworkInterfaceType -ne 'Loopback'}|%{
+$st=$_.GetIPStatistics()
+if($_.OperationalStatus -eq 'Up' -or $st.BytesReceived -gt 0 -or $st.BytesSent -gt 0){"NR $([int64]$st.BytesReceived) $([int64]$st.BytesSent)"}
+}
+$cd=[System.IO.DriveInfo]::GetDrives()|?{$_.Name -eq 'C:\' -and $_.IsReady -and $_.TotalSize -gt 0}|Select -First 1
+if($cd){"DK {0:F1}%" -f ((($cd.TotalSize-$cd.AvailableFreeSpace)/$cd.TotalSize)*100)}
+$pr=Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'"
+if($pr){
+$idle=[uint64]$pr.PercentIdleTime;$tot=[uint64]$pr.Timestamp_Sys100NS
+if($prevTot -ne $null -and $tot -gt $prevTot){
+$dt=$tot-$prevTot;$di=if($idle -ge $prevBusy){$idle-$prevBusy}else{0}
+"CP {0:F1}" -f [math]::Min(100,[math]::Max(0,(1.0-($di/$dt))*100.0))
+}
+$prevBusy=$idle;$prevTot=$tot
+}
+if($hasNv){
+$g=(& nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>$null|Select -First 1)
+if($g -match '^\s*\d+(\.\d+)?\s*$'){$lastGpu=$g.Trim()}
+}elseif(($gpuTick % 15) -eq 1){
+$cs=(Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage').CounterSamples
+$s=$cs|Measure CookedValue -Sum
+if($s -and $s.Count -gt 0){$lastGpu="{0:F1}" -f [math]::Min(100,[math]::Max(0,[double]$s.Sum))}
+}
+$gpuTick++
+if($lastGpu -ne $null){"GP $lastGpu"}
+"TS $([int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+$el=[Environment]::TickCount-$t0
+if($el -lt 1000){Start-Sleep -Milliseconds (1000-$el)}
+}"#;
+
 /// Open a second exec channel on the SSH connection that samples the remote
-/// host's `/proc` once per second.
+/// host's metrics once per second.
+///
+/// Linux / macOS run [`REMOTE_STATS_CMD`]; native Windows OpenSSH runs
+/// [`WINDOWS_STATS_PS`] via `-EncodedCommand`.
 ///
 /// The command keeps running until the channel is closed; the caller reads the
 /// data with [`russh::Channel::wait`] and feeds it to [`RemoteStatsDecoder`].
 pub(crate) async fn stats_channel(
+    target_key: &str,
     handle: &russh::client::Handle<crate::ssh::SshHandler>,
 ) -> anyhow::Result<russh::Channel<russh::client::Msg>> {
+    let os = crate::ssh::detect_remote_os_cached(target_key, handle).await;
     let channel = handle.channel_open_session().await?;
-    channel.exec(true, REMOTE_STATS_CMD).await?;
+    if os == crate::ssh::RemoteOs::Windows {
+        let cmd = crate::ssh::ps_encoded_cmd(WINDOWS_STATS_PS);
+        channel.exec(true, cmd.as_str()).await?;
+    } else {
+        channel.exec(true, REMOTE_STATS_CMD).await?;
+    }
     Ok(channel)
 }
 
@@ -651,6 +792,16 @@ mod tests {
         assert!((stats.memory - 87.5).abs() < 0.01);
         assert!((stats.down - 10.0).abs() < 0.01);
         assert!((stats.cpu - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn windows_stats_cmd_fits_cmd_exe_limit() {
+        let cmd = crate::ssh::ps_encoded_cmd(WINDOWS_STATS_PS);
+        assert!(
+            cmd.len() < 7500,
+            "WINDOWS_STATS_PS encoded command too long for cmd.exe: {} bytes",
+            cmd.len()
+        );
     }
 
     /// The `(down, up)` order and the 1 ms floor: a sample pair taken in the

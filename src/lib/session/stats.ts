@@ -9,6 +9,7 @@ export type StatsData = {
   cpu: number;
   memory: number;
   disk?: number;
+  gpu?: number | null;
   load?: string;
   up: number;
   down: number;
@@ -97,6 +98,7 @@ export function createStatsPolling() {
           cpu: data.cpu,
           memory: data.memory,
           disk: typeof data.disk === "number" ? data.disk : undefined,
+          gpu: typeof data.gpu === "number" ? data.gpu : null,
           load: typeof data.load === "string" ? data.load : "",
           up: data.up,
           down: data.down,

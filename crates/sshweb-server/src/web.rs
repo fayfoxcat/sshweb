@@ -215,9 +215,22 @@ fn backend() -> Router<Arc<ServerState>> {
         )
         .route("/ops/host-detail", get(ops::get_host_detail))
         .route("/ops/host-containers", get(ops::get_host_containers))
+        .route("/ops/host-connections", get(ops::get_host_connections))
         .route(
             "/ops/host-containers/action",
             axum::routing::post(ops::post_host_container_action),
+        )
+        .route(
+            "/ops/container-proxy",
+            axum::routing::post(ops::post_container_proxy),
+        )
+        .route(
+            "/proxy/{token}",
+            axum::routing::any(ops::proxy_container_root),
+        )
+        .route(
+            "/proxy/{token}/{*rest}",
+            axum::routing::any(ops::proxy_container_path),
         )
         .route(
             "/forwards",
@@ -455,6 +468,7 @@ async fn get_stats(
         cpu: sample.cpu,
         memory: sample.memory,
         disk: sample.disk,
+        gpu: sample.gpu,
         load: sample.load,
         up: sample.up,
         down: sample.down,

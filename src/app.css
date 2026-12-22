@@ -88,6 +88,33 @@
         @apply transition-colors;
     }
 
+    /* Prevent browser autofill from painting a bright white/grey background
+       over dark password and text inputs, while preserving the indigo focus
+       ring when the input is selected. */
+    input.input-base {
+        color-scheme: dark;
+    }
+
+    .input-base:-webkit-autofill,
+    .input-base:-webkit-autofill:hover,
+    .input-base:-webkit-autofill:active,
+    .input-base:autofill,
+    .input-base:autofill:hover {
+        -webkit-box-shadow: 0 0 0 1000px #111111 inset !important;
+        box-shadow: 0 0 0 1000px #111111 inset !important;
+        -webkit-text-fill-color: #e4e4e7 !important;
+        color: #e4e4e7 !important;
+        caret-color: #e4e4e7 !important;
+        transition: background-color 9999s ease-in-out 0s;
+    }
+
+    .input-base:-webkit-autofill:focus,
+    .input-base:autofill:focus {
+        -webkit-box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.5), 0 0 0 1000px #111111 inset !important;
+        box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.5), 0 0 0 1000px #111111 inset !important;
+        border-color: rgba(99, 102, 241, 0.7) !important;
+    }
+
     /* Native `<select class="input-base">` dropdowns: hide the browser's own
        arrow and draw a chevron at the same `right-2.5` position the custom
        dropdown components (JumpAuthInput / MAC) use, so every dropdown's hint
