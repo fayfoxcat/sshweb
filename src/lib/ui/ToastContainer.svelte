@@ -21,7 +21,7 @@
 
 <Portal>
   <div
-    class="fixed inset-x-0 top-14 z-[70] pointer-events-none flex justify-end p-4"
+    class="fixed inset-x-0 top-14 z-[200] pointer-events-none flex justify-end p-4"
   >
     <div class="w-full max-w-md" role="status" aria-live="polite">
       {#each $toastStore.slice().reverse() as toast (toast)}

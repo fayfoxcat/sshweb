@@ -150,6 +150,8 @@
       group: "",
       env: "",
       note: "",
+      protocol: "ssh",
+      baudRate: 115200,
       authMethod: "password",
       keyId: "",
     };
@@ -199,6 +201,13 @@
           group: editing.group ?? "",
           env: editing.env ?? "",
           note: editing.note ?? "",
+          protocol:
+            (editing.protocol ?? "ssh").toLowerCase() === "serial"
+              ? "serial"
+              : (editing.protocol ?? "ssh").toLowerCase() === "telnet"
+                ? "telnet"
+                : "ssh",
+          baudRate: editing.baudRate ?? 115200,
           authMethod: (editing.authMethod as "password" | "key") || "password",
           keyId: editing.keyId ?? "",
         };
@@ -242,14 +251,30 @@
       group: form.group,
       env: form.env,
       note: form.note,
+      protocol:
+        form.protocol === "serial"
+          ? "serial"
+          : form.protocol === "telnet"
+            ? "telnet"
+            : "ssh",
+      baudRate:
+        form.protocol === "serial"
+          ? Number(form.baudRate) || 115200
+          : undefined,
       authMethod: form.authMethod,
       keyId: form.keyId,
     };
   }
 
   function formError(): string | null {
-    if (!form.host || !form.username) return t($lang, "servers.errHostUser");
-    if (form.authMethod === "key" && !form.keyId) {
+    const isTelnet = form.protocol === "telnet";
+    const isSerial = form.protocol === "serial";
+    if (!form.host || (!isTelnet && !isSerial && !form.username)) {
+      return isSerial
+        ? t($lang, "servers.errSerialDevice")
+        : t($lang, "servers.errHostUser");
+    }
+    if (!isTelnet && !isSerial && form.authMethod === "key" && !form.keyId) {
       return t($lang, "servers.errKeyRequired");
     }
     return null;
@@ -269,6 +294,7 @@
   }
 
   function guardPassword(): boolean {
+    if (form.protocol === "telnet" || form.protocol === "serial") return false;
     if (form.authMethod === "password" && !resolvedPassword()) {
       makeToast({ kind: "error", message: t($lang, "servers.errPassword") });
       return true;
@@ -384,8 +410,14 @@
   }
 </script>
 
-{#snippet fieldGrid(fields: FieldSpec[], cols: 2 | 3)}
-  <div class="grid gap-3 {cols === 2 ? 'grid-cols-2' : 'grid-cols-3'}">
+{#snippet fieldGrid(fields: FieldSpec[], cols: 2 | 3 | 4)}
+  <div
+    class="grid gap-3 {cols === 4
+      ? 'grid-cols-2 sm:grid-cols-4'
+      : cols === 2
+        ? 'grid-cols-2'
+        : 'grid-cols-3'}"
+  >
     {#each fields as f (f.labelKey)}
       {@const key = f.key}
       <label class="field">
@@ -427,300 +459,489 @@
 <OverlayMenu
   title={editing ? t($lang, "servers.editTitle") : t($lang, "servers.addTitle")}
   showCloseButton
-  maxWidth={672}
+  maxWidth={920}
+  fixedHeight
   {open}
   on:close={cancelForm}
 >
   <form
-    class="flex flex-col gap-4"
+    class="flex min-h-0 flex-1 flex-col gap-3"
     onsubmit={(event) => {
       event.preventDefault();
       void submitForm();
     }}
   >
-    <div class="section">
-      {@render fieldGrid(BASIC_FIELDS, 3)}
+    <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pr-1">
+      <!-- Common metadata (always visible across protocols) -->
+      <div class="section">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <label class="field">
+            <span>{t($lang, "servers.labelGroup")}</span>
+            <input
+              class="input-base"
+              type="text"
+              list="sshweb-server-groups"
+              bind:value={form.group}
+              placeholder={t($lang, "servers.phGroup")}
+            />
+            <datalist id="sshweb-server-groups">
+              {#each existingGroups as g}
+                <option value={g}></option>
+              {/each}
+            </datalist>
+          </label>
+          <label class="field">
+            <span>{t($lang, "servers.labelEnv")}</span>
+            <select class="input-base" bind:value={form.env}>
+              <option value="">{t($lang, "servers.envNone")}</option>
+              <option value="prod">{t($lang, "servers.envProd")}</option>
+              <option value="staging">{t($lang, "servers.envStaging")}</option>
+              <option value="dev">{t($lang, "servers.envDev")}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>{t($lang, "servers.labelNote")}</span>
+            <input
+              class="input-base"
+              type="text"
+              bind:value={form.note}
+              placeholder={t($lang, "servers.phNote")}
+            />
+          </label>
+        </div>
 
-      {#if form.authMethod === "password"}
-        <label class="field">
-          <span>{t($lang, "servers.labelPassword")}</span>
-          <input
-            class="input-base"
-            type="password"
-            autocomplete="off"
-            bind:value={form.password}
-            placeholder={editing
-              ? t($lang, "servers.keepPwd")
-              : t($lang, "servers.sshPwd")}
-          />
-        </label>
-      {:else}
-        <div class="flex flex-col gap-2">
-          <div class="flex items-end gap-2">
-            <label class="field min-w-0 flex-1">
-              <span>{t($lang, "servers.labelKey")}</span>
-              <select
+        <div class="flex items-center gap-2 pt-1 text-xs">
+          <span class="text-zinc-400">{t($lang, "servers.labelProtocol")}</span>
+          <div class="tab-strip inline-flex">
+            <button
+              type="button"
+              class="tab-btn {form.protocol !== 'telnet' &&
+              form.protocol !== 'serial'
+                ? 'tab-btn-active'
+                : ''}"
+              onclick={() => {
+                form.protocol = "ssh";
+                if (form.port === 23) form.port = DEFAULT_SSH_PORT;
+              }}
+            >
+              SSH
+            </button>
+            <button
+              type="button"
+              class="tab-btn {form.protocol === 'telnet'
+                ? 'tab-btn-active'
+                : ''}"
+              onclick={() => {
+                form.protocol = "telnet";
+                if (form.port === DEFAULT_SSH_PORT) form.port = 23;
+              }}
+            >
+              Telnet
+            </button>
+            <button
+              type="button"
+              class="tab-btn {form.protocol === 'serial'
+                ? 'tab-btn-active'
+                : ''}"
+              onclick={() => {
+                form.protocol = "serial";
+                if (!form.baudRate) form.baudRate = 115200;
+              }}
+            >
+              Serial
+            </button>
+          </div>
+        </div>
+
+        {#if form.protocol === "serial"}
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <label class="field">
+              <span>{t($lang, "servers.labelName")}</span>
+              <input
                 class="input-base"
-                bind:value={form.keyId}
-                bind:clientWidth={keySelectWidth}
-              >
-                <option value="">{t($lang, "servers.selectKey")}</option>
-                {#each $keys as k}
-                  <option value={k.id}
-                    >{k.name} · {shortFingerprint(
-                      k.fingerprint,
-                      keyFpMax,
-                    )}</option
-                  >
+                type="text"
+                bind:value={form.name}
+                placeholder={t($lang, "servers.phName")}
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.serialDevice")}</span>
+              <input
+                class="input-base font-mono"
+                type="text"
+                bind:value={form.host}
+                placeholder="/dev/ttyUSB0"
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.serialBaud")}</span>
+              <select class="input-base font-mono" bind:value={form.baudRate}>
+                {#each [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400] as b}
+                  <option value={b}>{b}</option>
                 {/each}
               </select>
             </label>
-            <button
-              type="button"
-              class="btn-mini"
-              onclick={copyPublicKey}
-              title={t($lang, "servers.copyPubkey")}
-              >{t($lang, "servers.copyPubkey")}</button
-            >
-            <button
-              type="button"
-              class="btn-mini"
-              onclick={() => (keyNameOpen = true)}
-              title={t($lang, "servers.genKey")}
-              >{t($lang, "servers.genKey")}</button
-            >
-            <button
-              type="button"
-              class="btn-mini"
-              onclick={startInstall}
-              title={t($lang, "servers.installKey")}
-              >{t($lang, "servers.installKey")}</button
-            >
+            <label class="field">
+              <span>{t($lang, "servers.labelEncoding")}</span>
+              <select class="input-base" bind:value={form.encoding}>
+                {#each TERMINAL_ENCODINGS as enc}
+                  <option value={enc}>{enc}</option>
+                {/each}
+              </select>
+            </label>
           </div>
-          {#if $keys.length === 0}
-            <p class="text-xs text-zinc-500">{t($lang, "servers.noKeys")}</p>
+        {:else if form.protocol === "telnet"}
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <label class="field">
+              <span>{t($lang, "servers.labelName")}</span>
+              <input
+                class="input-base"
+                type="text"
+                bind:value={form.name}
+                placeholder={t($lang, "servers.phName")}
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelHost")}</span>
+              <input
+                class="input-base"
+                type="text"
+                bind:value={form.host}
+                placeholder="192.168.1.10"
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelPort")}</span>
+              <input
+                class="input-base"
+                type="number"
+                min="1"
+                max="65535"
+                bind:value={form.port}
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelEncoding")}</span>
+              <select class="input-base" bind:value={form.encoding}>
+                {#each TERMINAL_ENCODINGS as enc}
+                  <option value={enc}>{enc}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelUser")}</span>
+              <input
+                class="input-base"
+                type="text"
+                bind:value={form.username}
+                placeholder="admin"
+              />
+            </label>
+          </div>
+        {:else}
+          <!-- SSH Row 1: 名称 / 主机 / 端口 / 终端编码 -->
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <label class="field">
+              <span>{t($lang, "servers.labelName")}</span>
+              <input
+                class="input-base"
+                type="text"
+                bind:value={form.name}
+                placeholder={t($lang, "servers.phName")}
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelHost")}</span>
+              <input
+                class="input-base"
+                type="text"
+                bind:value={form.host}
+                placeholder="192.168.1.10"
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelPort")}</span>
+              <input
+                class="input-base"
+                type="number"
+                min="1"
+                max="65535"
+                bind:value={form.port}
+              />
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelEncoding")}</span>
+              <select class="input-base" bind:value={form.encoding}>
+                {#each TERMINAL_ENCODINGS as enc}
+                  <option value={enc}>{enc}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+
+          <!-- SSH Row 2: 认证方式 / 用户名 / 密码(或密钥) / 启动目录 -->
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <label class="field">
+              <span>{t($lang, "servers.authMethod")}</span>
+              <select class="input-base" bind:value={form.authMethod}>
+                <option value="password"
+                  >{t($lang, "servers.authPassword")}</option
+                >
+                <option value="key">{t($lang, "servers.authKey")}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>{t($lang, "servers.labelUser")}</span>
+              <input
+                class="input-base"
+                type="text"
+                bind:value={form.username}
+                placeholder="root"
+              />
+            </label>
+            {#if form.authMethod === "password"}
+              <label class="field">
+                <span>{t($lang, "servers.labelPassword")}</span>
+                <input
+                  class="input-base"
+                  type="password"
+                  autocomplete="off"
+                  bind:value={form.password}
+                  placeholder={editing
+                    ? t($lang, "servers.keepPwd")
+                    : t($lang, "servers.sshPwd")}
+                />
+              </label>
+            {:else}
+              <label class="field">
+                <span>{t($lang, "servers.labelKey")}</span>
+                <select
+                  class="input-base"
+                  bind:value={form.keyId}
+                  bind:clientWidth={keySelectWidth}
+                >
+                  <option value="">{t($lang, "servers.selectKey")}</option>
+                  {#each $keys as k}
+                    <option value={k.id}
+                      >{k.name} · {shortFingerprint(
+                        k.fingerprint,
+                        keyFpMax,
+                      )}</option
+                    >
+                  {/each}
+                </select>
+              </label>
+            {/if}
+            <label class="field">
+              <span>{t($lang, "servers.startupDirLabel")}</span>
+              <input
+                class="input-base"
+                bind:value={form.startupDir}
+                placeholder={t($lang, "servers.startupDirPlaceholder")}
+              />
+            </label>
+          </div>
+
+          {#if form.authMethod !== "password"}
+            <div class="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                class="btn-mini"
+                onclick={copyPublicKey}
+                title={t($lang, "servers.copyPubkey")}
+                >{t($lang, "servers.copyPubkey")}</button
+              >
+              <button
+                type="button"
+                class="btn-mini"
+                onclick={() => (keyNameOpen = true)}
+                title={t($lang, "servers.genKey")}
+                >{t($lang, "servers.genKey")}</button
+              >
+              <button
+                type="button"
+                class="btn-mini"
+                onclick={startInstall}
+                title={t($lang, "servers.installKey")}
+                >{t($lang, "servers.installKey")}</button
+              >
+            </div>
+          {/if}
+        {/if}
+      </div>
+
+      {#if form.protocol !== "telnet" && form.protocol !== "serial"}
+        <div class="section">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div class="min-w-0">
+              <StartupSnippet bind:value={form.startup} />
+            </div>
+            <div class="flex min-w-0 flex-col gap-1.5">
+              <p class="section-title">{t($lang, "servers.mac")}</p>
+              <div class="relative">
+                <button
+                  type="button"
+                  class="input-base flex items-center pr-8"
+                  onclick={() => (macMenuOpen = !macMenuOpen)}
+                >
+                  <span class="min-w-0 flex-1 truncate">
+                    {form.macs.length === MAC_ALGORITHMS.length
+                      ? t($lang, "servers.macAll")
+                      : form.macs.length === 0
+                        ? t($lang, "servers.macDefault")
+                        : t($lang, "servers.macSelected", {
+                            n: form.macs.length,
+                          })}
+                  </span>
+                </button>
+                <ChevronDownIcon
+                  size="14"
+                  class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500"
+                />
+                {#if macMenuOpen}
+                  <div
+                    class="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-lg"
+                  >
+                    {#each MAC_ALGORITHMS as algo}
+                      <label
+                        class="flex cursor-pointer items-center gap-2 px-3 py-1 text-sm text-zinc-300 hover:bg-zinc-800"
+                      >
+                        <input
+                          type="checkbox"
+                          class="accent-indigo-500"
+                          checked={form.macs.includes(algo)}
+                          onchange={() => toggleMac(algo)}
+                        />
+                        <span class="truncate font-mono text-xs">{algo}</span>
+                      </label>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Jump host chain -->
+        <div class="section">
+          <div class="flex items-center justify-between">
+            <div>
+              <p class="section-title">{t($lang, "servers.chain")}</p>
+              <p class="section-desc">{t($lang, "servers.chainDesc")}</p>
+            </div>
+            <button
+              type="button"
+              class="btn-secondary"
+              onclick={() =>
+                (form.hosts = [
+                  ...form.hosts,
+                  {
+                    host: "",
+                    port: DEFAULT_SSH_PORT,
+                    username: "",
+                    password: "",
+                  },
+                ])}
+            >
+              {t($lang, "servers.chainAdd")}
+            </button>
+          </div>
+          {#if form.hosts.length > 0}
+            {#each form.hosts as jump, i (i)}
+              <div class="jump-row">
+                <input
+                  class="input-base min-w-0 flex-[3]"
+                  placeholder={t($lang, "servers.labelHost")}
+                  bind:value={jump.host}
+                />
+                <input
+                  class="input-base !w-[5.3rem] shrink-0"
+                  type="number"
+                  placeholder={t($lang, "servers.labelPort")}
+                  bind:value={jump.port}
+                />
+                <input
+                  class="input-base min-w-0 flex-[2]"
+                  placeholder={t($lang, "servers.labelUser")}
+                  bind:value={jump.username}
+                />
+                <div class="min-w-0 flex-[3]">
+                  <JumpAuthInput
+                    keys={$keys}
+                    bind:password={jump.password}
+                    bind:keyId={jump.keyId}
+                    placeholder={t($lang, "servers.jumpAuthPlaceholder")}
+                  />
+                </div>
+                <button
+                  type="button"
+                  class="icon-btn-sm shrink-0 text-red-400"
+                  onclick={() =>
+                    (form.hosts = form.hosts.filter((_, j) => j !== i))}
+                  title={t($lang, "servers.chainRemove")}
+                >
+                  <TrashIcon size="14" />
+                </button>
+              </div>
+            {/each}
+          {/if}
+        </div>
+
+        <!-- Outbound proxy -->
+        <div class="section">
+          <label class="flex items-center gap-2">
+            <input
+              type="checkbox"
+              class="accent-indigo-500"
+              bind:checked={form.proxyEnabled}
+            />
+            <p class="section-title">{t($lang, "servers.proxy")}</p>
+          </label>
+          {#if form.proxyEnabled}
+            {@render fieldGrid(PROXY_FIELDS.slice(0, 4), 4)}
+            {@render fieldGrid(PROXY_FIELDS.slice(4), 2)}
+          {/if}
+        </div>
+
+        <!-- Inbound SOCKS5 tunnel -->
+        <div class="section">
+          <label class="flex items-center gap-2">
+            <input
+              type="checkbox"
+              class="accent-indigo-500"
+              bind:checked={form.socks5Enabled}
+            />
+            <p class="section-title">{t($lang, "servers.socks5Tunnel")}</p>
+          </label>
+          {#if form.socks5Enabled}
+            {@render fieldGrid(SOCKS5_FIELDS, 3)}
           {/if}
         </div>
       {/if}
 
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <label class="field">
-          <span>{t($lang, "servers.labelGroup")}</span>
-          <input
-            class="input-base"
-            type="text"
-            list="sshweb-server-groups"
-            bind:value={form.group}
-            placeholder={t($lang, "servers.phGroup")}
-          />
-          <datalist id="sshweb-server-groups">
-            {#each existingGroups as g}
-              <option value={g}></option>
-            {/each}
-          </datalist>
-        </label>
-        <label class="field">
-          <span>{t($lang, "servers.labelEnv")}</span>
-          <select class="input-base" bind:value={form.env}>
-            <option value="">{t($lang, "servers.envNone")}</option>
-            <option value="prod">{t($lang, "servers.envProd")}</option>
-            <option value="staging">{t($lang, "servers.envStaging")}</option>
-            <option value="dev">{t($lang, "servers.envDev")}</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>{t($lang, "servers.labelNote")}</span>
-          <input
-            class="input-base"
-            type="text"
-            bind:value={form.note}
-            placeholder={t($lang, "servers.phNote")}
-          />
-        </label>
-      </div>
-    </div>
-
-    <div class="section">
-      <label class="field">
-        <span>{t($lang, "servers.startupDirLabel")}</span>
-        <input
-          class="input-base"
-          bind:value={form.startupDir}
-          placeholder={t($lang, "servers.startupDirPlaceholder")}
-        />
-      </label>
-      <p class="section-desc">{t($lang, "servers.startupDirDesc")}</p>
-    </div>
-
-    <div class="section">
-      <StartupSnippet bind:value={form.startup} />
-    </div>
-
-    <div class="section">
-      <p class="section-title">{t($lang, "servers.mac")}</p>
-      <div class="relative">
-        <button
-          type="button"
-          class="input-base flex items-center pr-8"
-          onclick={() => (macMenuOpen = !macMenuOpen)}
+      {#if formSystem}
+        <div
+          class="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5"
+          data-testid="servers-system"
         >
-          <span class="min-w-0 flex-1 truncate">
-            {form.macs.length === MAC_ALGORITHMS.length
-              ? t($lang, "servers.macAll")
-              : form.macs.length === 0
-                ? t($lang, "servers.macDefault")
-                : t($lang, "servers.macSelected", { n: form.macs.length })}
-          </span>
-        </button>
-        <ChevronDownIcon
-          size="14"
-          class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500"
-        />
-        {#if macMenuOpen}
-          <div
-            class="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-lg"
-          >
-            {#each MAC_ALGORITHMS as algo}
-              <label
-                class="flex cursor-pointer items-center gap-2 px-3 py-1 text-sm text-zinc-300 hover:bg-zinc-800"
-              >
-                <input
-                  type="checkbox"
-                  class="accent-indigo-500"
-                  checked={form.macs.includes(algo)}
-                  onchange={() => toggleMac(algo)}
-                />
-                <span class="truncate font-mono text-xs">{algo}</span>
-              </label>
-            {/each}
-          </div>
-        {/if}
-      </div>
-    </div>
-
-    <!-- Jump host chain -->
-    <div class="section">
-      <div class="flex items-center justify-between">
-        <div>
-          <p class="section-title">{t($lang, "servers.chain")}</p>
-          <p class="section-desc">{t($lang, "servers.chainDesc")}</p>
-        </div>
-        <button
-          type="button"
-          class="btn-secondary"
-          onclick={() =>
-            (form.hosts = [
-              ...form.hosts,
-              {
-                host: "",
-                port: DEFAULT_SSH_PORT,
-                username: "",
-                password: "",
-              },
-            ])}
-        >
-          {t($lang, "servers.chainAdd")}
-        </button>
-      </div>
-      {#if form.hosts.length > 0}
-        {#each form.hosts as jump, i (i)}
-          <div class="jump-row">
-            <input
-              class="input-base min-w-0 flex-[3]"
-              placeholder={t($lang, "servers.labelHost")}
-              bind:value={jump.host}
-            />
-            <input
-              class="input-base !w-[5.3rem] shrink-0"
-              type="number"
-              placeholder={t($lang, "servers.labelPort")}
-              bind:value={jump.port}
-            />
-            <input
-              class="input-base min-w-0 flex-[2]"
-              placeholder={t($lang, "servers.labelUser")}
-              bind:value={jump.username}
-            />
-            <div class="min-w-0 flex-[3]">
-              <JumpAuthInput
-                keys={$keys}
-                bind:password={jump.password}
-                bind:keyId={jump.keyId}
-                placeholder={t($lang, "servers.jumpAuthPlaceholder")}
-              />
-            </div>
-            <button
-              type="button"
-              class="icon-btn-sm shrink-0 text-red-400"
-              onclick={() =>
-                (form.hosts = form.hosts.filter((_, j) => j !== i))}
-              title={t($lang, "servers.chainRemove")}
+          <DistroIcon system={formSystem} />
+          <div class="min-w-0 flex-1">
+            <p
+              class="truncate text-xs text-zinc-300"
+              title={distroTitle(formSystem)}
             >
-              <TrashIcon size="14" />
-            </button>
+              {distroTitle(formSystem) || t($lang, "servers.systemUnknown")}
+            </p>
+            <p class="truncate text-[11px] text-zinc-500">
+              {t($lang, "servers.systemArch")}: {archTitle(formSystem) ||
+                t($lang, "servers.systemUnknown")}
+            </p>
           </div>
-        {/each}
-      {:else}
-        <p class="text-xs text-zinc-600">{t($lang, "servers.chainEmpty")}</p>
-      {/if}
-    </div>
-
-    <!-- Outbound proxy -->
-    <div class="section">
-      <label class="flex items-center gap-2">
-        <input
-          type="checkbox"
-          class="accent-indigo-500"
-          bind:checked={form.proxyEnabled}
-        />
-        <p class="section-title">{t($lang, "servers.proxy")}</p>
-      </label>
-      <p class="section-desc">{t($lang, "servers.proxyHint")}</p>
-      {#if form.proxyEnabled}
-        {@render fieldGrid(PROXY_FIELDS.slice(0, 3), 3)}
-        {@render fieldGrid(PROXY_FIELDS.slice(3), 2)}
-      {/if}
-    </div>
-
-    <!-- Inbound SOCKS5 tunnel -->
-    <div class="section">
-      <label class="flex items-center gap-2">
-        <input
-          type="checkbox"
-          class="accent-indigo-500"
-          bind:checked={form.socks5Enabled}
-        />
-        <p class="section-title">{t($lang, "servers.socks5Tunnel")}</p>
-      </label>
-      <p class="section-desc">{t($lang, "servers.socks5TunnelHint")}</p>
-      {#if form.socks5Enabled}
-        {@render fieldGrid(SOCKS5_FIELDS, 3)}
-        <p class="section-desc">{t($lang, "servers.socks5PortHint")}</p>
-      {/if}
-    </div>
-
-    {#if formSystem}
-      <div
-        class="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5"
-        data-testid="servers-system"
-      >
-        <DistroIcon system={formSystem} />
-        <div class="min-w-0 flex-1">
-          <p
-            class="truncate text-xs text-zinc-300"
-            title={distroTitle(formSystem)}
-          >
-            {distroTitle(formSystem) || t($lang, "servers.systemUnknown")}
-          </p>
-          <p class="truncate text-[11px] text-zinc-500">
-            {t($lang, "servers.systemArch")}: {archTitle(formSystem) ||
-              t($lang, "servers.systemUnknown")}
-          </p>
         </div>
-      </div>
-    {/if}
+      {/if}
+    </div>
 
-    <div class="flex justify-end gap-2">
+    <div class="flex shrink-0 justify-end gap-2 border-t border-zinc-800 pt-3">
       <button type="button" class="btn-secondary" onclick={cancelForm}
         >{t($lang, "common.cancel")}</button
       >

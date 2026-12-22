@@ -440,6 +440,84 @@ pub async fn exec_capture(
     .map_err(|_| anyhow!("命令执行超时（{}s）", timeout.as_secs()))?
 }
 
+/// Detected OS family of a remote SSH target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteOs {
+    Linux,
+    Darwin,
+    Windows,
+    Other,
+}
+
+/// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` so it
+/// executes identically under `cmd.exe`, `powershell.exe`, and `pwsh.exe`
+/// without any shell-quoting issues.
+pub(crate) fn ps_encoded_cmd(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(utf16);
+    format!("powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {b64}")
+}
+
+/// Probe the remote SSH target's OS family using a fast `uname -s` first,
+/// falling back to `cmd /c echo %OS%` only when `uname` is unavailable (native
+/// Windows OpenSSH with `cmd.exe` or PowerShell default shell).
+pub(crate) async fn detect_remote_os(handle: &client::Handle<SshHandler>) -> RemoteOs {
+    let timeout = std::time::Duration::from_secs(4);
+    if let Ok(out) = exec_capture(handle, "uname -s", 512, timeout).await {
+        let s = out.stdout.trim().to_ascii_lowercase();
+        if s.starts_with("linux") {
+            return RemoteOs::Linux;
+        }
+        if s.starts_with("darwin") {
+            return RemoteOs::Darwin;
+        }
+        if s.contains("mingw")
+            || s.contains("msys")
+            || s.contains("cygwin")
+            || s.contains("windows")
+        {
+            return RemoteOs::Windows;
+        }
+        if out.exit_code == Some(0) && !s.is_empty() {
+            return RemoteOs::Other;
+        }
+    }
+    if let Ok(out) = exec_capture(handle, "cmd /c echo %OS%", 256, timeout).await {
+        if out.stdout.to_ascii_lowercase().contains("windows_nt") {
+            return RemoteOs::Windows;
+        }
+    }
+    RemoteOs::Other
+}
+
+/// Cached variant of [`detect_remote_os`] keyed by target (`user@host:port`).
+///
+/// A host's OS family never changes while running; caching avoids repeating
+/// `uname -s` (+ `cmd /c echo %OS%` on Windows) on every monitor / container /
+/// connection refresh.
+pub(crate) async fn detect_remote_os_cached(
+    key: &str,
+    handle: &client::Handle<SshHandler>,
+) -> RemoteOs {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<dashmap::DashMap<String, RemoteOs>> = OnceLock::new();
+    let cache = CACHE.get_or_init(dashmap::DashMap::new);
+    if let Some(os) = cache.get(key) {
+        return *os;
+    }
+    let started = std::time::Instant::now();
+    let os = detect_remote_os(handle).await;
+    tracing::debug!(
+        target_key = %key,
+        ?os,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "detect_remote_os"
+    );
+    cache.insert(key.to_string(), os);
+    os
+}
+
 /// Apply [`SSH_CONNECT_TIMEOUT`] to the establishment future.
 ///
 /// On expiry the future is dropped (closing whatever transport was half-open)

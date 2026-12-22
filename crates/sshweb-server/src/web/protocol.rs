@@ -403,13 +403,16 @@ pub enum WsClient {
     /// Open (or reuse) a headless SFTP browser for a container on the host of
     /// `Option<Sid>` (`None` = local host): `[host_sid, container]`.
     ContainerSftpOpen(Option<Sid>, ContainerTarget),
+    /// Open a new interactive terminal tab inside the container owned by
+    /// `sid` (a container headless or visible shell), starting in `cwd`.
+    CreateContainerInDir(Sid, String),
 }
 
 /// Container identity targeted for interactive exec or SFTP browsing.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerTarget {
-    /// Container CLI runtime: `"docker"` | `"podman"` | `"nerdctl"`.
+    /// Container CLI runtime: `"docker"` | `"podman"` | `"nerdctl"` | `"wslc"`.
     pub runtime: String,
     /// Container ID (alphanumeric / `_` / `-` / `.`, max 64 chars).
     pub id: String,
@@ -422,7 +425,10 @@ impl ContainerTarget {
     /// Validate runtime against the strict allowlist and container ID against
     /// safe identifier characters (prevents command/flag injection).
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !matches!(self.runtime.as_str(), "docker" | "podman" | "nerdctl") {
+        if !matches!(
+            self.runtime.as_str(),
+            "docker" | "podman" | "nerdctl" | "wslc"
+        ) {
             anyhow::bail!("不支持的容器引擎：{}", self.runtime);
         }
         let id = self.id.trim();
@@ -551,6 +557,15 @@ pub struct LocalSettings {
     /// 缺省 = 不开启。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks5_tunnel: Option<Socks5Tunnel>,
+    /// 分组名(可选)。
+    #[serde(default)]
+    pub group: String,
+    /// 环境标签(`""` / `"prod"` / `"staging"` / `"dev"`)。
+    #[serde(default)]
+    pub env: String,
+    /// 备注信息(可选)。
+    #[serde(default)]
+    pub note: String,
 }
 
 impl Default for LocalSettings {
@@ -565,6 +580,9 @@ impl Default for LocalSettings {
             encoding: default_encoding(),
             home: String::new(),
             socks5_tunnel: None,
+            group: String::new(),
+            env: String::new(),
+            note: String::new(),
         }
     }
 }
@@ -638,15 +656,47 @@ pub struct ServerConfig {
     /// Optional short operator note shown as secondary metadata.
     #[serde(default)]
     pub note: String,
+    /// Connection protocol: `"ssh"` (default / absent), `"telnet"`, or
+    /// `"serial"`.
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// Serial baud rate (only used when `protocol == "serial"`, default
+    /// 115200).
+    #[serde(default)]
+    pub baud_rate: Option<u32>,
 }
 
 impl ServerConfig {
-    /// Stable identity of a server: `user@host:port`. Mirrors the frontend's
-    /// `serverTargetKey`; used to bind the file-manager view and the SOCKS5
-    /// tunnel registry (proxy.rs), and for human-readable target labels
-    /// (keys.rs).
+    /// Returns `true` when this server entry uses the Telnet protocol.
+    pub fn is_telnet(&self) -> bool {
+        self.protocol
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("telnet"))
+    }
+
+    /// Returns `true` when this server entry uses a local Serial port.
+    pub fn is_serial(&self) -> bool {
+        self.protocol
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("serial"))
+    }
+
+    /// Stable identity of a server: `user@host:port` for SSH,
+    /// `telnet://[user@]host:port` for Telnet, or `serial://<device>@<baud>`
+    /// for Serial. Mirrors the frontend's `serverTargetKey`.
     pub fn target_key(&self) -> String {
-        format!("{}@{}:{}", self.username, self.host, self.port)
+        if self.is_serial() {
+            let baud = self.baud_rate.unwrap_or(crate::serial::DEFAULT_BAUD_RATE);
+            format!("serial://{}@{baud}", self.host)
+        } else if self.is_telnet() {
+            if self.username.trim().is_empty() {
+                format!("telnet://{}:{}", self.host, self.port)
+            } else {
+                format!("telnet://{}@{}:{}", self.username, self.host, self.port)
+            }
+        } else {
+            format!("{}@{}:{}", self.username, self.host, self.port)
+        }
     }
 }
 

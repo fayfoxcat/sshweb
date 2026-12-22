@@ -27,6 +27,7 @@
     deleteServer,
     duplicateServer,
     fetchLocalSystem,
+    moveServerToGroup,
     reorderServers,
     servers,
     serverTargetKey,
@@ -162,6 +163,8 @@
     return $proxies.find((p) => p.serverKey === serverTargetKey(server));
   }
 
+  let dragZoneHoverId = $state<string | null>(null);
+
   function proxyDisabled(server: ServerConfig): boolean {
     return !server.socks5Tunnel;
   }
@@ -282,7 +285,8 @@
   let hasGroups = $derived(
     $servers.servers.some((s) => s.group.trim().length > 0),
   );
-  let canReorder = $derived(!filterQuery.trim() && !hasGroups);
+  let canReorder = $derived(!filterQuery.trim());
+  let dragOverGroup = $state<string | null>(null);
 
   let groupedServers = $derived.by(() => {
     if (!hasGroups) return [] as Array<{ name: string; items: ServerConfig[] }>;
@@ -305,11 +309,55 @@
     return out;
   });
 
-  async function commitServerOrder() {
+  function clearDragState() {
+    dragOverGroup = null;
+    serversDragEnd();
+  }
+
+  async function commitServerOrder(targetGroup?: string) {
+    const draggedId = $serversSource;
     const result = serversDragDrop();
-    if (!result) return;
+    dragOverGroup = null;
+    if (!draggedId) return;
+    const dragged = $servers.servers.find((s) => s.id === draggedId);
+    if (!dragged) return;
     try {
-      await reorderServers(result.order);
+      if (
+        targetGroup !== undefined &&
+        dragged.group.trim() !== targetGroup.trim()
+      ) {
+        await moveServerToGroup(draggedId, targetGroup, result?.order);
+        const gKey = targetGroup.trim() || "__ungrouped";
+        if (collapsedGroups.has(gKey)) {
+          const next = new Set(collapsedGroups);
+          next.delete(gKey);
+          collapsedGroups = next;
+        }
+      } else if (result) {
+        await reorderServers(result.order);
+      }
+    } catch (err) {
+      const prompt = hostKeyPromptFrom(err);
+      if (prompt) hostKeyPrompt.set(prompt);
+      else toastError(err);
+    }
+  }
+
+  async function dropOnGroup(groupName: string) {
+    const draggedId = $serversSource;
+    dragOverGroup = null;
+    if (!draggedId) return;
+    const dragged = $servers.servers.find((s) => s.id === draggedId);
+    serversDragEnd();
+    if (!dragged || dragged.group.trim() === groupName.trim()) return;
+    try {
+      await moveServerToGroup(draggedId, groupName);
+      const gKey = groupName.trim() || "__ungrouped";
+      if (collapsedGroups.has(gKey)) {
+        const next = new Set(collapsedGroups);
+        next.delete(gKey);
+        collapsedGroups = next;
+      }
     } catch (err) {
       const prompt = hostKeyPromptFrom(err);
       if (prompt) hostKeyPrompt.set(prompt);
@@ -386,17 +434,38 @@
       <!-- Local machine row -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class="flex items-center gap-2 rounded-md border border-emerald-900/40 bg-zinc-900 px-2.5 py-2"
-        title={t($lang, "servers.localDesc")}
+        class="flex items-center gap-2 rounded-md border {$servers.local.env ===
+        'prod'
+          ? 'border-red-900/50'
+          : 'border-emerald-900/40'} bg-zinc-900 px-2.5 py-2"
+        title={$servers.local.note || t($lang, "servers.localDesc")}
         ondblclick={() => dispatch("connectLocal")}
       >
         <span class="shrink-0" title={distroTitle(localSystem)}>
           <DistroIcon system={localSystem} />
         </span>
         <div class="min-w-0 flex-1">
-          <p class="truncate text-sm text-zinc-200">
-            {$servers.local.name.trim() || t($lang, "servers.local")}
-          </p>
+          <div class="flex items-center gap-1.5">
+            <p class="truncate text-sm text-zinc-200">
+              {$servers.local.name.trim() || t($lang, "servers.local")}
+            </p>
+            {#if $servers.local.group}
+              <span
+                class="shrink-0 rounded bg-indigo-950/70 px-1 text-[9px] font-medium leading-4 text-indigo-300 border border-indigo-800/60"
+              >
+                {$servers.local.group}
+              </span>
+            {/if}
+            {#if $servers.local.env}
+              <span
+                class="shrink-0 rounded px-1 text-[9px] font-semibold uppercase leading-4 {envBadgeClass(
+                  $servers.local.env,
+                )}"
+              >
+                {$servers.local.env}
+              </span>
+            {/if}
+          </div>
           <p
             class="flex min-w-0 items-center gap-1 truncate text-xs text-zinc-500"
           >
@@ -408,6 +477,11 @@
             {/if}
             <span class="truncate">{t($lang, "servers.localDesc")}</span>
           </p>
+          {#if $servers.local.note}
+            <p class="truncate text-[11px] text-zinc-500">
+              {$servers.local.note}
+            </p>
+          {/if}
         </div>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
@@ -471,10 +545,27 @@
             : $serversOver === server.id
               ? 'border-indigo-500/70 bg-zinc-800/90 shadow-[inset_2px_0_0_0_#6366f1]'
               : server.env === 'prod'
-                ? (canReorder ? 'cursor-grab ' : '') +
-                  'border-red-900/50 bg-zinc-900 hover:bg-zinc-800'
-                : (canReorder ? 'cursor-grab ' : '') +
-                  'border-zinc-800 bg-zinc-900 hover:bg-zinc-800'}"
+                ? (canReorder && dragZoneHoverId === server.id
+                    ? 'cursor-grab '
+                    : '') + 'border-red-900/50 bg-zinc-900 hover:bg-zinc-800'
+                : (canReorder && dragZoneHoverId === server.id
+                    ? 'cursor-grab '
+                    : '') + 'border-zinc-800 bg-zinc-900 hover:bg-zinc-800'}"
+          onmousemove={(event) => {
+            if (!canReorder) {
+              dragZoneHoverId = null;
+              return;
+            }
+            const rect = event.currentTarget.getBoundingClientRect();
+            const inZone =
+              rect.width > 0 &&
+              event.clientX - rect.left <= rect.width / 3 &&
+              !(event.target as HTMLElement | null)?.closest("button");
+            dragZoneHoverId = inZone ? server.id : null;
+          }}
+          onmouseleave={() => {
+            if (dragZoneHoverId === server.id) dragZoneHoverId = null;
+          }}
           use:draggable={{
             key: server.id,
             onStart: (_key, event) => {
@@ -482,19 +573,32 @@
               if ((event.target as HTMLElement | null)?.closest("button")) {
                 return false;
               }
+              const row = event.currentTarget as HTMLElement | null;
+              if (row) {
+                const rect = row.getBoundingClientRect();
+                if (
+                  rect.width > 0 &&
+                  event.clientX - rect.left > rect.width / 3
+                ) {
+                  return false;
+                }
+              }
               serversDragStart(
                 server.id,
                 $servers.servers.map((s) => s.id),
               );
               return true;
             },
-            onEnd: serversDragEnd,
+            onEnd: clearDragState,
           }}
           use:droppable={{
-            onDragOver: (event) =>
-              canReorder ? serversDragOver(server.id, event) : false,
+            onDragOver: (event) => {
+              if (!canReorder) return false;
+              dragOverGroup = server.group.trim() || "__ungrouped";
+              return serversDragOver(server.id, event);
+            },
             onDrop: () => {
-              if (canReorder) void commitServerOrder();
+              if (canReorder) void commitServerOrder(server.group);
             },
             onDragLeave: serversDragLeave,
           }}
@@ -510,6 +614,19 @@
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-1.5">
               <p class="truncate text-sm text-zinc-200">{server.name}</p>
+              {#if (server.protocol ?? "ssh").toLowerCase() === "telnet"}
+                <span
+                  class="shrink-0 rounded bg-cyan-950/70 px-1 text-[9px] font-semibold uppercase leading-4 text-cyan-300 border border-cyan-800/60"
+                >
+                  Telnet
+                </span>
+              {:else if (server.protocol ?? "ssh").toLowerCase() === "serial"}
+                <span
+                  class="shrink-0 rounded bg-amber-950/70 px-1 text-[9px] font-semibold uppercase leading-4 text-amber-300 border border-amber-800/60"
+                >
+                  Serial
+                </span>
+              {/if}
               {#if server.env}
                 <span
                   class="shrink-0 rounded px-1 text-[9px] font-semibold uppercase leading-4 {envBadgeClass(
@@ -548,13 +665,15 @@
             >
               <TerminalIcon size="14" />
             </button>
-            <button
-              class="icon-btn-sm text-yellow-400 hover:bg-yellow-900/40"
-              title={t($lang, "servers.ftp")}
-              onclick={() => browseSftp(server)}
-            >
-              <FolderIcon size="14" />
-            </button>
+            {#if (server.protocol ?? "ssh").toLowerCase() === "ssh"}
+              <button
+                class="icon-btn-sm text-yellow-400 hover:bg-yellow-900/40"
+                title={t($lang, "servers.ftp")}
+                onclick={() => browseSftp(server)}
+              >
+                <FolderIcon size="14" />
+              </button>
+            {/if}
             <button
               class="icon-btn-sm"
               title={t($lang, "servers.edit")}
@@ -612,28 +731,65 @@
         {#each groupedServers as grp (grp.name || "__ungrouped")}
           {@const gKey = grp.name || "__ungrouped"}
           {@const collapsed = collapsedGroups.has(gKey)}
-          <div class="flex flex-col gap-1.5">
+          {@const isDropTarget = dragOverGroup === gKey && $serversSource !== null}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="flex flex-col gap-1.5 rounded-lg border p-1.5 transition-all duration-150 {isDropTarget
+              ? 'border-indigo-500/70 bg-indigo-500/10 ring-1 ring-indigo-500/30'
+              : 'border-zinc-800/80 bg-zinc-900/45'}"
+            use:droppable={{
+              onDragOver: () => {
+                if (!canReorder || !$serversSource) return false;
+                dragOverGroup = gKey;
+                return true;
+              },
+              onDrop: () => {
+                if (canReorder) void dropOnGroup(grp.name);
+              },
+              onDragLeave: () => {
+                if (dragOverGroup === gKey) dragOverGroup = null;
+              },
+            }}
+          >
             <button
               type="button"
-              class="flex items-center gap-1 rounded px-1 py-0.5 text-left text-[11px] font-medium text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+              class="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-zinc-800/70"
               onclick={() => toggleGroupCollapse(gKey)}
             >
-              {#if collapsed}
-                <ChevronRightIcon size="12" />
-              {:else}
-                <ChevronDownIcon size="12" />
-              {/if}
-              <span class="truncate">
+              <span class="shrink-0 text-zinc-500">
+                {#if collapsed}
+                  <ChevronRightIcon size="13" />
+                {:else}
+                  <ChevronDownIcon size="13" />
+                {/if}
+              </span>
+              <FolderIcon
+                size="13"
+                class="shrink-0 {grp.name
+                  ? 'text-indigo-400/80'
+                  : 'text-zinc-500'}"
+              />
+              <span
+                class="min-w-0 flex-1 truncate text-xs font-medium {grp.name
+                  ? 'text-zinc-200'
+                  : 'text-zinc-400'}"
+              >
                 {grp.name || t($lang, "servers.ungrouped")}
               </span>
-              <span class="ml-auto text-[10px] text-zinc-500">
+              <span
+                class="shrink-0 rounded-full bg-zinc-800/90 px-1.5 py-0 text-[10px] font-medium tabular-nums text-zinc-400"
+              >
                 {grp.items.length}
               </span>
             </button>
             {#if !collapsed}
-              {#each grp.items as server (server.id)}
-                {@render serverRow(server)}
-              {/each}
+              <div class="flex flex-col gap-1.5 pl-1">
+                {#each grp.items as server (server.id)}
+                  <div animate:flip={{ duration: 200, easing: cubicOut }}>
+                    {@render serverRow(server)}
+                  </div>
+                {/each}
+              </div>
             {/if}
           </div>
         {/each}

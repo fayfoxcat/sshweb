@@ -30,6 +30,9 @@
   let { open }: Props = $props();
 
   let name = $state("");
+  let group = $state("");
+  let env = $state("");
+  let note = $state("");
   let startup = $state("");
   let encoding = $state("utf-8");
   let home = $state("");
@@ -49,6 +52,9 @@
       initDone = true;
       const local = $servers.local;
       name = local.name ?? "";
+      group = local.group ?? "";
+      env = local.env ?? "";
+      note = local.note ?? "";
       startup = local.startup ?? "";
       encoding = local.encoding || "utf-8";
       home = local.home ?? "";
@@ -74,6 +80,9 @@
   async function save() {
     const next: LocalSettings = {
       name: name.trim(),
+      group: group.trim(),
+      env: env.trim(),
+      note: note.trim(),
       startup,
       encoding: encoding || "utf-8",
       home: home.trim(),
@@ -112,6 +121,36 @@
       void save();
     }}
   >
+    <div class="grid grid-cols-3 gap-3">
+      <label class="field">
+        <span>{t($lang, "servers.labelGroup")}</span>
+        <input
+          class="input-base"
+          maxlength="64"
+          placeholder={t($lang, "servers.phGroup")}
+          bind:value={group}
+        />
+      </label>
+      <label class="field">
+        <span>{t($lang, "servers.labelEnv")}</span>
+        <select class="input-base" bind:value={env}>
+          <option value="">{t($lang, "servers.envNone")}</option>
+          <option value="prod">{t($lang, "servers.envProd")}</option>
+          <option value="staging">{t($lang, "servers.envStaging")}</option>
+          <option value="dev">{t($lang, "servers.envDev")}</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>{t($lang, "servers.labelNote")}</span>
+        <input
+          class="input-base"
+          maxlength="256"
+          placeholder={t($lang, "servers.phNote")}
+          bind:value={note}
+        />
+      </label>
+    </div>
+
     <div class="section">
       <p class="section-title">{t($lang, "servers.labelName")}</p>
       <input

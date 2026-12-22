@@ -125,7 +125,6 @@
       title={t($lang, "startup.title")}
     />
   {/if}
-  <p class="startup-desc">{t($lang, "startup.desc")}</p>
 </div>
 
 <style lang="postcss">
@@ -135,9 +134,5 @@
 
   .startup-label {
     @apply text-sm font-medium text-zinc-200;
-  }
-
-  .startup-desc {
-    @apply text-xs text-zinc-500;
   }
 </style>

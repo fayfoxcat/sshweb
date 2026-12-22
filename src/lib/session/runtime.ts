@@ -120,6 +120,18 @@ type RuntimeEnv = {
     data: Uint8Array,
     done: boolean,
   ) => boolean;
+  /** Tail preview reply routed to the matching Editor instance (`sftpTailResult`). */
+  routeEditorTail: (
+    sid: number,
+    reqId: number,
+    path: string,
+    data: Uint8Array,
+    fileSize: number,
+    truncated: boolean,
+  ) => boolean;
+  /** Clear loading state on editors waiting for a tail reply when the server
+   *  reports a tail failure. */
+  routeEditorTailError: () => void;
   /** A save (`sftpWrite`) was acknowledged: reset the editor's diff baseline
    *  and clear its "modified" indicator for `sid:path`. */
   routeEditorSave: (sid: number, path: string) => void;
@@ -218,6 +230,24 @@ export function createSessionRuntime(env: RuntimeEnv) {
         pendingServers: [...s.pendingServers, hostServer],
       }));
       env.send({ createContainer: [hostSid, container, label] });
+    },
+
+    /** Spawn a container terminal tab inside the container owned by `sid`,
+     *  starting in `cwd`. */
+    beginCreateContainerInDir(
+      sid: number,
+      hostServer: WsServerConfig | null,
+      label: string,
+      targetKey: string,
+      cwd: string,
+    ) {
+      pendingContainerMeta.push({ label, key: targetKey });
+      state.update((s) => ({
+        ...s,
+        pendingNames: [...s.pendingNames, label],
+        pendingServers: [...s.pendingServers, hostServer],
+      }));
+      env.send({ createContainerInDir: [sid, cwd] });
     },
 
     /** Set the in-flight SFTP open request (component-driven). */
@@ -401,11 +431,13 @@ export function createSessionRuntime(env: RuntimeEnv) {
         env.onFileMessage(message);
         return;
       }
-      if (
-        message.sftpProps ||
-        message.sftpTailResult ||
-        message.sftpSearchResult
-      ) {
+      if (message.sftpTailResult) {
+        const [sid, reqId, path, bytes, fileSize, truncated] =
+          message.sftpTailResult;
+        env.routeEditorTail(sid, reqId, path, bytes, fileSize, truncated);
+        return;
+      }
+      if (message.sftpProps || message.sftpSearchResult) {
         env.onFileMessage(message);
         return;
       }
@@ -447,6 +479,9 @@ export function createSessionRuntime(env: RuntimeEnv) {
         return;
       }
       if (message.sftpList || message.error) {
+        if (message.error?.startsWith("尾部预览失败")) {
+          env.routeEditorTailError();
+        }
         env.onFileMessage(message);
       }
     },

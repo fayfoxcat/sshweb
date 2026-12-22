@@ -72,7 +72,7 @@ pub async fn shell_task(
     };
     let is_container = container.is_some();
     let mut term = if let Some(ctr) = &container {
-        let cmd = crate::sftp::container_exec_shell_cmd(ctr);
+        let cmd = crate::sftp::container_exec_shell_cmd(ctr, cwd.as_deref());
         Terminal::new_command(
             &cmd,
             locale.as_ref().map(|(name, value)| (*name, value.as_str())),
@@ -185,7 +185,7 @@ pub async fn ssh_task(
         .await?;
     let is_container = container.is_some();
     if let Some(ctr) = &container {
-        let cmd = crate::sftp::container_exec_shell_cmd(ctr);
+        let cmd = crate::sftp::container_exec_shell_cmd(ctr, cwd.as_deref());
         channel
             .exec(true, cmd)
             .await
@@ -236,7 +236,7 @@ pub async fn ssh_task(
 
     // Second channel on the same connection: sample the remote host's
     // CPU / memory / network / time once per second (nav bar stats).
-    match crate::stats::stats_channel(&handle).await {
+    match crate::stats::stats_channel(&server.target_key(), &handle).await {
         Ok(channel) => {
             _helpers.0.push(tokio::spawn(read_remote_stats(
                 id,
@@ -363,6 +363,168 @@ pub async fn ssh_task(
     }
 
     trace!(%id, "ssh task finished");
+    session.remove_shell(id);
+    Ok(())
+}
+
+/// Bridge a browser terminal tab to a remote Telnet TCP endpoint (RFC 854).
+///
+/// Reuses the same `Transcode`, `ShellData`, and `Session` buffering pipeline
+/// as [`ssh_task`]. No SFTP, exec probe, or host-key verification applies.
+pub async fn telnet_task(
+    id: Sid,
+    server: ServerConfig,
+    mut shell_rx: mpsc::Receiver<ShellData>,
+    session: Arc<Session>,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let stream = crate::telnet::connect(&server.host, server.port).await?;
+    let (mut read_half, mut write_half) = stream.into_split();
+    let mut parser = crate::telnet::TelnetParser::new(80, 24);
+    let mut transcode = Transcode::new(&server.encoding);
+    let mut buf = vec![0u8; 4096];
+
+    loop {
+        tokio::select! {
+            n = read_half.read(&mut buf) => {
+                match n {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let parsed = parser.feed(&buf[..n]);
+                        if !parsed.replies.is_empty() {
+                            if let Err(err) = write_half.write_all(&parsed.replies).await {
+                                debug!(%id, ?err, "failed to write telnet negotiation reply");
+                                break;
+                            }
+                        }
+                        if !parsed.data.is_empty() {
+                            let bytes = if let Some(decoded) = transcode.decode(&parsed.data) {
+                                Bytes::from(decoded)
+                            } else {
+                                Bytes::copy_from_slice(&parsed.data)
+                            };
+                            let _ = session.add_data(id, vec![bytes]);
+                        }
+                    }
+                    Err(err) => {
+                        debug!(%id, ?err, "telnet read failed");
+                        break;
+                    }
+                }
+            }
+            msg = shell_rx.recv() => {
+                match msg {
+                    Some(ShellData::Data(data)) => {
+                        let encoded = transcode.encode(&data);
+                        let raw = encoded.as_deref().unwrap_or(&data);
+                        let escaped = crate::telnet::escape_input(raw);
+                        if write_half.write_all(&escaped).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(ShellData::Size(rows, cols)) => {
+                        if let Some(naws) = parser.resize(cols as u16, rows as u16) {
+                            if write_half.write_all(&naws).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(ShellData::PwdRequest) => {
+                        session.report_pwd(id, String::new());
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    trace!(%id, "telnet task finished");
+    session.remove_shell(id);
+    Ok(())
+}
+
+/// Bridge a browser terminal tab to a local Unix serial device (UART /
+/// USB-Serial). Uses blocking read/write threads so the tokio runtime never
+/// stalls on serial I/O.
+pub async fn serial_task(
+    id: Sid,
+    server: ServerConfig,
+    mut shell_rx: mpsc::Receiver<ShellData>,
+    session: Arc<Session>,
+) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let device = server.host.clone();
+    let baud = server.baud_rate.unwrap_or(crate::serial::DEFAULT_BAUD_RATE);
+    let mut read_file =
+        tokio::task::spawn_blocking(move || crate::serial::open_serial(&device, baud)).await??;
+    let mut write_file = read_file.try_clone()?;
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    let _reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match read_file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(64);
+    let _writer = std::thread::spawn(move || {
+        while let Some(bytes) = wrx.blocking_recv() {
+            if write_file.write_all(&bytes).is_err() {
+                break;
+            }
+            let _ = write_file.flush();
+        }
+    });
+
+    let mut transcode = Transcode::new(&server.encoding);
+    loop {
+        tokio::select! {
+            chunk = rx.recv() => {
+                match chunk {
+                    Some(raw) if !raw.is_empty() => {
+                        let bytes = if let Some(decoded) = transcode.decode(&raw) {
+                            Bytes::from(decoded)
+                        } else {
+                            Bytes::from(raw)
+                        };
+                        let _ = session.add_data(id, vec![bytes]);
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            msg = shell_rx.recv() => {
+                match msg {
+                    Some(ShellData::Data(data)) => {
+                        let encoded = transcode.encode(&data);
+                        let raw = encoded.unwrap_or(data);
+                        if wtx.send(raw).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(ShellData::Size(_, _)) => {}
+                    Some(ShellData::PwdRequest) => {
+                        session.report_pwd(id, String::new());
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    trace!(%id, "serial task finished");
     session.remove_shell(id);
     Ok(())
 }

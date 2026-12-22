@@ -410,6 +410,21 @@ pub fn parse_probe(text: &str) -> SystemInfo {
         } else {
             format!("{product} {version}")
         };
+    } else if family == Some("win11") && name.is_empty() {
+        let product = {
+            let product = get("WIN_NAME");
+            if product.is_empty() {
+                "Windows"
+            } else {
+                product
+            }
+        };
+        let version = get("WIN_VER");
+        name = if version.is_empty() {
+            product.to_string()
+        } else {
+            format!("{product} ({version})")
+        };
     }
 
     let id = get("ID");
@@ -439,14 +454,29 @@ pub fn parse_probe(text: &str) -> SystemInfo {
 const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
+const WINDOWS_PROBE_PS: &str = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$os = Get-CimInstance Win32_OperatingSystem
+$name = if ($os -and $os.Caption) { $os.Caption.Trim() } else { 'Windows' }
+$ver = if ($os -and $os.Version) { $os.Version.Trim() } else { '' }
+$arch = $env:PROCESSOR_ARCHITECTURE
+if (-not $arch -and $os) { $arch = $os.OSArchitecture }
+Write-Output '@@BEGIN@@'
+Write-Output 'SYS=Windows'
+Write-Output ("ARCH=" + $arch)
+Write-Output '@@OS@@'
+Write-Output ("WIN_NAME=" + $name)
+Write-Output ("WIN_VER=" + $ver)
+Write-Output '@@REL@@'"#;
+
 pub async fn probe_remote(
     handle: &russh::client::Handle<crate::ssh::SshHandler>,
 ) -> Option<SystemInfo> {
     use crate::ssh::ChannelEvent;
 
-    tokio::time::timeout(PROBE_TIMEOUT, async {
+    let run_probe = |cmd: String| async move {
         let mut channel = handle.channel_open_session().await.ok()?;
-        channel.exec(true, PROBE_CMD).await.ok()?;
+        channel.exec(true, cmd.as_str()).await.ok()?;
         let mut output = Vec::new();
         loop {
             match channel.wait().await {
@@ -467,6 +497,34 @@ pub async fn probe_remote(
             }
         }
         Some(parse_probe(&String::from_utf8_lossy(&output)))
+    };
+
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let info = run_probe(PROBE_CMD.to_string()).await?;
+        if info.distro == FALLBACK_ICON && info.arch.is_empty() {
+            // Native Windows OpenSSH (`cmd.exe` / PowerShell) cannot run the
+            // POSIX probe; retry via encoded PowerShell only when the POSIX
+            // probe yielded nothing at all.
+            if let Ok(out) = crate::ssh::exec_capture(
+                handle,
+                "cmd /c echo %OS%",
+                256,
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            {
+                if out.stdout.to_ascii_lowercase().contains("windows_nt") {
+                    if let Some(win_info) =
+                        run_probe(crate::ssh::ps_encoded_cmd(WINDOWS_PROBE_PS)).await
+                    {
+                        if win_info.distro != FALLBACK_ICON || !win_info.arch.is_empty() {
+                            return Some(win_info);
+                        }
+                    }
+                }
+            }
+        }
+        Some(info)
     })
     .await
     .ok()
@@ -496,7 +554,8 @@ const LEGACY_RELEASE_FILES: [&str; 7] = [
 /// unreadable `/etc`.
 pub fn probe_local() -> SystemInfo {
     // Compile-time architecture, but in `uname -m` spelling so it lines up with
-    // what the probe returns for remote hosts (`x86_64`, not `x86_64-unknown-…`).
+    // what the probe returns for remote hosts (`x86_64`, not
+    // `x86_64-unknown-…`).
     let machine = match std::env::consts::ARCH {
         "x86" => "i686",
         "powerpc" => "ppc",
@@ -649,6 +708,16 @@ mod tests {
         let info = parse_probe("");
         assert!(info.arch.is_empty());
         assert_eq!(info.distro, FALLBACK_ICON);
+    }
+
+    #[test]
+    fn native_windows_powershell_probe_sets_icon_arch_and_name() {
+        let text = "@@BEGIN@@\nSYS=Windows\nARCH=AMD64\n@@OS@@\nWIN_NAME=Microsoft Windows 11 \
+                    Pro\nWIN_VER=10.0.26100\n@@REL@@\n";
+        let info = parse_probe(text);
+        assert_eq!(info.distro, "win11");
+        assert_eq!(info.arch, "x86_64");
+        assert_eq!(info.distro_name, "Microsoft Windows 11 Pro (10.0.26100)");
     }
 
     /// 已知坑 122: macOS has no `/etc/os-release` and no legacy `*-release`

@@ -209,6 +209,34 @@ pub(crate) async fn test_connection(
         return resp;
     }
     let mut server = payload.server;
+    if server.is_serial() {
+        let device = server.host.clone();
+        let baud = server.baud_rate.unwrap_or(crate::serial::DEFAULT_BAUD_RATE);
+        return match tokio::task::spawn_blocking(move || crate::serial::test_serial(&device, baud))
+            .await
+        {
+            Ok(Ok(message)) => Json(InstallResult {
+                message,
+                system: None,
+            })
+            .into_response(),
+            Ok(Err(err)) => error_response(StatusCode::BAD_GATEWAY, format!("{err:#}")),
+            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")),
+        };
+    }
+    if server.is_telnet() {
+        if server.host.trim().is_empty() || server.port == 0 {
+            return error_response(StatusCode::BAD_REQUEST, "请填写主机地址与端口");
+        }
+        return match crate::telnet::connect(&server.host, server.port).await {
+            Ok(_) => Json(InstallResult {
+                message: format!("Telnet 端口可达：{}:{}", server.host, server.port),
+                system: None,
+            })
+            .into_response(),
+            Err(err) => error_response(StatusCode::BAD_GATEWAY, format!("{err:#}")),
+        };
+    }
     if let Some(resp) = validate_host_user(&server) {
         return resp;
     }

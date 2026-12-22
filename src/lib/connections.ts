@@ -64,6 +64,12 @@ export type LocalSettings = {
   home: string;
   /** SOCKS5 直连代理偏好（本机端口，不走 SSH）。缺省 = 不开启。 */
   socks5Tunnel?: WsSocks5Tunnel;
+  /** 分组名（可选）。 */
+  group: string;
+  /** 环境标签（`""` / `"prod"` / `"staging"` / `"dev"`）。 */
+  env: string;
+  /** 备注信息（可选）。 */
+  note: string;
 };
 
 export type ServerSettings = {
@@ -120,6 +126,9 @@ export function defaultLocalSettings(): LocalSettings {
     encoding: "utf-8",
     home: "",
     socks5Tunnel: undefined,
+    group: "",
+    env: "",
+    note: "",
   };
 }
 
@@ -130,6 +139,9 @@ function localSettings(values?: {
   encoding?: string;
   home?: string;
   socks5Tunnel?: WsSocks5Tunnel;
+  group?: string;
+  env?: string;
+  note?: string;
 }): LocalSettings {
   return {
     name: typeof values?.name === "string" ? values.name.trim() : "",
@@ -137,6 +149,9 @@ function localSettings(values?: {
     encoding: values?.encoding || "utf-8",
     home: values?.home ?? "",
     socks5Tunnel: values?.socks5Tunnel ?? undefined,
+    group: typeof values?.group === "string" ? values.group.trim() : "",
+    env: typeof values?.env === "string" ? values.env.trim() : "",
+    note: typeof values?.note === "string" ? values.note.trim() : "",
   };
 }
 
@@ -223,6 +238,15 @@ export function toWsServerConfig(
  *  per-server headless shell), so the view is keyed by server, not by sid. */
 export function serverTargetKey(server: WsServerConfig | null): string {
   if (!server) return "local";
+  const proto = (server.protocol ?? "ssh").toLowerCase();
+  if (proto === "serial") {
+    return `serial://${server.host}@${server.baudRate ?? 115200}`;
+  }
+  if (proto === "telnet") {
+    return server.username?.trim()
+      ? `telnet://${server.username}@${server.host}:${server.port}`
+      : `telnet://${server.host}:${server.port}`;
+  }
   return `${server.username}@${server.host}:${server.port}`;
 }
 
@@ -703,6 +727,46 @@ export async function reorderServers(order: string[]): Promise<void> {
         result: undefined,
       };
     });
+  } catch (err) {
+    serverStore.set(prev);
+    throw err;
+  }
+}
+
+/** Move a server into `group` (empty string = ungrouped) and optionally apply
+ *  a new list `order` atomically without touching credentials or other fields. */
+export async function moveServerToGroup(
+  id: string,
+  group: string,
+  order?: string[],
+): Promise<void> {
+  const prev = get(serverStore);
+  const trimmedGroup = group.trim();
+  const apply = (list: ServerConfig[]): ServerConfig[] => {
+    const map = new Map(list.map((s) => [s.id, s]));
+    const nextList: ServerConfig[] = [];
+    if (order && order.length > 0) {
+      for (const sid of order) {
+        const s = map.get(sid);
+        if (s) {
+          nextList.push(s.id === id ? { ...s, group: trimmedGroup } : s);
+          map.delete(sid);
+        }
+      }
+      for (const rest of map.values()) {
+        nextList.push(rest.id === id ? { ...rest, group: trimmedGroup } : rest);
+      }
+      return nextList;
+    }
+    return list.map((s) => (s.id === id ? { ...s, group: trimmedGroup } : s));
+  };
+  const optimistic = apply(prev.servers);
+  serverStore.set({ ...prev, servers: optimistic });
+  try {
+    await mutate((current) => ({
+      next: { ...current, servers: apply(current.servers) },
+      result: undefined,
+    }));
   } catch (err) {
     serverStore.set(prev);
     throw err;

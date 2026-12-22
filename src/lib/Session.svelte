@@ -3,6 +3,7 @@
   import { flip } from "svelte/animate";
   import { cubicOut } from "svelte/easing";
   import {
+    BoxIcon,
     Columns2Icon,
     FolderIcon,
     PlusIcon,
@@ -234,6 +235,21 @@
       }
       return false;
     },
+    routeEditorTail: (sid, reqId, path, data, fileSize, truncated) => {
+      const key = editorKey(sid, path);
+      if (pendingTailReqs.get(key) === reqId && openEditors.includes(key)) {
+        pendingTailReqs.delete(key);
+        editorRefs[key]?.loadTail(data, fileSize, truncated);
+        return true;
+      }
+      return false;
+    },
+    routeEditorTailError: () => {
+      for (const key of pendingTailReqs.keys()) {
+        editorRefs[key]?.onTailError();
+      }
+      pendingTailReqs.clear();
+    },
     routeEditorSave: (sid, path) => {
       const key = editorKey(sid, path);
       if (editorShellForKey(key) === sid && editorPathForKey(key) === path) {
@@ -273,10 +289,13 @@
   let editorShells = $derived($editors.shellByKey);
   let minimizedPaths = $derived($editors.minimized);
   let dirtyPaths = $derived($editors.dirty);
+  let tailPaths = $derived($editors.tail);
   let activeEditorPath = $derived($editorsActive);
 
   const editorRefs: Record<string, Editor> = {};
   const pendingReads: Set<string> = new Set();
+  const pendingTailReqs: Map<string, number> = new Map();
+  let tailReqSeq = 0;
 
   function editorShellForKey(key: string): number {
     return editorShells[key] ?? -1;
@@ -292,10 +311,31 @@
     srocket.send({ sftpRead: [sid, path] });
   }
 
-  function openEditorByPath(filePath: string, sid: number, line?: number) {
+  function sendTail(sid: number, path: string, maxBytes: number) {
+    if (!srocket || sid < 0) return;
+    const reqId = ++tailReqSeq;
+    pendingTailReqs.set(editorKey(sid, path), reqId);
+    srocket.send({ sftpTail: [sid, reqId, path, maxBytes] });
+  }
+
+  function openEditorByPath(
+    filePath: string,
+    sid: number,
+    line?: number,
+    tail = false,
+  ) {
     if (!srocket) return;
     const key = editorKey(sid, filePath);
     const alreadyOpen = openEditors.includes(key);
+    if (tail) {
+      editors.open(filePath, sid, true);
+      if (alreadyOpen) {
+        void tick().then(() => editorRefs[key]?.enterTailMode());
+      } else {
+        sendTail(sid, filePath, 64 * 1024);
+      }
+      return;
+    }
     editors.open(filePath, sid);
     if (!alreadyOpen) {
       sendRead(sid, filePath);
@@ -318,6 +358,7 @@
   }
 
   function closeEditor(key: string) {
+    pendingTailReqs.delete(key);
     editorRefs[key]?.markClosed();
     editors.close(key);
     delete editorRefs[key];
@@ -333,7 +374,11 @@
       const path = saved.pathByKey[key] ?? "";
       const sid = saved.shellByKey[key] ?? activeId;
       if (sid < 0 || !path) continue;
-      sendRead(sid, path);
+      if (saved.tail.has(key)) {
+        sendTail(sid, path, 64 * 1024);
+      } else {
+        sendRead(sid, path);
+      }
     }
   }
 
@@ -585,8 +630,30 @@
     rt.beginCreate(name, server, dir);
   }
 
-  function openShellInDir(payload: { dir: string; sid: number | null }) {
+  function openShellInDir(payload: {
+    dir: string;
+    sid: number | null;
+    key: string | null;
+  }) {
     const sid = payload.sid ?? activeId;
+    if (sid >= 0 && payload.key?.startsWith("container:")) {
+      if (guardLimit() || !connected || !srocket) return;
+      const hostServer =
+        $rtState.headlessShells[sid] ?? $rtState.shellServers[sid] ?? null;
+      const label =
+        targetNames[sid] ||
+        containerLabels[sid] ||
+        payload.key.split(":").pop() ||
+        "container";
+      rt.beginCreateContainerInDir(
+        sid,
+        hostServer,
+        label,
+        payload.key,
+        payload.dir,
+      );
+      return;
+    }
     let server: WsServerConfig | null = null;
     if (sid >= 0) {
       server = $rtState.headlessShells[sid] ?? null;
@@ -717,7 +784,10 @@
     const hostServer = activeId >= 0 ? (shellServers[activeId] ?? null) : null;
     const displayName = `🐳 ${ctr.name || ctr.id}`;
     const targetKey = containerKeyFor(ctr);
-    fileManager?.prepareBrowse();
+    // Pin the container target so the follow-active effect (which would
+    // otherwise dispatch `sftpOpen` for the still-active terminal when the
+    // panel opens) cannot overwrite this pending container open.
+    fileManager?.prepareBrowse(targetKey);
     rt.setPendingOpen({
       fromSid: activeId,
       server: hostServer,
@@ -1135,6 +1205,14 @@
                 title="PROD"
               ></span>
             {/if}
+            {#if containerKeys[shellId] || containerLabels[shellId] || tabTitle(shellId).startsWith("🐳")}
+              <span
+                class="inline-flex shrink-0 items-center text-cyan-400"
+                title={t($lang, "session.containerTabBadge")}
+              >
+                <BoxIcon size="12" />
+              </span>
+            {/if}
             <span class="truncate">{tabTitle(shellId)}</span>
           </Tab>
         </div>
@@ -1224,6 +1302,7 @@
           event.detail.path,
           event.detail.sid,
           event.detail.line,
+          event.detail.tail,
         )}
       on:sshInDir={(event) => openShellInDir(event.detail)}
       on:locateActive={followActiveServer}
@@ -1470,10 +1549,13 @@
       shellId={sid >= 0 ? sid : null}
       filePath={path}
       active={!minimizedPaths.has(key)}
+      initialTail={tailPaths.has(key)}
       zIndex={key === activeEditorPath ? 60 + openEditors.length : 60 + i}
       onMinimize={() => minimizeEditor(key)}
       onActivate={() => activateEditor(key)}
       onEditedChange={(dirty) => editors.markDirty(key, dirty)}
+      onTailModeChange={(isTail) => editors.setTail(key, isTail)}
+      onTailRequest={(maxBytes) => sendTail(sid, path, maxBytes)}
       onReload={() => reloadEditor(key)}
       onClose={() => closeEditor(key)}
     />

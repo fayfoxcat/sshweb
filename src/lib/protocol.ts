@@ -195,6 +195,10 @@ export type WsServerConfig = {
   env?: string;
   /** Optional free-form operator note displayed in the server list. */
   note?: string;
+  /** Connection protocol: `"ssh"` (default / absent), `"telnet"`, or `"serial"`. */
+  protocol?: string | null;
+  /** Serial baud rate when `protocol === "serial"` (default 115200). */
+  baudRate?: number | null;
   /** Authentication method: "password" (default) or "key". Serialized by the
    *  server as `Option<String>` with `#[serde(default)]` and **no**
    *  `skip_serializing_if`, so the field is always on the wire and may be
@@ -295,6 +299,9 @@ export type WsClient = {
   /** Open a headless SFTP browser for a container on the host of `hostSid`
    *  (`null` = local host): `[hostSid, container]`. */
   containerSftpOpen?: [Sid | null, WsContainerTarget];
+  /** Open a new interactive terminal tab inside the container owned by `sid`,
+   *  starting in `cwd`: `[sid, cwd]`. */
+  createContainerInDir?: [Sid, string];
 };
 
 /** A command saved in the 「命令片段」 sidebar, stored server-side in the

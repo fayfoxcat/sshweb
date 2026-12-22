@@ -30,7 +30,7 @@ use tracing::{debug, warn};
 use upload::{RemoteUploadManager, MAX_UPLOAD_WINDOW_PIECES};
 
 use crate::config::ConfigStore;
-use crate::runner::{shell_task, ssh_task, ShellData};
+use crate::runner::{serial_task, shell_task, ssh_task, telnet_task, ShellData};
 use crate::sftp::{ContainerPool, SftpPool};
 use crate::utils::{self, Shutdown};
 use crate::web::protocol::{ContainerTarget, ServerConfig, WsServer, WsWinsize};
@@ -1000,6 +1000,12 @@ impl Session {
         let server_label = server.as_ref().map(|cfg| cfg.name.clone());
         tokio::spawn(async move {
             let result = match server {
+                Some(server) if server.is_serial() => {
+                    serial_task(id, server, input_rx, Arc::clone(&session)).await
+                }
+                Some(server) if server.is_telnet() => {
+                    telnet_task(id, server, input_rx, Arc::clone(&session)).await
+                }
                 Some(server) => {
                     ssh_task(id, server, cwd, None, input_rx, Arc::clone(&session)).await
                 }
@@ -1039,7 +1045,6 @@ impl Session {
         container: ContainerTarget,
         label: String,
     ) -> Result<()> {
-        container.validate()?;
         let server = match host_sid {
             Some(sid) => match self.shell_server_config(sid) {
                 Some(cfg) => cfg,
@@ -1047,6 +1052,28 @@ impl Session {
             },
             None => None,
         };
+        self.create_container_shell_with_cwd(server, container, label, None)
+    }
+
+    /// Spawn a new visible container terminal tab using the host and container
+    /// metadata of an existing container shell `sid`, starting in `cwd`.
+    pub fn create_container_shell_in_dir(self: &Arc<Self>, sid: Sid, cwd: String) -> Result<()> {
+        let (server, container) = match self.shell_target(sid) {
+            Some(ShellTarget::Container(server, ctr, _)) => (server, ctr),
+            _ => bail!("容器终端会话不存在"),
+        };
+        let cwd_opt = Some(cwd).filter(|s| !s.trim().is_empty());
+        self.create_container_shell_with_cwd(server, container, String::new(), cwd_opt)
+    }
+
+    fn create_container_shell_with_cwd(
+        self: &Arc<Self>,
+        server: Option<ServerConfig>,
+        container: ContainerTarget,
+        label: String,
+        cwd: Option<String>,
+    ) -> Result<()> {
+        container.validate()?;
         let tab_label = if label.trim().is_empty() {
             let display = if container.name.trim().is_empty() {
                 container.id.as_str()
@@ -1060,7 +1087,7 @@ impl Session {
         let (id, input_rx) = self.insert_shell_checked_with_container(
             server.clone(),
             Some(container.clone()),
-            None,
+            cwd.clone(),
             tab_label.clone(),
         )?;
         self.set_active(id);
@@ -1075,7 +1102,7 @@ impl Session {
                     ssh_task(
                         id,
                         srv,
-                        None,
+                        cwd,
                         Some(container),
                         input_rx,
                         Arc::clone(&session),
@@ -1087,7 +1114,7 @@ impl Session {
                         id,
                         shell_command,
                         local,
-                        None,
+                        cwd,
                         Some(container),
                         input_rx,
                         Arc::clone(&session),
@@ -1483,6 +1510,8 @@ mod tests {
             group: String::new(),
             env: String::new(),
             note: String::new(),
+            protocol: None,
+            baud_rate: None,
             auth_method: None,
             key_id: None,
             private_key: Some("ssh-private-key".into()),
