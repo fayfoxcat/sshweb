@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "sshweb-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rand 0.10.2",
  "serde",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "sshweb-server"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
