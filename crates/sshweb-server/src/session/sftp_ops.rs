@@ -1371,8 +1371,22 @@ impl Session {
                     }
                 });
             }
-            Some(ShellTarget::Container(..)) => {
-                bail!("容器暂不支持目录打包下载，请直接下载单个文件");
+            Some(ShellTarget::Container(server, ctr, pool)) => {
+                let err_tx = tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = sftp::archive_container_stream(
+                        &pool,
+                        server.as_ref(),
+                        &ctr,
+                        &paths,
+                        flat,
+                        tx,
+                    )
+                    .await
+                    {
+                        let _ = err_tx.send(Err(err)).await;
+                    }
+                });
             }
             Some(ShellTarget::Local) => {
                 let task_tx = tx.clone();

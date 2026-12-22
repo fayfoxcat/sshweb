@@ -39,6 +39,19 @@ pub const SESSION_RECLAIM_SECS: u64 = 1800;
 /// keep working even when the table is full.
 pub const MAX_SESSIONS: usize = 64;
 
+/// Hard cap on registered container HTTP reverse-proxy routes.
+pub const MAX_CONTAINER_PROXIES: usize = 64;
+
+/// Target backend for a container HTTP reverse-proxy route
+/// (`/api/proxy/{token}`).
+#[derive(Debug, Clone)]
+pub struct ContainerProxyTarget {
+    pub server: Option<crate::web::protocol::ServerConfig>,
+    pub port: u16,
+    #[allow(dead_code)]
+    pub label: String,
+}
+
 /// Shared state object for global server logic.
 pub struct ServerState {
     /// Command used to launch shells in new sessions.
@@ -90,6 +103,9 @@ pub struct ServerState {
 
     /// Wakes the main server loop when an in-place restart is requested.
     restart_notify: Notify,
+
+    /// In-memory container HTTP reverse-proxy route table (`token -> target`).
+    container_proxies: DashMap<String, ContainerProxyTarget>,
 }
 
 /// Target executable and optional backup path handed back to `main` when an
@@ -160,6 +176,7 @@ impl ServerState {
             upgrade_busy: AtomicBool::new(false),
             restart_request: Mutex::new(None),
             restart_notify: Notify::new(),
+            container_proxies: DashMap::new(),
         })
     }
 
@@ -191,6 +208,45 @@ impl ServerState {
     /// Returns the operation audit logger.
     pub fn audit(&self) -> &Arc<AuditLog> {
         &self.audit
+    }
+
+    /// Register (or reuse) a container HTTP reverse-proxy target and return its
+    /// path token. Evicts the first entry when full to stay bounded.
+    pub fn register_container_proxy(&self, target: ContainerProxyTarget) -> String {
+        let host_key = target
+            .server
+            .as_ref()
+            .map(|s| s.target_key())
+            .unwrap_or_else(|| "local".to_string());
+        for entry in self.container_proxies.iter() {
+            let v = entry.value();
+            let existing_key = v
+                .server
+                .as_ref()
+                .map(|s| s.target_key())
+                .unwrap_or_else(|| "local".to_string());
+            if existing_key == host_key && v.port == target.port {
+                return entry.key().clone();
+            }
+        }
+        if self.container_proxies.len() >= MAX_CONTAINER_PROXIES {
+            if let Some(first) = self
+                .container_proxies
+                .iter()
+                .next()
+                .map(|e| e.key().clone())
+            {
+                self.container_proxies.remove(&first);
+            }
+        }
+        let token = sshweb_core::rand_alphanumeric(12).to_lowercase();
+        self.container_proxies.insert(token.clone(), target);
+        token
+    }
+
+    /// Look up a registered container HTTP reverse-proxy target by token.
+    pub fn get_container_proxy(&self, token: &str) -> Option<ContainerProxyTarget> {
+        self.container_proxies.get(token).map(|e| e.value().clone())
     }
 
     /// Snapshot of all live terminal sessions for the Settings session manager.

@@ -31,10 +31,10 @@ pub fn file_basename(path: &str) -> String {
 }
 
 pub use container::{
-    chmod_container, container_exec_shell_cmd, copy_container, list_container, mkdir_container,
-    probe_container, props_container, read_container, reader_container, remove_container,
-    rename_container, search_container, size_container, suggest_container, tail_container,
-    write_at_container, write_container, ContainerPool,
+    archive_container_stream, chmod_container, container_exec_shell_cmd, copy_container,
+    list_container, mkdir_container, probe_container, props_container, read_container,
+    reader_container, remove_container, rename_container, search_container, size_container,
+    suggest_container, tail_container, write_at_container, write_container, ContainerPool,
 };
 pub use local::{
     chmod_local, copy_local, list_local, mkdir_local, props_local, read_local, remove_local,

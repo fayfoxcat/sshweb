@@ -234,7 +234,7 @@ struct ZipCentralEntry {
 /// block and `send().await` where it can await. Producing a chunk never blocks,
 /// so at most one file read's worth of data (~`ARCHIVE_READ` compressed) is
 /// ever queued beyond what the consumer accepted.
-struct StreamZip {
+pub(super) struct StreamZip {
     buf: Vec<u8>,
     /// 64 KiB chunks produced by [`Self::queue_chunk`], waiting for the driver.
     pending: std::collections::VecDeque<Bytes>,
@@ -243,7 +243,7 @@ struct StreamZip {
 }
 
 impl StreamZip {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             buf: Vec::with_capacity(ARCHIVE_CHUNK),
             pending: std::collections::VecDeque::new(),
@@ -303,7 +303,7 @@ impl StreamZip {
 
     /// Hand every queued chunk to an async caller's bounded channel, awaiting
     /// room (the remote archive's backpressure point).
-    async fn drain_async(
+    pub(super) async fn drain_async(
         &mut self,
         tx: &tokio::sync::mpsc::Sender<Result<Bytes, anyhow::Error>>,
     ) -> Result<()> {
@@ -350,7 +350,7 @@ impl StreamZip {
         self.emit(&header)
     }
 
-    fn add_dir(&mut self, name: &str, dos_time: u16, dos_date: u16) -> Result<()> {
+    pub(super) fn add_dir(&mut self, name: &str, dos_time: u16, dos_date: u16) -> Result<()> {
         if self.entries.len() >= u16::MAX as usize {
             bail!("打包条目过多（超过 65535），流式 ZIP 暂不支持（无 zip64）");
         }
@@ -384,7 +384,12 @@ impl StreamZip {
     }
 
     /// Begin a file entry; returns the state to feed raw chunks into.
-    fn begin_file(&mut self, name: String, dos_time: u16, dos_date: u16) -> Result<CurrentFile> {
+    pub(super) fn begin_file(
+        &mut self,
+        name: String,
+        dos_time: u16,
+        dos_date: u16,
+    ) -> Result<CurrentFile> {
         if self.entries.len() >= u16::MAX as usize {
             bail!("打包条目过多（超过 65535），流式 ZIP 暂不支持（无 zip64）");
         }
@@ -407,7 +412,7 @@ impl StreamZip {
     /// Finish the archive: central directory + end-of-central-directory. The
     /// remaining chunks stay in the pending queue for the driver to send, so
     /// `self` goes back to the caller.
-    fn finish(mut self) -> Result<Self> {
+    pub(super) fn finish(mut self) -> Result<Self> {
         let central_start = self.pos;
         let mut central: Vec<Vec<u8>> = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -465,7 +470,7 @@ impl StreamZip {
 }
 
 /// In-progress file entry: raw deflate + CRC, streamed chunk by chunk.
-struct CurrentFile {
+pub(super) struct CurrentFile {
     name: String,
     method: u16,
     dos_time: u16,
@@ -479,7 +484,7 @@ struct CurrentFile {
 }
 
 impl CurrentFile {
-    fn push(&mut self, zip: &mut StreamZip, data: &[u8]) -> Result<()> {
+    pub(super) fn push(&mut self, zip: &mut StreamZip, data: &[u8]) -> Result<()> {
         self.crc.update(data);
         self.uncompressed += data.len() as u64;
         let mut input = data;
@@ -509,7 +514,7 @@ impl CurrentFile {
         Ok(())
     }
 
-    fn finish(mut self, zip: &mut StreamZip) -> Result<()> {
+    pub(super) fn finish(mut self, zip: &mut StreamZip) -> Result<()> {
         loop {
             let before_out = self.comp.total_out();
             let status = self
@@ -555,7 +560,7 @@ impl CurrentFile {
 }
 
 /// MS-DOS date/time from Unix seconds (`None` -> 1980-01-01).
-fn dos_datetime(secs: Option<u64>) -> (u16, u16) {
+pub(super) fn dos_datetime(secs: Option<u64>) -> (u16, u16) {
     let Some(secs) = secs else { return (0, 0x21) };
     let days = secs / 86_400;
     let time = secs % 86_400;
@@ -571,7 +576,7 @@ fn dos_datetime(secs: Option<u64>) -> (u16, u16) {
 /// root, prefixed with the root's own base name. Strips leading `/`,
 /// backslashes, empty segments, `.` and `..` components so crafted paths or
 /// remote filenames can never produce Zip Slip (`../`) or absolute entry paths.
-fn zip_name(base: &str, rel: &str) -> String {
+pub(super) fn zip_name(base: &str, rel: &str) -> String {
     let mut parts = Vec::new();
     for raw in [base, rel] {
         for seg in raw.split(['/', '\\']) {

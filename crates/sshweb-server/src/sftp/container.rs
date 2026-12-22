@@ -63,11 +63,19 @@ impl ContainerPool {
 }
 
 /// Interactive shell command executed inside a container PTY (remote SSH or
-/// local PTY). Prefers `bash` when available, falling back to POSIX `sh`.
-pub fn container_exec_shell_cmd(container: &ContainerTarget) -> String {
+/// local PTY). Optionally `cd`s into `cwd` first, then prefers `bash` when
+/// available, falling back to POSIX `sh`.
+pub fn container_exec_shell_cmd(container: &ContainerTarget, cwd: Option<&str>) -> String {
+    let cd_prefix = cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| format!("cd '{}' 2>/dev/null; ", shell_quote(d)))
+        .unwrap_or_default();
+    let inner =
+        format!("{cd_prefix}if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi");
+    let q_inner = shell_quote(&inner);
     format!(
-        "{CONTAINER_PATH_PREFIX}; exec {} exec -it '{}' sh -c 'if command -v bash >/dev/null \
-         2>&1; then exec bash; else exec sh; fi'",
+        "{CONTAINER_PATH_PREFIX}; exec {} exec -it '{}' sh -c '{q_inner}'",
         container.runtime, container.id
     )
 }
@@ -261,6 +269,25 @@ pub async fn probe_container(
     Ok((cwd, user))
 }
 
+/// Build the in-container shell snippet that lists `dir` (batch `stat` works
+/// on GNU coreutils and BusyBox/Alpine; the symlink-dir check uses shell
+/// built-ins). `exit 0` at the end is load-bearing: the `for … [ -L "$f" ] &&
+/// [ -d "$f" ] && printf …` loop ends with a failed test whenever the last
+/// entry is not a symlink-to-directory, and that status would otherwise become
+/// the script's exit status and make `check_ok` reject an otherwise valid
+/// listing (已知坑 128).
+fn list_dir_command(dir: &str, cap: usize) -> String {
+    let q_dir = shell_quote(dir);
+    format!(
+        "cd '{q_dir}' || exit 1; if command -v stat >/dev/null 2>&1; then (find . -maxdepth 1 ! \
+         -name . -exec stat -c 'E\t%f\t%s\t%Y\t%n' {{}} + 2>/dev/null || stat -c \
+         'E\t%f\t%s\t%Y\t%n' -- .* * 2>/dev/null) | head -n {cap}; for f in .* *; do [ -L \"$f\" \
+         ] && [ -d \"$f\" ] && printf 'D\t%s\\n' \"$f\"; done; else ls -lan 2>/dev/null | awk \
+         'NR>1 && $NF != \".\" && $NF != \"..\" {{ name=$9; for(i=10;i<=NF;i++) name=name\" \"$i; \
+         printf \"L\t%s\t%s\t%s\\n\", $1, $5, name }}' | head -n {cap}; fi; exit 0"
+    )
+}
+
 /// List a directory inside a container using batch `stat` (works on GNU
 /// coreutils and BusyBox/Alpine) plus shell built-in symlink-dir checks.
 pub async fn list_container(
@@ -269,16 +296,7 @@ pub async fn list_container(
     container: &ContainerTarget,
     dir: &str,
 ) -> Result<(Vec<SftpEntry>, bool)> {
-    let q_dir = shell_quote(dir);
-    let cap = MAX_LIST_ENTRIES + 1;
-    let inner = format!(
-        "cd '{q_dir}' || exit 1; if command -v stat >/dev/null 2>&1; then (find . -maxdepth 1 ! \
-         -name . -exec stat -c 'E\t%f\t%s\t%Y\t%n' {{}} + 2>/dev/null || stat -c \
-         'E\t%f\t%s\t%Y\t%n' -- .* * 2>/dev/null) | head -n {cap}; for f in .* *; do [ -L \"$f\" \
-         ] && [ -d \"$f\" ] && printf 'D\t%s\\n' \"$f\"; done; else ls -lan 2>/dev/null | awk \
-         'NR>1 && $NF != \".\" && $NF != \"..\" {{ name=$9; for(i=10;i<=NF;i++) name=name\" \"$i; \
-         printf \"L\t%s\t%s\t%s\\n\", $1, $5, name }}' | head -n {cap}; fi"
-    );
+    let inner = list_dir_command(dir, MAX_LIST_ENTRIES + 1);
     let out = exec_in_container(
         pool,
         server,
@@ -594,7 +612,7 @@ pub async fn write_container(
     data: &[u8],
 ) -> Result<()> {
     let q_path = shell_quote(path);
-    let inner = format!("cat > '{q_path}'");
+    let inner = format!("mkdir -p -- \"$(dirname '{q_path}')\" && cat > '{q_path}'");
     let out = exec_in_container(
         pool,
         server,
@@ -618,7 +636,7 @@ pub async fn write_at_container(
 ) -> Result<()> {
     let q_path = shell_quote(path);
     let inner = if offset == 0 {
-        format!("cat > '{q_path}'")
+        format!("mkdir -p -- \"$(dirname '{q_path}')\" && cat > '{q_path}'")
     } else {
         format!("cat >> '{q_path}'")
     };
@@ -883,7 +901,9 @@ pub async fn search_container(
     let inner = if content_mode {
         let mode_flag = if regex_mode { "-E" } else { "-F" };
         format!(
-            "grep -rnIiH {mode_flag} -m 50 -- '{q_needle}' '{q_root}' 2>/dev/null | head -n {}",
+            "if printf 'a\\n' | grep -m 1 a >/dev/null 2>&1; then M='-m 50'; else M=''; fi; if \
+             printf 'a\\n' | grep -I a >/dev/null 2>&1; then I='-I'; else I=''; fi; grep -rniH $I \
+             {mode_flag} $M -- '{q_needle}' '{q_root}' 2>/dev/null | head -n {}",
             MAX_HITS + 1
         )
     } else if regex_mode {
@@ -943,6 +963,85 @@ pub async fn search_container(
     Ok((hits, truncated))
 }
 
+/// Build the POSIX sh listing command used by `archive_container_stream` to
+/// collect regular files and directories under `root` without following
+/// symlinks (depth-capped at 32).
+fn archive_list_command(root: &str) -> String {
+    let q = shell_quote(root);
+    format!(
+        "if [ -L '{q}' ]; then exit 0; fi; if [ -f '{q}' ]; then sz=$(wc -c < '{q}' 2>/dev/null \
+         || echo 0); printf 'F\\t%s\\t%s\\n' \"$sz\" '{q}'; elif [ -d '{q}' ]; then find -P '{q}' \
+         -maxdepth 32 -type d -exec printf 'D\\t0\\t%s\\n' '{{}}' + 2>/dev/null; find -P '{q}' \
+         -maxdepth 32 -type f -exec sh -c 'for p do sz=$(wc -c < \"$p\" 2>/dev/null || echo 0); \
+         printf \"F\\t%s\\t%s\\n\" \"$sz\" \"$p\"; done' _ '{{}}' + 2>/dev/null; fi; exit 0"
+    )
+}
+
+/// Stream a ZIP archive of `paths` inside a container directly into `tx`.
+pub async fn archive_container_stream(
+    pool: &ContainerPool,
+    server: Option<&ServerConfig>,
+    container: &ContainerTarget,
+    paths: &[String],
+    flat: bool,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, anyhow::Error>>,
+) -> Result<()> {
+    let mut zip = super::zip::StreamZip::new();
+    let (dos_time, dos_date) = super::zip::dos_datetime(None);
+    for root in paths {
+        let cmd = archive_list_command(root);
+        let out = exec_in_container(
+            pool,
+            server,
+            container,
+            &cmd,
+            None,
+            4 * 1024 * 1024,
+            Duration::from_secs(30),
+        )
+        .await?;
+        check_ok(&out, "列出容器归档内容失败")?;
+        let base = if flat {
+            String::new()
+        } else {
+            super::file_basename(root)
+        };
+        let listing = String::from_utf8_lossy(&out.stdout);
+        for line in listing.lines() {
+            let mut cols = line.splitn(3, '\t');
+            let (Some(kind), Some(sz_s), Some(fs_path)) = (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            let rel = fs_path.strip_prefix(root.as_str()).unwrap_or(fs_path);
+            let is_root = rel.is_empty();
+            let entry_name = super::zip::zip_name(&base, rel);
+            if entry_name.is_empty() {
+                continue;
+            }
+            if kind == "D" {
+                if !(flat && is_root) {
+                    zip.add_dir(&entry_name, dos_time, dos_date)?;
+                }
+            } else if kind == "F" {
+                let size = sz_s.trim().parse::<u64>().unwrap_or(0);
+                let mut reader =
+                    reader_container(pool, server, container, fs_path, 0, size).await?;
+                let mut entry = zip.begin_file(entry_name, dos_time, dos_date)?;
+                while let Some(chunk) = reader.next_chunk().await? {
+                    entry.push(&mut zip, &chunk)?;
+                    zip.drain_async(&tx).await?;
+                }
+                entry.finish(&mut zip)?;
+                reader.close().await;
+            }
+            zip.drain_async(&tx).await?;
+        }
+    }
+    let mut zip = zip.finish()?;
+    zip.drain_async(&tx).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1097,102 @@ D\tbin
             name: "".into(),
         };
         assert!(flag_id.validate().is_err());
+    }
+
+    /// Regression for 已知坑 128: the old list snippet ended with a failed
+    /// `[ -L "$f" ] && [ -d "$f" ] && printf …` test in the common case (no
+    /// symlink-to-directory in the listing), so an otherwise successful
+    /// listing exited 1 and `check_ok` reported 列出容器目录失败, leaving the
+    /// container file manager empty. This exercises the real snippet with
+    /// `/bin/sh` and parses its stdout (also covering the literal tabs the
+    /// `stat` format relies on).
+    #[test]
+    fn list_command_exits_zero_and_parses_without_symlink_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "sshweb-container-list-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("file.txt"), b"hello").unwrap();
+
+        let cmd = list_dir_command(dir.to_str().unwrap(), MAX_LIST_ENTRIES + 1);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("run list command");
+        assert!(
+            out.status.success(),
+            "listing snippet must exit 0; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (entries, truncated) = parse_container_list(&text);
+        assert!(!truncated);
+        let file = entries
+            .iter()
+            .find(|e| e.name == "file.txt")
+            .unwrap_or_else(|| panic!("file.txt missing from listing: {text}"));
+        assert!(!file.is_dir);
+        assert_eq!(file.size, 5);
+        let sub = entries
+            .iter()
+            .find(|e| e.name == "sub")
+            .unwrap_or_else(|| panic!("sub missing from listing: {text}"));
+        assert!(sub.is_dir);
+        assert!(!sub.is_link);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_list_command_lists_dirs_files_and_skips_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "sshweb-container-archive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"world!").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("link.txt")).unwrap();
+
+        let cmd = archive_list_command(dir.to_str().unwrap());
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("run archive_list_command");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("a.txt"), "missing a.txt in {text}");
+        assert!(text.contains("sub/b.txt"), "missing sub/b.txt in {text}");
+        assert!(
+            !text.contains("link.txt"),
+            "symlink must be skipped: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_exec_shell_cmd_includes_cwd_when_provided() {
+        let ctr = ContainerTarget {
+            runtime: "docker".into(),
+            id: "abc123def456".into(),
+            name: "web".into(),
+        };
+        let without = container_exec_shell_cmd(&ctr, None);
+        assert!(!without.contains("cd "));
+        let with = container_exec_shell_cmd(&ctr, Some("/var/log"));
+        assert!(with.contains("/var/log"));
+        assert!(with.contains("cd "));
     }
 }

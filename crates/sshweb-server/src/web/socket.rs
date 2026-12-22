@@ -269,6 +269,11 @@ fn dispatch(session: &Arc<Session>, msg: WsClient, pong_tx: &mpsc::Sender<WsServ
                 session.error(e.to_string());
             }
         }
+        WsClient::CreateContainerInDir(sid, cwd) => {
+            if let Err(e) = session.create_container_shell_in_dir(sid, cwd) {
+                session.error(e.to_string());
+            }
+        }
         WsClient::ContainerSftpOpen(host_sid, container) => {
             let sid = match session.connect_container_sftp_shell(host_sid, container) {
                 Ok(sid) => sid,
