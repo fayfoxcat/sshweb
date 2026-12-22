@@ -295,7 +295,10 @@ export type HostDetail = {
   cpuCores: number;
   cpuPhysCores?: number;
   cpuTopology?: string;
+  cpuTemp?: number | null;
   load: string;
+  diskIoReadBps?: number;
+  diskIoWriteBps?: number;
   memory: MemoryDetail;
   disks: DiskDetail[];
   networks: NetIfaceDetail[];
@@ -311,6 +314,109 @@ export async function fetchHostDetail(
       ? `?session=${encodeURIComponent(sessionName)}&sid=${sid}`
       : "";
   return request<HostDetail>(`/api/ops/host-detail${qs}`);
+}
+
+export type DiskSmartDetail = {
+  device: string;
+  fs: string;
+  mount: string;
+  model: string;
+  serial: string;
+  health: string;
+  temperature: number | null;
+  powerOnHours: number | null;
+  powerCycles: number | null;
+  percentageUsed?: number | null;
+  availableSpare?: number | null;
+  mediaErrors?: number | null;
+  size: string;
+  note: string;
+};
+
+export async function fetchDiskDetail(
+  sessionName: string | undefined,
+  sid: number | null | undefined,
+  fs: string,
+  mount: string,
+): Promise<DiskSmartDetail> {
+  const params = new URLSearchParams();
+  if (sessionName && sid !== null && sid !== undefined && sid >= 0) {
+    params.set("session", sessionName);
+    params.set("sid", String(sid));
+  }
+  params.set("fs", fs);
+  params.set("mount", mount);
+  return request<DiskSmartDetail>(`/api/ops/disk-detail?${params.toString()}`);
+}
+
+export type ServiceItem = {
+  unit: string;
+  load: string;
+  active: string;
+  sub: string;
+  description: string;
+};
+
+export type HostServices = {
+  target: string;
+  name: string;
+  available: boolean;
+  note: string;
+  services: ServiceItem[];
+};
+
+export type ServiceLogs = {
+  unit: string;
+  logs: string;
+};
+
+export async function fetchHostServices(
+  sessionName?: string,
+  sid?: number | null,
+): Promise<HostServices> {
+  const qs =
+    sessionName && sid !== null && sid !== undefined && sid >= 0
+      ? `?session=${encodeURIComponent(sessionName)}&sid=${sid}`
+      : "";
+  return request<HostServices>(`/api/ops/host-services${qs}`);
+}
+
+export async function runServiceAction(payload: {
+  session?: string;
+  sid?: number | null;
+  unit: string;
+  action: "start" | "stop" | "restart" | "enable" | "disable";
+}): Promise<void> {
+  await request<void>("/api/ops/host-services/action", {
+    method: "POST",
+    body: JSON.stringify({
+      session: payload.session,
+      sid:
+        payload.sid !== null && payload.sid !== undefined && payload.sid >= 0
+          ? payload.sid
+          : undefined,
+      unit: payload.unit,
+      action: payload.action,
+    }),
+  });
+}
+
+export async function fetchServiceLogs(
+  sessionName: string | undefined,
+  sid: number | null | undefined,
+  unit: string,
+  lines = 120,
+): Promise<ServiceLogs> {
+  const params = new URLSearchParams();
+  if (sessionName && sid !== null && sid !== undefined && sid >= 0) {
+    params.set("session", sessionName);
+    params.set("sid", String(sid));
+  }
+  params.set("unit", unit);
+  params.set("lines", String(lines));
+  return request<ServiceLogs>(
+    `/api/ops/host-services/logs?${params.toString()}`,
+  );
 }
 
 export type ContainerDetail = {

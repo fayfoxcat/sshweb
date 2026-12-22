@@ -290,6 +290,51 @@ pub(crate) async fn test_connection(
                     .config()
                     .record_system_info(&server.target_key(), info.clone());
             }
+            // Validate configured startup directory on the already-open
+            // authenticated connection (no extra handshake).
+            let startup_dir = server.startup_dir.trim();
+            if !startup_dir.is_empty() && startup_dir != "~" && startup_dir != "~/" {
+                let target = server.target_key();
+                let is_windows = crate::ssh::detect_remote_os_cached(&target, &handle).await
+                    == crate::ssh::RemoteOs::Windows;
+                let check_cmd = if is_windows {
+                    let escaped = startup_dir.replace('\'', "''");
+                    crate::ssh::ps_encoded_cmd(&format!(
+                        "if(Test-Path -LiteralPath '{escaped}' -PathType \
+                         Container){{'__SSHWEB_DIR_OK__'}}else{{'__SSHWEB_DIR_MISSING__'}}"
+                    ))
+                } else if let Some(rest) = startup_dir.strip_prefix("~/") {
+                    format!(
+                        "cd ~/'{}' 2>/dev/null && echo __SSHWEB_DIR_OK__ || echo \
+                         __SSHWEB_DIR_MISSING__",
+                        crate::utils::shell_quote(rest)
+                    )
+                } else if startup_dir.starts_with('/') {
+                    format!(
+                        "cd '{}' 2>/dev/null && echo __SSHWEB_DIR_OK__ || echo \
+                         __SSHWEB_DIR_MISSING__",
+                        crate::utils::shell_quote(startup_dir)
+                    )
+                } else {
+                    format!(
+                        "cd ~/'{}' 2>/dev/null && echo __SSHWEB_DIR_OK__ || echo \
+                         __SSHWEB_DIR_MISSING__",
+                        crate::utils::shell_quote(startup_dir)
+                    )
+                };
+                match crate::ssh::exec_capture(&handle, &check_cmd, 4096, PROBE_TIMEOUT).await {
+                    Ok(out) if out.stdout.contains("__SSHWEB_DIR_MISSING__") => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("连接成功，但启动目录不存在或无权访问：{startup_dir}"),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(target = %target_label(&server), ?err, "startup dir check failed");
+                    }
+                }
+            }
             Json(InstallResult { message, system }).into_response()
         }
         // A host-key mismatch is the one connection failure the user can fix

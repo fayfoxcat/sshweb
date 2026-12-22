@@ -1102,7 +1102,13 @@ struct HostDetailResponse {
     cpu_phys_cores: u32,
     #[serde(default)]
     cpu_topology: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_temp: Option<f64>,
     load: String,
+    #[serde(default)]
+    disk_io_read_bps: u64,
+    #[serde(default)]
+    disk_io_write_bps: u64,
     memory: MemoryDetail,
     disks: Vec<DiskDetail>,
     networks: Vec<NetIfaceDetail>,
@@ -1117,6 +1123,7 @@ if [ "$OS" = Darwin ]; then
 echo '===CORES==='; sysctl -n hw.ncpu 2>/dev/null || echo 1
 echo '===PHYS==='; sysctl -n hw.physicalcpu 2>/dev/null || echo 0
 echo '===TOPO==='; p=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null); e=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null); if [ -n "$p" ] && [ -n "$e" ] && [ "$e" -gt 0 ]; then printf '%s+%s\n' "$p" "$e"; fi
+echo '===CPUTEMP==='; if command -v osx-cpu-temp >/dev/null 2>&1; then osx-cpu-temp 2>/dev/null; elif command -v istats >/dev/null 2>&1; then istats cpu temp --value-only 2>/dev/null; fi
 echo '===UP==='; bt=$(sysctl -n kern.boottime 2>/dev/null | awk -F'sec = ' 'NF>1 { split($2, a, ","); gsub(/[^0-9]/, "", a[1]); print a[1] }'); now=$(date +%s 2>/dev/null); if [ -n "$bt" ] && [ -n "$now" ]; then printf '%s\n' "$((now - bt))"; fi
 echo '===LOAD==='; sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk 'NF >= 3 { print $1, $2, $3 }'
 echo '===MEM==='
@@ -1173,10 +1180,44 @@ else
 echo '===CORES==='; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1
 echo '===PHYS==='; (for c in /sys/devices/system/cpu/cpu[0-9]*; do [ -r "$c/topology/core_id" ] || continue; printf '%s:%s\n' "$(cat "$c/topology/physical_package_id" 2>/dev/null || echo 0)" "$(cat "$c/topology/core_id" 2>/dev/null)"; done | sort -u | wc -l) 2>/dev/null || echo 0
 echo '===TOPO==='; (for c in /sys/devices/system/cpu/cpu[0-9]*; do [ -r "$c/topology/core_id" ] || continue; pk="$(cat "$c/topology/physical_package_id" 2>/dev/null || echo 0):$(cat "$c/topology/core_id" 2>/dev/null)"; cap="$(cat "$c/cpu_capacity" 2>/dev/null || cat "$c/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo 0)"; printf '%s\t%s\n' "$pk" "$cap"; done | sort -u | awk -F'\t' '{ if ($2+0 > 0) cnt[$2+0]++ } END { n=0; for (k in cnt) { ks[++n]=k } if (n >= 2) { for (i=1;i<=n;i++) for (j=i+1;j<=n;j++) if (ks[j]+0 > ks[i]+0) { t=ks[i]; ks[i]=ks[j]; ks[j]=t } out=""; for (i=1;i<=n;i++) out=(out=="" ? cnt[ks[i]] : out"+"cnt[ks[i]]); print out } }') 2>/dev/null
+echo '===CPUTEMP==='
+(
+  found=""
+  for z in /sys/class/thermal/thermal_zone*; do
+    [ -r "$z/temp" ] || continue
+    zt=$(cat "$z/type" 2>/dev/null | tr 'A-Z' 'a-z')
+    zv=$(cat "$z/temp" 2>/dev/null)
+    case "$zt" in *x86_pkg_temp*|*cpu*|*soc*|*core*|*k10temp*|*acpitz*)
+      if [ -n "$zv" ] && [ "$zv" -gt 0 ] 2>/dev/null && [ "$zv" -lt 150000 ] 2>/dev/null; then
+        found="$zv"; break
+      fi;;
+    esac
+  done
+  if [ -z "$found" ]; then
+    for h in /sys/class/hwmon/hwmon*; do
+      [ -r "$h/name" ] && [ -r "$h/temp1_input" ] || continue
+      hn=$(cat "$h/name" 2>/dev/null | tr 'A-Z' 'a-z')
+      case "$hn" in *coretemp*|*k10temp*|*zenpower*|*cpu_thermal*|*soc_thermal*)
+        hv=$(cat "$h/temp1_input" 2>/dev/null)
+        if [ -n "$hv" ] && [ "$hv" -gt 0 ] 2>/dev/null && [ "$hv" -lt 150000 ] 2>/dev/null; then
+          found="$hv"; break
+        fi;;
+      esac
+    done
+  fi
+  [ -n "$found" ] && awk -v v="$found" 'BEGIN { if (v > 200) printf "%.1f\n", v/1000; else printf "%.1f\n", v }'
+) 2>/dev/null
 echo '===UP==='; awk '{print int($1)}' /proc/uptime 2>/dev/null
 echo '===LOAD==='; awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null
 echo '===MEM==='; awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{print $1, $2}' /proc/meminfo 2>/dev/null
 echo '===DISK==='; df -Pk 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|squashfs|udev|none|shm)$/ { mnt=$6; for (i=7; i<=NF; i++) mnt=mnt" "$i; print $1"\t"$2"\t"$3"\t"$4"\t"$5"\t"mnt }'
+echo '===DISKIO==='
+if [ -r /proc/diskstats ]; then
+  d1=$(awk '$3 ~ /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ { r+=$6; w+=$10 } END { printf "%d %d", r, w }' /proc/diskstats 2>/dev/null)
+  sleep 0.2
+  d2=$(awk '$3 ~ /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ { r+=$6; w+=$10 } END { printf "%d %d", r, w }' /proc/diskstats 2>/dev/null)
+  awk -v a="$d1" -v b="$d2" 'BEGIN { split(a, x, " "); split(b, y, " "); dr=y[1]-x[1]; dw=y[2]-x[2]; if (dr<0) dr=0; if (dw<0) dw=0; printf "%.0f\t%.0f\n", dr*512*5, dw*512*5 }'
+fi
 echo '===NET==='; awk 'NR>2 { sub(":", " "); if ($1 != "lo" && NF >= 10) print $1"\t"$2"\t"$10 }' /proc/net/dev 2>/dev/null
 echo '===NETADDR==='; if command -v ip >/dev/null 2>&1; then ip -o -4 addr show 2>/dev/null | awk '{print "IP\t"$2"\t"$4}'; ip -o -6 addr show scope global 2>/dev/null | awk '{print "IP6\t"$2"\t"$4}'; ip -o -6 addr show scope link 2>/dev/null | awk '{print "IP6\t"$2"\t"$4}'; ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i=="via")gw=$(i+1);if($i=="dev")dev=$(i+1)} if(dev&&gw) print "GW\t"dev"\t"gw}'; fi
 echo '===PROC==='; (ps -eww -o pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null || ps -eo pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1') | head -n 35
@@ -1200,50 +1241,43 @@ if ($d -and $d.Size -gt 0) {
 }"#;
 
 const WINDOWS_HOST_DETAIL_PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
-$ErrorActionPreference='SilentlyContinue'
-$ProgressPreference='SilentlyContinue'
-$o=Get-CimInstance Win32_OperatingSystem
-$c=Get-CimInstance Win32_ComputerSystem
-$p=@(Get-CimInstance Win32_Processor -Property NumberOfCores)
+$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue'
+$o=gcim Win32_OperatingSystem;$c=gcim Win32_ComputerSystem;$p=@(gcim Win32_Processor -Property NumberOfCores)
 "===HOST===";$env:COMPUTERNAME
 "===KERN===";if($o){"$($o.Caption.Trim()) $($o.Version.Trim()) $($o.OSArchitecture)"}else{'Windows'}
 "===CORES===";$lg=if($c.NumberOfLogicalProcessors){[int]$c.NumberOfLogicalProcessors}else{[int]$env:NUMBER_OF_PROCESSORS};if($lg -le 0){$lg=1};$lg
-"===PHYS===";$ph=($p|Measure-Object NumberOfCores -Sum).Sum;if(-not $ph){$ph=$lg};[int]$ph
+"===PHYS===";$ph=($p|measure NumberOfCores -Sum).Sum;if(-not $ph){$ph=$lg};[int]$ph
+"===CPUTEMP===";$tz=gcim -N root/wmi MSAcpi_ThermalZoneTemperature|select -First 1;if($tz.CurrentTemperature -gt 2732){$tc=($tz.CurrentTemperature-2732)/10;if($tc -lt 150){"{0:F1}" -f $tc}}
 "===UP===";if($o.LastBootUpTime){$u=[int64]((Get-Date)-$o.LastBootUpTime).TotalSeconds;if($u -ge 0){$u}}
 "===MEM==="
 if($o.TotalVisibleMemorySize -gt 0){
 "MemTotal: $([int64]$o.TotalVisibleMemorySize)";"MemAvailable: $([int64]$o.FreePhysicalMemory)"
-$pf=Get-CimInstance Win32_PageFileUsage
-$st=($pf|Measure-Object AllocatedBaseSize -Sum).Sum;$su=($pf|Measure-Object CurrentUsage -Sum).Sum
+$pf=gcim Win32_PageFileUsage;$st=($pf|measure AllocatedBaseSize -Sum).Sum;$su=($pf|measure CurrentUsage -Sum).Sum
 if($st -gt 0){"SwapTotal: $([int64]$st*1024)";"SwapFree: $([math]::Max(0,[int64](($st-$su)*1024)))"}
 }
 "===DISK==="
 [IO.DriveInfo]::GetDrives()|?{$_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.TotalSize -gt 0}|%{
-$sk=[int64]($_.TotalSize/1024);$ak=[int64]($_.AvailableFreeSpace/1024);$uk=$sk-$ak;$pc=[int]($uk*100/$sk)
-"$($_.DriveFormat)`t$sk`t$uk`t$ak`t${pc}%`t$($_.Name.TrimEnd('\'))"
+$sk=[int64]($_.TotalSize/1024);$ak=[int64]($_.AvailableFreeSpace/1024);$uk=$sk-$ak
+"$($_.DriveFormat)`t$sk`t$uk`t$ak`t$([int]($uk*100/$sk))%`t$($_.Name.TrimEnd('\'))"
 }
 $a=@();"===NET==="
 [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()|?{$_.NetworkInterfaceType -ne 'Loopback'}|%{
-$s=$_.GetIPStatistics()
-if($_.OperationalStatus -eq 'Up' -or $s.BytesReceived -gt 0 -or $s.BytesSent -gt 0){
-$n=$_.Name -replace '\s+','_';"$n`t$([int64]$s.BytesReceived)`t$([int64]$s.BytesSent)"
-$ip=$_.GetIPProperties()
-$v4=($ip.UnicastAddresses|?{$_.Address.AddressFamily -eq 'InterNetwork'}|Select -First 1).Address.IPAddressToString
+$s=$_.GetIPStatistics();$rx=[int64]$s.BytesReceived;$tx=[int64]$s.BytesSent
+if($_.OperationalStatus -eq 'Up' -or $rx -gt 0 -or $tx -gt 0){
+$n=$_.Name -replace '\s+','_';"$n`t$rx`t$tx"
+$ip=$_.GetIPProperties();$ua=$ip.UnicastAddresses
+$v4=($ua|?{$_.Address.AddressFamily -eq 'InterNetwork'}|select -First 1).Address.IPAddressToString
 if($v4){$a+="IP`t$n`t$v4"}
-$v6=($ip.UnicastAddresses|?{$_.Address.AddressFamily -eq 'InterNetworkV6' -and -not $_.Address.IsIPv6LinkLocal}|Select -First 1).Address.IPAddressToString
-if(-not $v6){$v6=($ip.UnicastAddresses|?{$_.Address.AddressFamily -eq 'InterNetworkV6'}|Select -First 1).Address.IPAddressToString}
+$v6=($ua|?{$_.Address.AddressFamily -eq 'InterNetworkV6' -and -not $_.Address.IsIPv6LinkLocal}|select -First 1).Address.IPAddressToString
+if(-not $v6){$v6=($ua|?{$_.Address.AddressFamily -eq 'InterNetworkV6'}|select -First 1).Address.IPAddressToString}
 if($v6){$a+="IP6`t$n`t$v6"}
-$gw=($ip.GatewayAddresses|?{$_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.IPAddressToString -ne '0.0.0.0'}|Select -First 1).Address.IPAddressToString
+$gw=($ip.GatewayAddresses|?{$_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.IPAddressToString -ne '0.0.0.0'}|select -First 1).Address.IPAddressToString
 if($gw){$a+="GW`t$n`t$gw"}
 }
 }
-"===NETADDR===";$a
-"===PROC==="
+"===NETADDR===";$a;"===PROC==="
 $mt=if($o){[double]$o.TotalVisibleMemorySize*1024}else{1}
-Get-Process|Sort WorkingSet64 -Desc|Select -First 35|%{
-$rk=[int64]($_.WorkingSet64/1024);$cm=if($_.Path){$_.Path}else{$_.ProcessName}
-"$($_.Id) - 0.0 $("{0:F1}" -f ($_.WorkingSet64*100/$mt)) $rk $cm"
-}"#;
+gps|sort WS -Desc|select -First 35|%{$rk=[int64]($_.WS/1024);$cm=if($_.Path){$_.Path}else{$_.Name};"$($_.Id) - 0.0 $("{0:F1}" -f ($_.WS*100/$mt)) $rk $cm"}"#;
 
 const WINDOWS_HOST_CONNECTIONS_PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
 $ErrorActionPreference='SilentlyContinue'
@@ -1306,7 +1340,6 @@ $pt=$i.Ports
 }"#;
 
 async fn exec_host_probe_os(
-    label: &str,
     state: &ServerState,
     query: &HostDetailQuery,
     cmd: &str,
@@ -1314,7 +1347,6 @@ async fn exec_host_probe_os(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<(String, String, String), Response> {
-    let total_started = Instant::now();
     let mut target_server: Option<ServerConfig> = None;
     if let (Some(name), Some(id)) = (query.session.as_deref(), query.sid) {
         if let Some(session) = state.get(name) {
@@ -1337,7 +1369,6 @@ async fn exec_host_probe_os(
             return Err(error_response(StatusCode::BAD_REQUEST, err.to_string()));
         }
         let config = state.config();
-        let t_conn = Instant::now();
         let handle = match tokio::time::timeout(
             crate::ssh::SSH_CONNECT_TIMEOUT,
             crate::ssh::connect(&server, Some(&config)),
@@ -1359,73 +1390,24 @@ async fn exec_host_probe_os(
                 return Err(error_response(StatusCode::GATEWAY_TIMEOUT, "SSH 连接超时"));
             }
         };
-        let connect_ms = t_conn.elapsed().as_millis() as u64;
-        let t_os = Instant::now();
-        let (os, actual_cmd) = if let Some(ps) = windows_ps {
-            let detected = crate::ssh::detect_remote_os_cached(&target, &handle).await;
-            let c = if detected == crate::ssh::RemoteOs::Windows {
+        let actual_cmd = if let Some(ps) = windows_ps {
+            if crate::ssh::detect_remote_os_cached(&target, &handle).await
+                == crate::ssh::RemoteOs::Windows
+            {
                 crate::ssh::ps_encoded_cmd(ps)
             } else {
                 cmd.to_string()
-            };
-            (detected, c)
+            }
         } else {
-            (crate::ssh::RemoteOs::Other, cmd.to_string())
+            cmd.to_string()
         };
-        let os_ms = t_os.elapsed().as_millis() as u64;
-        let t_exec = Instant::now();
         let res = crate::ssh::exec_capture(&handle, &actual_cmd, max_bytes, timeout).await;
-        let exec_ms = t_exec.elapsed().as_millis() as u64;
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;
-        let total_ms = total_started.elapsed().as_millis() as u64;
         match res {
-            Ok(out) => {
-                if out.stdout.is_empty() && !out.stderr.trim().is_empty() {
-                    let stderr_preview: String = out.stderr.trim().chars().take(400).collect();
-                    tracing::warn!(
-                        probe = label,
-                        %target,
-                        ?os,
-                        connect_ms,
-                        os_ms,
-                        exec_ms,
-                        total_ms,
-                        exit_code = ?out.exit_code,
-                        stderr = %stderr_preview,
-                        "host probe returned empty stdout with stderr"
-                    );
-                } else {
-                    tracing::debug!(
-                        probe = label,
-                        %target,
-                        ?os,
-                        connect_ms,
-                        os_ms,
-                        exec_ms,
-                        total_ms,
-                        exit_code = ?out.exit_code,
-                        stdout_bytes = out.stdout.len(),
-                        "host probe completed"
-                    );
-                }
-                Ok((target, name, out.stdout))
-            }
-            Err(err) => {
-                tracing::warn!(
-                    probe = label,
-                    %target,
-                    ?os,
-                    connect_ms,
-                    os_ms,
-                    exec_ms,
-                    total_ms,
-                    error = %err,
-                    "host probe failed"
-                );
-                Err(error_response(StatusCode::BAD_GATEWAY, err.to_string()))
-            }
+            Ok(out) => Ok((target, name, out.stdout)),
+            Err(err) => Err(error_response(StatusCode::BAD_GATEWAY, err.to_string())),
         }
     } else {
         let local_name = {
@@ -1437,13 +1419,6 @@ async fn exec_host_probe_os(
             }
         };
         let item = run_local_exec("local".into(), local_name.clone(), cmd, timeout).await;
-        tracing::debug!(
-            probe = label,
-            target = "local",
-            total_ms = total_started.elapsed().as_millis() as u64,
-            ok = item.error.is_none(),
-            "host probe completed"
-        );
         if let Some(err) = item.error {
             return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, err));
         }
@@ -1460,7 +1435,6 @@ pub(crate) async fn get_host_detail(
         return resp;
     }
     match exec_host_probe_os(
-        "host-detail",
         &state,
         &query,
         HOST_DETAIL_CMD,
@@ -1472,6 +1446,829 @@ pub(crate) async fn get_host_detail(
     {
         Ok((target, name, stdout)) => {
             Json(parse_host_detail(target, name, &stdout)).into_response()
+        }
+        Err(resp) => resp,
+    }
+}
+
+// ---- Disk SMART / hardware detail ------------------------------------------
+
+#[derive(Deserialize, Default)]
+pub(crate) struct DiskDetailQuery {
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    sid: Option<u32>,
+    #[serde(default)]
+    fs: String,
+    #[serde(default)]
+    mount: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskSmartDetail {
+    device: String,
+    fs: String,
+    mount: String,
+    model: String,
+    serial: String,
+    health: String,
+    temperature: Option<i32>,
+    power_on_hours: Option<u64>,
+    power_cycles: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    percentage_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_spare: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_errors: Option<u64>,
+    size: String,
+    note: String,
+}
+
+fn build_disk_detail_cmd(fs: &str, mount: &str) -> String {
+    let fs_q = crate::utils::shell_quote(fs.trim());
+    let mnt_q = crate::utils::shell_quote(mount.trim());
+    format!(
+        r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+FS='{fs_q}'; MNT='{mnt_q}'
+OS=$(uname -s 2>/dev/null)
+if [ "$OS" = Darwin ]; then
+  echo '===OS==='; echo darwin
+  if [ -n "$FS" ] && command -v diskutil >/dev/null 2>&1; then
+    INFO=$(diskutil info "$FS" 2>/dev/null)
+    echo '===DISKUTIL==='
+    printf '%s\n' "$INFO"
+    WHOLE=$(printf '%s\n' "$INFO" | awk -F':' '/Part of Whole:/{{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}}')
+    [ -n "$WHOLE" ] && DEV="/dev/$WHOLE" || DEV="$FS"
+  else
+    DEV="$FS"
+  fi
+  echo '===DEV==='; printf '%s\n' "$DEV"
+  if command -v smartctl >/dev/null 2>&1 && [ -n "$DEV" ]; then
+    echo '===SMART==='
+    smartctl -H -i -A "$DEV" 2>&1
+  else
+    echo '===SMART==='
+    echo 'SMARTCTL_MISSING'
+  fi
+else
+  echo '===OS==='; echo linux
+  DEV="$FS"
+  if [ -n "$DEV" ] && [ -e "$DEV" ]; then
+    REAL=$(readlink -f "$DEV" 2>/dev/null)
+    [ -n "$REAL" ] && DEV="$REAL"
+  fi
+  PDEV="$DEV"
+  if command -v lsblk >/dev/null 2>&1 && [ -b "$DEV" ]; then
+    DISK_NAME=$(lsblk -s -n -o NAME,TYPE "$DEV" 2>/dev/null | awk '$2=="disk"{{print $1; exit}}')
+    if [ -n "$DISK_NAME" ] && [ -b "/dev/$DISK_NAME" ]; then
+      PDEV="/dev/$DISK_NAME"
+    else
+      CUR=$(basename "$DEV")
+      i=0
+      while [ "$i" -lt 4 ]; do
+        PK=$(lsblk -no PKNAME "/dev/$CUR" 2>/dev/null | head -n 1 | tr -d '[:space:]')
+        [ -z "$PK" ] && break
+        CUR="$PK"
+        i=$((i + 1))
+      done
+      [ -n "$CUR" ] && PDEV="/dev/$CUR"
+    fi
+  fi
+  case "$PDEV" in
+    /dev/nvme[0-9]*n[0-9]*p[0-9]*) PDEV="${{PDEV%p*}}";;
+    /dev/mmcblk[0-9]*p[0-9]*) PDEV="${{PDEV%p*}}";;
+    /dev/sd[a-z][0-9]*|/dev/vd[a-z][0-9]*|/dev/hd[a-z][0-9]*|/dev/xvd[a-z][0-9]*) PDEV=$(printf '%s' "$PDEV" | sed 's/[0-9]*$//');;
+  esac
+  echo '===DEV==='; printf '%s\n' "$PDEV"
+  BASE=$(basename "$PDEV" 2>/dev/null)
+  NVME_CTRL=""
+  case "$BASE" in
+    nvme[0-9]*n[0-9]*) NVME_CTRL=$(printf '%s' "$BASE" | sed 's/n[0-9]*$//');;
+    nvme[0-9]*) NVME_CTRL="$BASE";;
+  esac
+  if [ -n "$BASE" ] && [ -d "/sys/block/$BASE" ]; then
+    [ -r "/sys/block/$BASE/device/model" ] && {{ echo '===SYSMODEL==='; cat "/sys/block/$BASE/device/model" 2>/dev/null; }}
+    [ -r "/sys/block/$BASE/device/serial" ] && {{ echo '===SYSSERIAL==='; cat "/sys/block/$BASE/device/serial" 2>/dev/null; }}
+    [ -r "/sys/block/$BASE/size" ] && {{ echo '===SYSSIZE==='; cat "/sys/block/$BASE/size" 2>/dev/null; }}
+    TEMP_FOUND=""
+    for hf in /sys/block/"$BASE"/device/hwmon/hwmon*/temp1_input /sys/block/"$BASE"/device/nvme/"$NVME_CTRL"/hwmon/hwmon*/temp1_input /sys/class/nvme/"$NVME_CTRL"/hwmon*/temp1_input /sys/class/nvme/"$NVME_CTRL"/device/hwmon/hwmon*/temp1_input; do
+      if [ -r "$hf" ]; then
+        echo '===HWMONTEMP==='
+        cat "$hf" 2>/dev/null
+        TEMP_FOUND=1
+        break
+      fi
+    done
+    if [ -z "$TEMP_FOUND" ] && [ -n "$NVME_CTRL" ]; then
+      for h in /sys/class/hwmon/hwmon*; do
+        [ -r "$h/name" ] && [ -r "$h/temp1_input" ] || continue
+        if [ "$(cat "$h/name" 2>/dev/null)" = "nvme" ]; then
+          echo '===HWMONTEMP==='
+          cat "$h/temp1_input" 2>/dev/null
+          break
+        fi
+      done
+    fi
+  fi
+  if [ -n "$NVME_CTRL" ] && [ -d "/sys/class/nvme/$NVME_CTRL" ]; then
+    [ -r "/sys/class/nvme/$NVME_CTRL/model" ] && {{ echo '===SYSMODEL==='; cat "/sys/class/nvme/$NVME_CTRL/model" 2>/dev/null; }}
+    [ -r "/sys/class/nvme/$NVME_CTRL/serial" ] && {{ echo '===SYSSERIAL==='; cat "/sys/class/nvme/$NVME_CTRL/serial" 2>/dev/null; }}
+  fi
+  SMARTCTL=$(command -v smartctl 2>/dev/null)
+  [ -z "$SMARTCTL" ] && [ -x /usr/sbin/smartctl ] && SMARTCTL=/usr/sbin/smartctl
+  [ -z "$SMARTCTL" ] && [ -x /sbin/smartctl ] && SMARTCTL=/sbin/smartctl
+  SCMD="$SMARTCTL"
+  if [ -n "$SMARTCTL" ] && [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+    if sudo -n "$SMARTCTL" -V >/dev/null 2>&1; then
+      SCMD="sudo -n $SMARTCTL"
+    fi
+  fi
+  echo '===SMART==='
+  if [ -n "$SCMD" ]; then
+    if [ -n "$PDEV" ] && [ -b "$PDEV" ]; then
+      OUT=$($SCMD -H -i -A "$PDEV" 2>&1)
+      printf '%s\n' "$OUT"
+      if [ -n "$NVME_CTRL" ] && ! printf '%s\n' "$OUT" | grep -qi 'Power On Hours'; then
+        if [ -c "/dev/$NVME_CTRL" ]; then
+          $SCMD -d nvme -H -i -A "/dev/$NVME_CTRL" 2>&1
+        fi
+      fi
+    elif [ -n "$NVME_CTRL" ] && [ -c "/dev/$NVME_CTRL" ]; then
+      $SCMD -d nvme -H -i -A "/dev/$NVME_CTRL" 2>&1
+    else
+      echo 'DEVICE_NOT_BLOCK'
+    fi
+  else
+    echo 'SMARTCTL_MISSING'
+  fi
+  NVMEBIN=$(command -v nvme 2>/dev/null)
+  [ -z "$NVMEBIN" ] && [ -x /usr/sbin/nvme ] && NVMEBIN=/usr/sbin/nvme
+  [ -z "$NVMEBIN" ] && [ -x /sbin/nvme ] && NVMEBIN=/sbin/nvme
+  if [ -n "$NVME_CTRL" ] && [ -n "$NVMEBIN" ]; then
+    NCMD="$NVMEBIN"
+    if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+      if sudo -n "$NVMEBIN" version >/dev/null 2>&1; then
+        NCMD="sudo -n $NVMEBIN"
+      fi
+    fi
+    echo '===NVMELOG==='
+    $NCMD smart-log "$PDEV" 2>&1 || $NCMD smart-log "/dev/$NVME_CTRL" 2>&1
+  fi
+fi"#
+    )
+}
+
+fn build_windows_disk_detail_ps(mount: &str) -> String {
+    let dl = mount
+        .trim()
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    format!(
+        r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$ErrorActionPreference='SilentlyContinue'
+$ProgressPreference='SilentlyContinue'
+$part=Get-Partition -DriveLetter '{dl}'
+if($part){{
+$disk=Get-Disk -Number $part.DiskNumber
+if($disk){{
+"===DEV===";"Disk $($disk.Number)"
+"===SYSMODEL===";$disk.Model
+"===SYSSERIAL===";$disk.SerialNumber
+"===HEALTH===";"$($disk.HealthStatus)"
+"===SYSSIZE===";[int64]($disk.Size/512)
+$rel=$disk|Get-StorageReliabilityCounter
+if($rel){{
+if($null -ne $rel.Temperature){{"===TEMP===";"$($rel.Temperature)"}}
+if($null -ne $rel.PowerOnHours){{"===POH===";"$($rel.PowerOnHours)"}}
+if($null -ne $rel.StartStopCycleCount){{"===PCC===";"$($rel.StartStopCycleCount)"}}
+}}else{{
+"===NOTE===";"需要管理员权限读取 S.M.A.R.T. 计数器"
+}}
+}}
+}}else{{
+"===NOTE===";"未找到对应物理磁盘"
+}}"#
+    )
+}
+
+fn parse_first_u64(s: &str) -> Option<u64> {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == ',')
+        .collect::<String>()
+        .replace(',', "");
+    if cleaned.is_empty() {
+        None
+    } else {
+        cleaned.parse::<u64>().ok()
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= TIB {
+        format!("{:.2} TiB", b / TIB)
+    } else if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MiB", b / MIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
+    let mut out = DiskSmartDetail {
+        device: fs.clone(),
+        fs,
+        mount,
+        ..Default::default()
+    };
+    let mut section = "";
+    let mut smart_missing = false;
+    let mut smart_perm_denied = false;
+    let mut smart_not_supported = false;
+    let mut smart_err_line = String::new();
+    let mut notes = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(tag) = trimmed
+            .strip_prefix("===")
+            .and_then(|s| s.strip_suffix("==="))
+        {
+            section = tag;
+            continue;
+        }
+        match section {
+            "DEV" => out.device = trimmed.to_string(),
+            "SYSMODEL" if out.model.is_empty() => out.model = trimmed.to_string(),
+            "SYSSERIAL" if out.serial.is_empty() => out.serial = trimmed.to_string(),
+            "HEALTH" if out.health.is_empty() => out.health = trimmed.to_string(),
+            "TEMP" if out.temperature.is_none() => {
+                out.temperature = trimmed.parse::<i32>().ok();
+            }
+            "POH" if out.power_on_hours.is_none() => {
+                out.power_on_hours = trimmed.parse::<u64>().ok();
+            }
+            "PCC" if out.power_cycles.is_none() => {
+                out.power_cycles = trimmed.parse::<u64>().ok();
+            }
+            "SYSSIZE" if out.size.is_empty() => {
+                if let Ok(sectors) = trimmed.parse::<u64>() {
+                    if sectors > 0 {
+                        out.size = format_bytes_human(sectors.saturating_mul(512));
+                    }
+                }
+            }
+            "HWMONTEMP" if out.temperature.is_none() => {
+                if let Ok(v) = trimmed.parse::<f64>() {
+                    let c = if v > 200.0 { v / 1000.0 } else { v };
+                    if (0.0..150.0).contains(&c) {
+                        out.temperature = Some(c.round() as i32);
+                    }
+                }
+            }
+            "NOTE" => {
+                if !notes.contains(&trimmed.to_string()) {
+                    notes.push(trimmed.to_string());
+                }
+            }
+            "DISKUTIL" => {
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("Device / Media Name") && out.model.is_empty() {
+                        out.model = val.to_string();
+                    } else if key.eq_ignore_ascii_case("SMART Status") && out.health.is_empty() {
+                        out.health = val.to_string();
+                    } else if key.eq_ignore_ascii_case("Disk Size") && out.size.is_empty() {
+                        out.size = val.to_string();
+                    }
+                }
+            }
+            "SMART" => {
+                if trimmed == "SMARTCTL_MISSING" {
+                    smart_missing = true;
+                    continue;
+                }
+                if trimmed == "DEVICE_NOT_BLOCK" {
+                    notes.push("该挂载点不是块设备".to_string());
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("permission denied") || lower.contains("operation not permitted")
+                {
+                    smart_perm_denied = true;
+                }
+                if smart_err_line.is_empty()
+                    && (lower.starts_with("smartctl open device:")
+                        || lower.starts_with("read device identity failed")
+                        || lower.contains("failed:"))
+                {
+                    smart_err_line = trimmed.to_string();
+                }
+                if lower.contains("smart support is: unavailable")
+                    || lower.contains("unable to detect device type")
+                    || lower.contains("operation not supported")
+                {
+                    smart_not_supported = true;
+                }
+
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    match key {
+                        "Device Model" | "Model Number" | "Product" if !val.is_empty() => {
+                            out.model = val.to_string();
+                        }
+                        "Serial Number" if !val.is_empty() => {
+                            out.serial = val.to_string();
+                        }
+                        "SMART overall-health self-assessment test result"
+                        | "SMART Health Status"
+                            if !val.is_empty() =>
+                        {
+                            out.health = val.to_string();
+                        }
+                        "User Capacity" | "Total NVM Capacity" if !val.is_empty() => {
+                            if let Some(idx) = val.find('[') {
+                                if let Some(end) = val[idx + 1..].find(']') {
+                                    out.size = val[idx + 1..idx + 1 + end].to_string();
+                                }
+                            } else if out.size.is_empty() {
+                                out.size = val.to_string();
+                            }
+                        }
+                        "Power On Hours" => {
+                            if let Some(h) = parse_first_u64(val) {
+                                out.power_on_hours = Some(h);
+                            }
+                        }
+                        "Power Cycles" => {
+                            if let Some(c) = parse_first_u64(val) {
+                                out.power_cycles = Some(c);
+                            }
+                        }
+                        "Percentage Used" => {
+                            out.percentage_used = parse_first_u64(val);
+                        }
+                        "Available Spare" => {
+                            out.available_spare = parse_first_u64(val);
+                        }
+                        "Media and Data Integrity Errors" => {
+                            out.media_errors = parse_first_u64(val);
+                        }
+                        "Temperature" | "Current Drive Temperature" | "Temperature Sensor 1" => {
+                            if out.temperature.is_none() || key == "Temperature" {
+                                if let Some(t) = val
+                                    .split([' ', '°', 'C'])
+                                    .next()
+                                    .and_then(|s| s.parse::<i32>().ok())
+                                {
+                                    if (0..150).contains(&t) {
+                                        out.temperature = Some(t);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // SATA SMART attribute table: ID# ATTRIBUTE_NAME ... RAW_VALUE
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if cols.len() >= 10 && cols[0].chars().all(|c| c.is_ascii_digit()) {
+                    let attr = cols[1];
+                    let raw_val = cols[9];
+                    match attr {
+                        "Power_On_Hours" if out.power_on_hours.is_none() => {
+                            if let Some(h) = raw_val
+                                .split(['h', ' ', '+'])
+                                .next()
+                                .and_then(parse_first_u64)
+                            {
+                                out.power_on_hours = Some(h);
+                            }
+                        }
+                        "Power_Cycle_Count" if out.power_cycles.is_none() => {
+                            if let Some(c) = parse_first_u64(raw_val) {
+                                out.power_cycles = Some(c);
+                            }
+                        }
+                        "Temperature_Celsius" | "Airflow_Temperature_Cel"
+                            if out.temperature.is_none() =>
+                        {
+                            if let Some(t) = raw_val.parse::<i32>().ok() {
+                                if (0..150).contains(&t) {
+                                    out.temperature = Some(t);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "NVMELOG" => {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("permission denied") || lower.contains("operation not permitted")
+                {
+                    smart_perm_denied = true;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim();
+                    match key.as_str() {
+                        "critical_warning" if out.health.is_empty() => {
+                            if let Some(cw) = parse_first_u64(val) {
+                                out.health = if cw == 0 {
+                                    "PASSED".to_string()
+                                } else {
+                                    format!("WARNING ({cw})")
+                                };
+                            }
+                        }
+                        "temperature" if out.temperature.is_none() => {
+                            if let Some(t) = val
+                                .split([' ', '°', 'C'])
+                                .next()
+                                .and_then(|s| s.parse::<i32>().ok())
+                            {
+                                if (0..150).contains(&t) {
+                                    out.temperature = Some(t);
+                                }
+                            }
+                        }
+                        "power_on_hours" if out.power_on_hours.is_none() => {
+                            out.power_on_hours = parse_first_u64(val);
+                        }
+                        "power_cycles" if out.power_cycles.is_none() => {
+                            out.power_cycles = parse_first_u64(val);
+                        }
+                        "percentage_used" if out.percentage_used.is_none() => {
+                            out.percentage_used = parse_first_u64(val);
+                        }
+                        "available_spare" if out.available_spare.is_none() => {
+                            out.available_spare = parse_first_u64(val);
+                        }
+                        "media_errors" if out.media_errors.is_none() => {
+                            out.media_errors = parse_first_u64(val);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if out.health.is_empty() && out.power_on_hours.is_none() && out.power_cycles.is_none() {
+        if smart_missing {
+            notes.push("目标主机未安装 smartctl（smartmontools）".to_string());
+        } else if smart_perm_denied {
+            notes.push("权限不足，需要 root 或免密 sudo 运行 smartctl 读取 SMART 信息".to_string());
+        } else if smart_not_supported {
+            notes.push("该设备不支持或未启用 SMART（常见于虚拟机/虚拟磁盘）".to_string());
+        } else if !smart_err_line.is_empty() {
+            notes.push(smart_err_line);
+        }
+    }
+    out.note = notes.join("；");
+    out
+}
+
+pub(crate) async fn get_disk_detail(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<DiskDetailQuery>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let fs = query.fs.trim().to_string();
+    let mount = query.mount.trim().to_string();
+    if fs.is_empty() && mount.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "缺少磁盘设备或挂载点参数");
+    }
+    let host_query = HostDetailQuery {
+        session: query.session,
+        sid: query.sid,
+    };
+    let cmd = build_disk_detail_cmd(&fs, &mount);
+    let win_ps = build_windows_disk_detail_ps(&mount);
+    match exec_host_probe_os(
+        &state,
+        &host_query,
+        &cmd,
+        Some(&win_ps),
+        128 * 1024,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok((target, _name, stdout)) => {
+            let parsed = parse_disk_detail(fs.clone(), mount.clone(), &stdout);
+            let preview: String = stdout
+                .chars()
+                .take(1500)
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            tracing::info!(
+                %target,
+                %fs,
+                %mount,
+                resolved_dev = %parsed.device,
+                model = %parsed.model,
+                serial = %parsed.serial,
+                health = %parsed.health,
+                temp = ?parsed.temperature,
+                power_on_hours = ?parsed.power_on_hours,
+                power_cycles = ?parsed.power_cycles,
+                percentage_used = ?parsed.percentage_used,
+                available_spare = ?parsed.available_spare,
+                media_errors = ?parsed.media_errors,
+                note = %parsed.note,
+                stdout_len = stdout.len(),
+                stdout_preview = %preview,
+                "disk detail probe completed"
+            );
+            Json(parsed).into_response()
+        }
+        Err(resp) => {
+            tracing::warn!(%fs, %mount, "disk detail probe failed before parsing");
+            resp
+        }
+    }
+}
+
+// ---- Systemd service management & journal logs -----------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceItem {
+    unit: String,
+    load: String,
+    active: String,
+    sub: String,
+    description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostServicesResponse {
+    target: String,
+    name: String,
+    available: bool,
+    note: String,
+    services: Vec<ServiceItem>,
+}
+
+const HOST_SERVICES_CMD: &str = r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+if ! command -v systemctl >/dev/null 2>&1; then
+  echo '===NO_SYSTEMD==='
+  exit 0
+fi
+echo '===SERVICES==='
+systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null | awk '{
+  u=$1; l=$2; a=$3; s=$4; d=""
+  for (i=5; i<=NF; i++) d=(d=="" ? $i : d" "$i)
+  if (u != "") printf "%s\t%s\t%s\t%s\t%s\n", u, l, a, s, d
+}' | head -n 400"#;
+
+fn parse_host_services(target: String, name: String, raw: &str) -> HostServicesResponse {
+    let mut section = "";
+    let mut available = true;
+    let mut services = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "===NO_SYSTEMD===" {
+            available = false;
+            continue;
+        }
+        if trimmed == "===SERVICES===" {
+            section = "services";
+            continue;
+        }
+        if section == "services" {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 4 {
+                services.push(ServiceItem {
+                    unit: cols[0].trim().to_string(),
+                    load: cols[1].trim().to_string(),
+                    active: cols[2].trim().to_string(),
+                    sub: cols[3].trim().to_string(),
+                    description: cols.get(4).map(|s| s.trim()).unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+    HostServicesResponse {
+        target,
+        name,
+        available,
+        note: if available {
+            String::new()
+        } else {
+            "目标主机未使用 systemd".to_string()
+        },
+        services,
+    }
+}
+
+fn is_valid_unit_name(unit: &str) -> bool {
+    !unit.is_empty()
+        && unit.len() <= 160
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | ':'))
+}
+
+pub(crate) async fn get_host_services(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<HostDetailQuery>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    match exec_host_probe_os(
+        &state,
+        &query,
+        HOST_SERVICES_CMD,
+        None,
+        256 * 1024,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok((target, name, stdout)) => {
+            Json(parse_host_services(target, name, &stdout)).into_response()
+        }
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServiceActionRequest {
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    sid: Option<u32>,
+    unit: String,
+    action: String,
+}
+
+pub(crate) async fn post_host_service_action(
+    ConnectInfo(addr): ConnectInfo<PeerInfo>,
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<ServiceActionRequest>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let unit = req.unit.trim();
+    if !is_valid_unit_name(unit) {
+        return error_response(StatusCode::BAD_REQUEST, "无效的服务名称");
+    }
+    let action = req.action.trim();
+    if !matches!(action, "start" | "stop" | "restart" | "enable" | "disable") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("不支持的服务操作：{action}"),
+        );
+    }
+    let unit_q = crate::utils::shell_quote(unit);
+    let cmd = format!(
+        r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+SC="systemctl"
+if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+  sudo -n true >/dev/null 2>&1 && SC="sudo -n systemctl"
+fi
+out=$($SC {action} '{unit_q}' 2>&1); rc=$?; printf 'RC=%d\n%s\n' "$rc" "$out""#
+    );
+    let query = HostDetailQuery {
+        session: req.session,
+        sid: req.sid,
+    };
+    match exec_host_probe_os(
+        &state,
+        &query,
+        &cmd,
+        None,
+        32 * 1024,
+        Duration::from_secs(25),
+    )
+    .await
+    {
+        Ok((target, _name, stdout)) => {
+            let mut lines = stdout.lines();
+            let rc = lines
+                .next()
+                .and_then(|l| l.strip_prefix("RC="))
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(1);
+            let output: String = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+            let ok = rc == 0;
+            state.audit().record(
+                peer_ip(&addr),
+                format!("service.{action}"),
+                format!("{target}/{unit}"),
+                if ok {
+                    format!("systemctl {action} {unit}")
+                } else {
+                    output.clone()
+                },
+                ok,
+            );
+            if ok {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                let msg = if output.is_empty() {
+                    format!("服务操作失败（退出码 {rc}）")
+                } else {
+                    output
+                };
+                error_response(StatusCode::BAD_GATEWAY, msg)
+            }
+        }
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ServiceLogsQuery {
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    sid: Option<u32>,
+    #[serde(default)]
+    unit: String,
+    #[serde(default)]
+    lines: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceLogsResponse {
+    unit: String,
+    logs: String,
+}
+
+pub(crate) async fn get_host_service_logs(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<ServiceLogsQuery>,
+) -> Response {
+    if let Some(resp) = require_auth(&state, &headers) {
+        return resp;
+    }
+    let unit = query.unit.trim().to_string();
+    if !is_valid_unit_name(&unit) {
+        return error_response(StatusCode::BAD_REQUEST, "无效的服务名称");
+    }
+    let lines = query.lines.unwrap_or(120).clamp(20, 500);
+    let unit_q = crate::utils::shell_quote(&unit);
+    let cmd = format!(
+        r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+JC="journalctl"
+if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+  sudo -n true >/dev/null 2>&1 && JC="sudo -n journalctl"
+fi
+$JC -u '{unit_q}' -n {lines} --no-pager -o short-iso 2>&1"#
+    );
+    let host_query = HostDetailQuery {
+        session: query.session,
+        sid: query.sid,
+    };
+    match exec_host_probe_os(
+        &state,
+        &host_query,
+        &cmd,
+        None,
+        256 * 1024,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok((_target, _name, stdout)) => {
+            Json(ServiceLogsResponse { unit, logs: stdout }).into_response()
         }
         Err(resp) => resp,
     }
@@ -1544,7 +2341,6 @@ pub(crate) async fn get_host_containers(
         return resp;
     }
     match exec_host_probe_os(
-        "host-containers",
         &state,
         &query,
         HOST_CONTAINERS_CMD,
@@ -1614,7 +2410,6 @@ pub(crate) async fn post_host_container_action(
         ctr.runtime, ctr.id
     );
     match exec_host_probe_os(
-        "container-action",
         &state,
         &query,
         &cmd,
@@ -1790,8 +2585,11 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
     let mut cpu_cores: u32 = 1;
     let mut cpu_phys_cores: u32 = 0;
     let mut cpu_topology = String::new();
+    let mut cpu_temp: Option<f64> = None;
     let mut uptime_secs: Option<u64> = None;
     let mut load = String::new();
+    let mut disk_io_read_bps = 0u64;
+    let mut disk_io_write_bps = 0u64;
 
     let mut mem_total = 0u64;
     let mut mem_avail = 0u64;
@@ -1838,6 +2636,14 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
             "TOPO" => {
                 if !trimmed.is_empty() {
                     cpu_topology = trimmed.to_string();
+                }
+            }
+            "CPUTEMP" if cpu_temp.is_none() => {
+                let raw_t = trimmed.trim_end_matches("°C").trim_end_matches('C').trim();
+                if let Ok(v) = raw_t.parse::<f64>() {
+                    if (0.0..150.0).contains(&v) {
+                        cpu_temp = Some((v * 10.0).round() / 10.0);
+                    }
                 }
             }
             "UP" => {
@@ -1893,6 +2699,13 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
                             percent,
                         });
                     }
+                }
+            }
+            "DISKIO" => {
+                let cols: Vec<&str> = trimmed.split('\t').collect();
+                if cols.len() >= 2 {
+                    disk_io_read_bps = cols[0].trim().parse::<u64>().unwrap_or(0);
+                    disk_io_write_bps = cols[1].trim().parse::<u64>().unwrap_or(0);
                 }
             }
             "NET" => {
@@ -1991,7 +2804,10 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
             cpu_cores
         },
         cpu_topology,
+        cpu_temp,
         load,
+        disk_io_read_bps,
+        disk_io_write_bps,
         memory: MemoryDetail {
             total_kb: mem_total,
             used_kb: mem_used,
@@ -2214,6 +3030,97 @@ tcp ESTAB 0 0 10.0.0.1:45678 93.184.216.34:443 users:((\"curl\",pid=456,fd=4))
                 cmd.len()
             );
         }
+        let disk_ps = build_windows_disk_detail_ps("C:");
+        let disk_cmd = crate::ssh::ps_encoded_cmd(&disk_ps);
+        assert!(
+            disk_cmd.len() < 7500,
+            "WINDOWS_DISK_DETAIL_PS encoded command too long for cmd.exe: {} bytes",
+            disk_cmd.len()
+        );
+    }
+
+    #[test]
+    fn parse_disk_detail_handles_sata_and_nvme() {
+        let sata = "\
+===DEV===
+/dev/sda
+===SMART===
+Device Model:     WDC WD40EFZX-68AWUN0
+Serial Number:    WD-WX1234567890
+User Capacity:    4,000,787,030,016 bytes [4.00 TB]
+SMART overall-health self-assessment test result: PASSED
+  9 Power_On_Hours          0x0032   094   094   000    Old_age   Always       -       4321
+ 12 Power_Cycle_Count       0x0032   100   100   000    Old_age   Always       -       42
+194 Temperature_Celsius     0x0022   115   105   000    Old_age   Always       -       37
+";
+        let d = parse_disk_detail("/dev/sda1".into(), "/data".into(), sata);
+        assert_eq!(d.device, "/dev/sda");
+        assert_eq!(d.model, "WDC WD40EFZX-68AWUN0");
+        assert_eq!(d.serial, "WD-WX1234567890");
+        assert_eq!(d.health, "PASSED");
+        assert_eq!(d.size, "4.00 TB");
+        assert_eq!(d.power_on_hours, Some(4321));
+        assert_eq!(d.power_cycles, Some(42));
+        assert_eq!(d.temperature, Some(37));
+
+        let nvme = "\
+===DEV===
+/dev/nvme0n1
+===SMART===
+Model Number:                       Samsung SSD 980 PRO 1TB
+Serial Number:                      S5GXNX0R123456A
+Total NVM Capacity:                 1,000,204,886,016 [1.00 TB]
+SMART overall-health self-assessment test result: PASSED
+Temperature:                        41 Celsius
+Power Cycles:                       128
+Power On Hours:                     1,234
+";
+        let n = parse_disk_detail("/dev/nvme0n1p2".into(), "/".into(), nvme);
+        assert_eq!(n.device, "/dev/nvme0n1");
+        assert_eq!(n.model, "Samsung SSD 980 PRO 1TB");
+        assert_eq!(n.serial, "S5GXNX0R123456A");
+        assert_eq!(n.health, "PASSED");
+        assert_eq!(n.size, "1.00 TB");
+        assert_eq!(n.power_on_hours, Some(1234));
+        assert_eq!(n.power_cycles, Some(128));
+        assert_eq!(n.temperature, Some(41));
+
+        let nvme_cli = "\
+===DEV===
+/dev/nvme0n1
+===SYSMODEL===
+WD_BLACK SN850X 2000GB
+===SYSSERIAL===
+234567890123
+===SMART===
+SMARTCTL_MISSING
+===NVMELOG===
+Smart Log for NVME device:nvme0n1 namespace-id:ffffffff
+critical_warning                    : 0
+temperature                         : 44 °C (317 K)
+power_cycles                        : 89
+power_on_hours                      : 2,345
+";
+        let nc = parse_disk_detail("/dev/nvme0n1p1".into(), "/".into(), nvme_cli);
+        assert_eq!(nc.model, "WD_BLACK SN850X 2000GB");
+        assert_eq!(nc.serial, "234567890123");
+        assert_eq!(nc.health, "PASSED");
+        assert_eq!(nc.temperature, Some(44));
+        assert_eq!(nc.power_cycles, Some(89));
+        assert_eq!(nc.power_on_hours, Some(2345));
+        assert!(nc.note.is_empty());
+    }
+
+    #[test]
+    fn parse_host_detail_extracts_cpu_temp() {
+        let sample = "\
+===HOST===
+lab-01
+===CPUTEMP===
+54.3
+";
+        let d = parse_host_detail("local".into(), "local".into(), sample);
+        assert_eq!(d.cpu_temp, Some(54.3));
     }
 }
 
@@ -2464,7 +3371,6 @@ pub(crate) async fn get_host_connections(
         return resp;
     }
     match exec_host_probe_os(
-        "host-connections",
         &state,
         &query,
         HOST_CONNECTIONS_CMD,

@@ -214,6 +214,13 @@ fn backend() -> Router<Arc<ServerState>> {
             axum::routing::post(ops::post_health_check),
         )
         .route("/ops/host-detail", get(ops::get_host_detail))
+        .route("/ops/disk-detail", get(ops::get_disk_detail))
+        .route("/ops/host-services", get(ops::get_host_services))
+        .route(
+            "/ops/host-services/action",
+            axum::routing::post(ops::post_host_service_action),
+        )
+        .route("/ops/host-services/logs", get(ops::get_host_service_logs))
         .route("/ops/host-containers", get(ops::get_host_containers))
         .route("/ops/host-connections", get(ops::get_host_connections))
         .route(

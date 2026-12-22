@@ -518,6 +518,107 @@ pub(crate) async fn detect_remote_os_cached(
     os
 }
 
+/// Strip optional IPv6 brackets and surrounding whitespace before DNS/TCP
+/// resolution (e.g. `"[::1]"` → `"::1"`).
+pub(crate) fn normalize_host(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+/// Connect TCP to `(host, port)` with staggered Happy-Eyeballs-style fallback
+/// across resolved IPv6/IPv4 addresses so a blackholed AAAA or A record does
+/// not stall the entire connection until [`SSH_CONNECT_TIMEOUT`].
+pub(crate) async fn connect_tcp_fast(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+    let bare = normalize_host(host);
+    let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((bare, port))
+            .await
+            .with_context(|| format!("DNS resolve failed for {bare}:{port}"))?
+            .collect()
+    };
+    if addrs.is_empty() {
+        bail!("DNS resolve returned no addresses for {bare}:{port}");
+    }
+    if addrs.len() == 1 {
+        let stream = tokio::net::TcpStream::connect(addrs[0])
+            .await
+            .with_context(|| format!("TCP connect to {} failed", addrs[0]))?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+
+    // Interleave IPv6 and IPv4 so neither family monopolizes the head.
+    let (mut v6, mut v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
+    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
+    let (mut i6, mut i4) = (v6.drain(..), v4.drain(..));
+    loop {
+        match (i6.next(), i4.next()) {
+            (Some(a), Some(b)) => {
+                ordered.push(a);
+                ordered.push(b);
+            }
+            (Some(a), None) => ordered.push(a),
+            (None, Some(b)) => ordered.push(b),
+            (None, None) => break,
+        }
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut iter = ordered.into_iter();
+    let mut last_err: Option<anyhow::Error> = None;
+    let stagger = tokio::time::sleep(std::time::Duration::from_millis(250));
+    tokio::pin!(stagger);
+    let mut next_ready = true;
+
+    loop {
+        if next_ready {
+            if let Some(addr) = iter.next() {
+                set.spawn(async move {
+                    let s = tokio::net::TcpStream::connect(addr)
+                        .await
+                        .map_err(|e| anyhow!("TCP connect to {addr} failed: {e}"))?;
+                    let _ = s.set_nodelay(true);
+                    Ok::<_, anyhow::Error>(s)
+                });
+                stagger
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
+                next_ready = false;
+            }
+        }
+        if set.is_empty() {
+            return Err(last_err.unwrap_or_else(|| anyhow!("TCP connect to {bare}:{port} failed")));
+        }
+        tokio::select! {
+            res = set.join_next() => {
+                match res {
+                    Some(Ok(Ok(stream))) => {
+                        set.abort_all();
+                        return Ok(stream);
+                    }
+                    Some(Ok(Err(err))) => {
+                        last_err = Some(err);
+                        next_ready = true;
+                    }
+                    Some(Err(err)) => {
+                        last_err = Some(anyhow!("TCP connect task failed: {err}"));
+                        next_ready = true;
+                    }
+                    None => {}
+                }
+            }
+            _ = &mut stagger, if iter.len() > 0 => {
+                next_ready = true;
+            }
+        }
+    }
+}
+
 /// Apply [`SSH_CONNECT_TIMEOUT`] to the establishment future.
 ///
 /// On expiry the future is dropped (closing whatever transport was half-open)
@@ -585,8 +686,10 @@ async fn connect_inner(
                 )
             })?
     } else {
-        // Plain direct connection: use russh's built-in TCP connect.
-        client::connect(config, (server.host.as_str(), server.port), handler)
+        // Plain direct connection: normalize optional IPv6 brackets and race
+        // dual-stack DNS addresses with staggered fallback.
+        let stream = connect_tcp_fast(&server.host, server.port).await?;
+        client::connect_stream(config, stream, handler)
             .await
             .map_err(|e| {
                 connect_error(
@@ -754,9 +857,14 @@ async fn ssh_connect_host(
         Some(stream) => client::connect_stream(config, stream, handler)
             .await
             .map_err(|e| anyhow!("jump SSH connect failed: {e}"))?,
-        None => client::connect(config, (host.host.as_str(), host.port), handler)
-            .await
-            .map_err(|e| anyhow!("jump TCP connect to {} failed: {e}", host.host))?,
+        None => {
+            let stream = connect_tcp_fast(&host.host, host.port)
+                .await
+                .map_err(|e| anyhow!("jump TCP connect to {} failed: {e}", host.host))?;
+            client::connect_stream(config, stream, handler)
+                .await
+                .map_err(|e| anyhow!("jump SSH connect to {} failed: {e}", host.host))?
+        }
     };
     authenticate(
         &mut handle,
@@ -789,7 +897,7 @@ async fn connect_via_proxy(
     host: &str,
     port: u16,
 ) -> Result<Box<dyn ByteStream>> {
-    let stream = tokio::net::TcpStream::connect((proxy.host.as_str(), proxy.port))
+    let stream = connect_tcp_fast(&proxy.host, proxy.port)
         .await
         .with_context(|| format!("proxy connect to {}:{} failed", proxy.host, proxy.port))?;
     match proxy.kind.as_str() {
@@ -1056,5 +1164,13 @@ mod tests {
             format!("SSH 连接超时（{}s）", SSH_CONNECT_TIMEOUT.as_secs())
         );
         assert!(err.downcast_ref::<HostKeyChanged>().is_none());
+    }
+
+    #[test]
+    fn normalize_host_strips_ipv6_brackets_and_spaces() {
+        assert_eq!(normalize_host("  [::1]  "), "::1");
+        assert_eq!(normalize_host("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(normalize_host("2001:db8::1"), "2001:db8::1");
+        assert_eq!(normalize_host(" example.com "), "example.com");
     }
 }

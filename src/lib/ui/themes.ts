@@ -837,6 +837,52 @@ const everforestLight: ITheme = {
   brightWhite: "#939f91",
 };
 
+const serverBoxDark: ITheme = {
+  foreground: "#efe5ef",
+  background: "#141014",
+  cursor: "#c87fd0",
+  cursorAccent: "#141014",
+  black: "#1f1920",
+  red: "#f28b9c",
+  green: "#8fd4a4",
+  yellow: "#f0c987",
+  blue: "#8cb8f2",
+  magenta: "#c87fd0",
+  cyan: "#7fd0cb",
+  white: "#e2d6e3",
+  brightBlack: "#6d5f6f",
+  brightRed: "#ffa3b1",
+  brightGreen: "#a8e6bb",
+  brightYellow: "#ffdca0",
+  brightBlue: "#a8cbff",
+  brightMagenta: "#e09fe8",
+  brightCyan: "#9ce6e1",
+  brightWhite: "#fcf6fc",
+};
+
+const serverBoxLight: ITheme = {
+  foreground: "#2b1d28",
+  background: "#fcf6fc",
+  cursor: "#880e4f",
+  cursorAccent: "#fcf6fc",
+  black: "#2b1d28",
+  red: "#b3264e",
+  green: "#246b45",
+  yellow: "#8a5a00",
+  blue: "#2457a6",
+  magenta: "#880e4f",
+  cyan: "#146c73",
+  white: "#e9dce9",
+  brightBlack: "#6e5a6b",
+  brightRed: "#cf3460",
+  brightGreen: "#2f8557",
+  brightYellow: "#a66d00",
+  brightBlue: "#306bc4",
+  brightMagenta: "#a8246b",
+  brightCyan: "#1d858e",
+  brightWhite: "#433140",
+};
+
 const themes = {
   // Classic dark
   "VS Code Dark": defaultDark,
@@ -868,6 +914,7 @@ const themes = {
   "Material Palenight": materialPalenight,
   Vesper: vesper,
   "SynthWave '84": synthwave84,
+  "ServerBox Dark": serverBoxDark,
   // Light
   "GitHub Light": githubLight,
   "Catppuccin Latte": catppuccinLatte,
@@ -877,6 +924,7 @@ const themes = {
   "Rosé Pine Dawn": rosePineDawn,
   "One Light": oneLight,
   "Everforest Light": everforestLight,
+  "ServerBox Light": serverBoxLight,
 };
 
 export type ThemeName = keyof typeof themes;
@@ -923,6 +971,7 @@ export const themeGroups: readonly {
       "Material Palenight",
       "Vesper",
       "SynthWave '84",
+      "ServerBox Dark",
     ],
   },
   {
@@ -936,6 +985,7 @@ export const themeGroups: readonly {
       "Rosé Pine Dawn",
       "One Light",
       "Everforest Light",
+      "ServerBox Light",
     ],
   },
 ];

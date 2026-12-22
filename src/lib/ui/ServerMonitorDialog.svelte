@@ -24,14 +24,22 @@
   import { lang, t } from "$lib/i18n";
   import {
     createContainerProxy,
+    fetchDiskDetail,
     fetchHostConnections,
     fetchHostContainers,
     fetchHostDetail,
+    fetchHostServices,
+    fetchServiceLogs,
     runContainerAction,
+    runServiceAction,
     type ConnectionEntry,
     type ContainerDetail,
+    type DiskDetail,
+    type DiskSmartDetail,
     type HostContainers,
     type HostDetail,
+    type HostServices,
+    type ServiceItem,
   } from "$lib/ops";
   import type { WsContainerTarget } from "$lib/protocol";
   import { linkColor, linkGlow, type LinkState } from "$lib/session/latency";
@@ -64,11 +72,13 @@
     onClose,
   }: Props = $props();
 
-  type MonitorTab = "overview" | "processes" | "containers" | "connections";
+  type MonitorTab =
+    "overview" | "processes" | "containers" | "services" | "connections";
   const MONITOR_TABS: readonly MonitorTab[] = [
     "overview",
     "processes",
     "containers",
+    "services",
     "connections",
   ];
   let activeTab = $state<MonitorTab>("overview");
@@ -81,6 +91,8 @@
     activeTab = next;
     if (next === "containers" && !containersLoaded && !containersLoading) {
       void loadContainers();
+    } else if (next === "services" && !servicesLoaded && !servicesLoading) {
+      void loadServices();
     } else if (
       next === "connections" &&
       !connectionsLoaded &&
@@ -180,6 +192,56 @@
     ports: number[];
   } | null>(null);
 
+  // ---- Disk SMART detail modal -------------------------------------------
+  let diskDetailTarget = $state<DiskDetail | null>(null);
+  let diskDetailData = $state<DiskSmartDetail | null>(null);
+  let diskDetailLoading = $state(false);
+  let diskDetailError = $state("");
+
+  async function openDiskDetail(d: DiskDetail) {
+    diskDetailTarget = d;
+    diskDetailData = null;
+    diskDetailError = "";
+    diskDetailLoading = true;
+    try {
+      diskDetailData = await fetchDiskDetail(
+        sessionName,
+        activeId >= 0 ? activeId : null,
+        d.fs,
+        d.mount,
+      );
+    } catch (err) {
+      diskDetailError = err instanceof Error ? err.message : String(err);
+    } finally {
+      diskDetailLoading = false;
+    }
+  }
+
+  function closeDiskDetail() {
+    diskDetailTarget = null;
+    diskDetailData = null;
+    diskDetailError = "";
+    diskDetailLoading = false;
+  }
+
+  function tempTextColor(temp: number | null | undefined): string {
+    if (temp === null || temp === undefined) return "text-zinc-500";
+    if (temp >= 75) return "text-red-400";
+    if (temp >= 60) return "text-amber-300";
+    return "text-emerald-300";
+  }
+
+  function healthBadgeCls(health: string): string {
+    const h = health.trim().toLowerCase();
+    if (h === "passed" || h === "ok" || h === "healthy" || h === "verified") {
+      return "border-emerald-800/60 bg-emerald-950/70 text-emerald-300";
+    }
+    if (h.includes("fail") || h.includes("unhealthy") || h.includes("warn")) {
+      return "border-red-800/60 bg-red-950/70 text-red-300";
+    }
+    return "border-zinc-700 bg-zinc-800 text-zinc-300";
+  }
+
   async function openContainerPort(c: ContainerDetail, port: number) {
     portPicker = null;
     try {
@@ -206,6 +268,133 @@
       return;
     }
     portPicker = { name: c.name || c.id, ports };
+  }
+
+  // ---- Systemd services & journal logs -----------------------------------
+  let servicesData = $state<HostServices | null>(null);
+  let servicesLoading = $state(false);
+  let servicesError = $state("");
+  let servicesLoaded = false;
+  let svcFilter = $state("");
+  let svcStateFilter = $state<"all" | "active" | "failed" | "inactive">("all");
+  let busyServiceUnits = $state<Record<string, boolean>>({});
+  let svcLogUnit = $state<string | null>(null);
+  let svcLogText = $state("");
+  let svcLogLoading = $state(false);
+  let svcLogError = $state("");
+
+  async function loadServices(silent = false) {
+    if (!silent) {
+      servicesLoading = true;
+      servicesError = "";
+    }
+    try {
+      servicesData = await fetchHostServices(
+        sessionName,
+        activeId >= 0 ? activeId : null,
+      );
+      servicesLoaded = true;
+      servicesError = "";
+    } catch (err) {
+      servicesError = err instanceof Error ? err.message : String(err);
+      if (!silent) toastError(err);
+    } finally {
+      servicesLoading = false;
+    }
+  }
+
+  async function handleServiceAction(
+    svc: ServiceItem,
+    action: "start" | "stop" | "restart",
+  ) {
+    if (busyServiceUnits[svc.unit]) return;
+    busyServiceUnits = { ...busyServiceUnits, [svc.unit]: true };
+    try {
+      await runServiceAction({
+        session: sessionName,
+        sid: activeId >= 0 ? activeId : null,
+        unit: svc.unit,
+        action,
+      });
+      const actKey =
+        action === "start"
+          ? "monitor.ctrActStart"
+          : action === "stop"
+            ? "monitor.ctrActStop"
+            : "monitor.ctrActRestart";
+      makeToast({
+        kind: "success",
+        message: t($lang, "monitor.svcActionDone", {
+          unit: svc.unit,
+          action: t($lang, actKey),
+        }),
+      });
+      await loadServices(true);
+    } catch (err) {
+      toastError(err);
+    } finally {
+      const next = { ...busyServiceUnits };
+      delete next[svc.unit];
+      busyServiceUnits = next;
+    }
+  }
+
+  async function openServiceLogs(unit: string) {
+    svcLogUnit = unit;
+    svcLogText = "";
+    svcLogError = "";
+    svcLogLoading = true;
+    try {
+      const res = await fetchServiceLogs(
+        sessionName,
+        activeId >= 0 ? activeId : null,
+        unit,
+        150,
+      );
+      svcLogText = res.logs;
+    } catch (err) {
+      svcLogError = err instanceof Error ? err.message : String(err);
+    } finally {
+      svcLogLoading = false;
+    }
+  }
+
+  function closeServiceLogs() {
+    svcLogUnit = null;
+    svcLogText = "";
+    svcLogError = "";
+    svcLogLoading = false;
+  }
+
+  let filteredServices = $derived.by(() => {
+    const list = servicesData?.services ?? [];
+    const q = svcFilter.trim().toLowerCase();
+    return list.filter((s) => {
+      if (svcStateFilter === "active" && s.active !== "active") return false;
+      if (svcStateFilter === "failed" && s.active !== "failed") return false;
+      if (
+        svcStateFilter === "inactive" &&
+        (s.active === "active" || s.active === "failed")
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        s.unit.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q) ||
+        s.sub.toLowerCase().includes(q)
+      );
+    });
+  });
+
+  function serviceStateBadge(active: string): string {
+    if (active === "active") {
+      return "border-emerald-800/60 bg-emerald-950/70 text-emerald-300";
+    }
+    if (active === "failed") {
+      return "border-red-800/60 bg-red-950/70 text-red-300";
+    }
+    return "border-zinc-700 bg-zinc-800/80 text-zinc-400";
   }
 
   // ---- Access records (connections + owning program/exe) -----------------
@@ -393,6 +582,8 @@
   function refreshActive() {
     if (activeTab === "containers") {
       void loadContainers();
+    } else if (activeTab === "services") {
+      void loadServices();
     } else if (activeTab === "connections") {
       void loadConnections();
     } else {
@@ -418,19 +609,28 @@
       containersData = null;
       containersError = "";
       containersLoaded = false;
+      servicesData = null;
+      servicesError = "";
+      servicesLoaded = false;
+      closeServiceLogs();
       connectionsList = [];
       connectionsError = "";
       connectionsLoaded = false;
       connectionMap.clear();
       portPicker = null;
+      closeDiskDetail();
       void loadDetail();
       if (activeTab === "containers") void loadContainers();
+      else if (activeTab === "services") void loadServices();
       else if (activeTab === "connections") void loadConnections();
     } else if (!open && prevOpen) {
       autoRefresh = false;
       containersLoaded = false;
+      servicesLoaded = false;
       connectionsLoaded = false;
       portPicker = null;
+      closeServiceLogs();
+      closeDiskDetail();
       stopAuto();
     }
     prevOpen = open;
@@ -514,7 +714,11 @@
   });
 
   let activeLoading = $derived(
-    activeTab === "containers" ? containersLoading : detailLoading,
+    activeTab === "containers"
+      ? containersLoading
+      : activeTab === "services"
+        ? servicesLoading
+        : detailLoading,
   );
 
   function containerStateBadge(state: string): { dot: string; pill: string } {
@@ -647,7 +851,7 @@
     <!-- Tabs -->
     <div class="border-b border-zinc-800 bg-zinc-950/60 px-4 py-2">
       <div class="tab-strip inline-flex">
-        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "containers", label: t($lang, "monitor.tabContainers") }, { id: "connections", label: t($lang, "monitor.tabConnections") }] as tab}
+        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "containers", label: t($lang, "monitor.tabContainers") }, { id: "services", label: t($lang, "monitor.tabServices") }, { id: "connections", label: t($lang, "monitor.tabConnections") }] as tab}
           <button
             type="button"
             class="tab-btn {activeTab === tab.id ? 'tab-btn-active' : ''}"
@@ -742,9 +946,20 @@
                 <div
                   class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3"
                 >
-                  <div class="flex items-center justify-between">
-                    <span class="font-medium text-zinc-300">CPU</span>
-                    <span class="font-mono text-zinc-100">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-1.5">
+                      <span class="font-medium text-zinc-300">CPU</span>
+                      {#if detail?.cpuTemp !== undefined && detail?.cpuTemp !== null}
+                        <span
+                          class="font-mono text-[11px] {tempTextColor(
+                            detail.cpuTemp,
+                          )}"
+                        >
+                          {Math.round(detail.cpuTemp)}°C
+                        </span>
+                      {/if}
+                    </div>
+                    <span class="shrink-0 font-mono text-zinc-100">
                       {liveCpu.toFixed(1)}%
                     </span>
                   </div>
@@ -891,10 +1106,26 @@
                 class="mb-4 rounded-md border border-zinc-800 bg-zinc-950/60"
               >
                 <div
-                  class="flex items-center gap-1.5 border-b border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-300"
+                  class="flex items-center justify-between gap-2 border-b border-zinc-800 px-3 py-2 text-xs font-medium text-zinc-300"
                 >
-                  <HardDriveIcon size="13" class="text-amber-400" />
-                  <span>{t($lang, "monitor.disks")}</span>
+                  <div class="flex items-center gap-1.5">
+                    <HardDriveIcon size="13" class="text-amber-400" />
+                    <span>{t($lang, "monitor.disks")}</span>
+                  </div>
+                  {#if detail && (detail.diskIoReadBps !== undefined || detail.diskIoWriteBps !== undefined)}
+                    <div
+                      class="flex items-center gap-3 font-mono text-[11px] font-normal"
+                    >
+                      <span class="text-sky-300">
+                        R {formatRateValue(detail.diskIoReadBps ?? 0)}
+                        {formatRateUnit(detail.diskIoReadBps ?? 0)}
+                      </span>
+                      <span class="text-emerald-300">
+                        W {formatRateValue(detail.diskIoWriteBps ?? 0)}
+                        {formatRateUnit(detail.diskIoWriteBps ?? 0)}
+                      </span>
+                    </div>
+                  {/if}
                 </div>
                 {#if !detail || detail.disks.length === 0}
                   <p class="px-3 py-3 text-xs text-zinc-500">-</p>
@@ -902,7 +1133,7 @@
                   <div class="divide-y divide-zinc-800/60">
                     {#each detail.disks as d (d.mount)}
                       <div
-                        class="grid grid-cols-[minmax(72px,0.7fr)_minmax(100px,1.2fr)_minmax(160px,auto)_100px] items-center gap-3 px-3 py-2 text-xs"
+                        class="grid grid-cols-[minmax(72px,0.7fr)_minmax(100px,1.2fr)_minmax(140px,auto)_100px_auto] items-center gap-3 px-3 py-2 text-xs"
                       >
                         <span
                           class="truncate font-mono text-zinc-200"
@@ -938,6 +1169,13 @@
                             {d.percent.toFixed(0)}%
                           </span>
                         </div>
+                        <button
+                          type="button"
+                          class="btn-secondary-sm shrink-0 whitespace-nowrap"
+                          onclick={() => void openDiskDetail(d)}
+                        >
+                          {t($lang, "monitor.diskDetailBtn")}
+                        </button>
                       </div>
                     {/each}
                   </div>
@@ -1525,6 +1763,154 @@
                 {/if}
               {/if}
             {/if}
+          {:else if activeTab === "services"}
+            <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
+              <div
+                class="flex min-w-[180px] flex-1 items-center gap-1.5 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5"
+              >
+                <SearchIcon size="13" class="shrink-0 text-zinc-500" />
+                <input
+                  type="text"
+                  bind:value={svcFilter}
+                  placeholder={t($lang, "monitor.svcFilterPh")}
+                  class="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
+                />
+              </div>
+              <div class="tab-strip">
+                {#each [{ id: "all", label: t($lang, "monitor.svcAll") }, { id: "active", label: t($lang, "monitor.svcActive") }, { id: "failed", label: t($lang, "monitor.svcFailed") }, { id: "inactive", label: t($lang, "monitor.svcInactive") }] as f}
+                  <button
+                    type="button"
+                    class="tab-btn {svcStateFilter === f.id
+                      ? 'tab-btn-active'
+                      : ''}"
+                    onclick={() =>
+                      (svcStateFilter = f.id as typeof svcStateFilter)}
+                  >
+                    {f.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            {#if servicesLoading && !servicesData}
+              <div
+                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
+              >
+                <RefreshCwIcon size="14" class="animate-spin" />
+                <span>{t($lang, "common.loading")}</span>
+              </div>
+            {:else if servicesError}
+              <p
+                class="rounded border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300"
+              >
+                {servicesError}
+              </p>
+            {:else if servicesData && !servicesData.available}
+              <div class="py-10 text-center text-xs text-zinc-500">
+                {servicesData.note || t($lang, "monitor.svcEmpty")}
+              </div>
+            {:else if filteredServices.length === 0}
+              <div class="py-10 text-center text-xs text-zinc-500">
+                {t($lang, "monitor.svcEmpty")}
+              </div>
+            {:else}
+              <div
+                class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
+              >
+                <table class="w-full border-collapse text-left text-xs">
+                  <thead
+                    class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
+                  >
+                    <tr>
+                      <th class="px-2.5 py-2 font-medium"
+                        >{t($lang, "monitor.svcColUnit")}</th
+                      >
+                      <th class="px-2.5 py-2 text-center font-medium"
+                        >{t($lang, "monitor.svcColState")}</th
+                      >
+                      <th class="px-2.5 py-2 font-medium"
+                        >{t($lang, "monitor.svcColDesc")}</th
+                      >
+                      <th class="px-2.5 py-2 text-right font-medium"
+                        >{t($lang, "monitor.svcColActions")}</th
+                      >
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-zinc-800/60">
+                    {#each filteredServices as svc (svc.unit)}
+                      {@const busy = !!busyServiceUnits[svc.unit]}
+                      <tr class="hover:bg-zinc-800/40">
+                        <td
+                          class="max-w-[240px] truncate px-2.5 py-1.5 font-mono text-zinc-200"
+                          title={svc.unit}
+                        >
+                          {svc.unit}
+                        </td>
+                        <td class="px-2.5 py-1.5 text-center">
+                          <span
+                            class="inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] {serviceStateBadge(
+                              svc.active,
+                            )}"
+                          >
+                            {svc.active} ({svc.sub})
+                          </span>
+                        </td>
+                        <td
+                          class="max-w-[340px] truncate px-2.5 py-1.5 text-[11px] text-zinc-400"
+                          title={svc.description}
+                        >
+                          {svc.description || "-"}
+                        </td>
+                        <td class="px-2.5 py-1.5">
+                          <div class="flex items-center justify-end gap-1">
+                            {#if svc.active !== "active"}
+                              <button
+                                type="button"
+                                class="icon-btn-sm hover:text-emerald-300"
+                                disabled={busy}
+                                title={t($lang, "monitor.svcStart")}
+                                onclick={() =>
+                                  void handleServiceAction(svc, "start")}
+                              >
+                                <PlayIcon size="12" />
+                              </button>
+                            {:else}
+                              <button
+                                type="button"
+                                class="icon-btn-sm hover:text-red-300"
+                                disabled={busy}
+                                title={t($lang, "monitor.svcStop")}
+                                onclick={() =>
+                                  void handleServiceAction(svc, "stop")}
+                              >
+                                <SquareIcon size="12" />
+                              </button>
+                            {/if}
+                            <button
+                              type="button"
+                              class="icon-btn-sm hover:text-amber-300"
+                              disabled={busy}
+                              title={t($lang, "monitor.svcRestart")}
+                              onclick={() =>
+                                void handleServiceAction(svc, "restart")}
+                            >
+                              <RotateCcwIcon size="12" />
+                            </button>
+                            <button
+                              type="button"
+                              class="btn-secondary-sm !px-2 !py-0.5 text-[10px]"
+                              onclick={() => void openServiceLogs(svc.unit)}
+                            >
+                              {t($lang, "monitor.svcLogs")}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
           {:else if activeTab === "connections"}
             <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
               <div
@@ -1734,6 +2120,279 @@
       {/key}
     </div>
   </div>
+</Dialog>
+
+<Dialog
+  open={diskDetailTarget !== null}
+  onClose={closeDiskDetail}
+  z={80}
+  panelClass="w-full max-w-md px-4"
+>
+  {#if diskDetailTarget}
+    <div
+      class="rounded-lg border border-zinc-700 bg-zinc-900 p-4 text-xs shadow-2xl"
+    >
+      <div class="mb-3 flex items-center justify-between gap-2">
+        <div class="flex min-w-0 items-center gap-2">
+          <HardDriveIcon size="15" class="shrink-0 text-amber-400" />
+          <div class="min-w-0">
+            <h4 class="font-medium text-zinc-100">
+              {t($lang, "monitor.diskDetailTitle")}
+            </h4>
+            <p class="truncate font-mono text-[11px] text-zinc-400">
+              {diskDetailData?.device || diskDetailTarget.fs} · {diskDetailTarget.mount}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="icon-btn !h-6 !w-6 shrink-0"
+          onclick={closeDiskDetail}
+          title={t($lang, "common.close")}
+        >
+          <XIcon size="14" />
+        </button>
+      </div>
+
+      {#if diskDetailLoading}
+        <div
+          class="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400"
+        >
+          <RefreshCwIcon size="14" class="animate-spin" />
+          <span>{t($lang, "common.loading")}</span>
+        </div>
+      {:else if diskDetailError}
+        <p
+          class="rounded border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300"
+        >
+          {diskDetailError}
+        </p>
+      {:else if diskDetailData}
+        <div class="grid grid-cols-2 gap-2.5">
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskHealth")}
+            </p>
+            <p class="mt-1">
+              {#if diskDetailData.health}
+                <span
+                  class="inline-flex rounded border px-1.5 py-0.5 font-mono text-[11px] {healthBadgeCls(
+                    diskDetailData.health,
+                  )}"
+                >
+                  {diskDetailData.health}
+                </span>
+              {:else}
+                <span class="font-mono text-zinc-400">-</span>
+              {/if}
+            </p>
+          </div>
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskTemp")}
+            </p>
+            <p
+              class="mt-1 font-mono {tempTextColor(diskDetailData.temperature)}"
+            >
+              {diskDetailData.temperature !== null
+                ? `${diskDetailData.temperature}°C`
+                : "-"}
+            </p>
+          </div>
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskPowerOnHours")}
+            </p>
+            <p class="mt-1 font-mono text-zinc-200">
+              {diskDetailData.powerOnHours !== null
+                ? t($lang, "monitor.diskHoursUnit", {
+                    h: diskDetailData.powerOnHours,
+                    d: Math.floor(diskDetailData.powerOnHours / 24),
+                  })
+                : "-"}
+            </p>
+          </div>
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskPowerCycles")}
+            </p>
+            <p class="mt-1 font-mono text-zinc-200">
+              {diskDetailData.powerCycles !== null
+                ? t($lang, "monitor.diskCyclesUnit", {
+                    n: diskDetailData.powerCycles,
+                  })
+                : "-"}
+            </p>
+          </div>
+          {#if diskDetailData.percentageUsed !== undefined && diskDetailData.percentageUsed !== null}
+            <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+              <p class="text-[11px] text-zinc-500">
+                {t($lang, "monitor.diskPercentUsed")}
+              </p>
+              <p class="mt-1 font-mono text-zinc-200">
+                {diskDetailData.percentageUsed}%
+              </p>
+            </div>
+          {/if}
+          {#if diskDetailData.availableSpare !== undefined && diskDetailData.availableSpare !== null}
+            <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+              <p class="text-[11px] text-zinc-500">
+                {t($lang, "monitor.diskAvailSpare")}
+              </p>
+              <p class="mt-1 font-mono text-zinc-200">
+                {diskDetailData.availableSpare}%
+              </p>
+            </div>
+          {/if}
+          {#if diskDetailData.mediaErrors !== undefined && diskDetailData.mediaErrors !== null}
+            <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+              <p class="text-[11px] text-zinc-500">
+                {t($lang, "monitor.diskMediaErrors")}
+              </p>
+              <p
+                class="mt-1 font-mono {diskDetailData.mediaErrors > 0
+                  ? 'text-red-400'
+                  : 'text-emerald-300'}"
+              >
+                {diskDetailData.mediaErrors}
+              </p>
+            </div>
+          {/if}
+        </div>
+
+        <div
+          class="mt-2.5 divide-y divide-zinc-800/60 rounded border border-zinc-800 bg-zinc-950/70"
+        >
+          <div class="flex items-center justify-between gap-3 px-3 py-2">
+            <span class="shrink-0 text-zinc-500"
+              >{t($lang, "monitor.diskModel")}</span
+            >
+            <span
+              class="cursor-pointer truncate font-mono text-zinc-200 hover:text-indigo-300"
+              title={diskDetailData.model || undefined}
+              onclick={() => void copyCell(diskDetailData?.model ?? "")}
+            >
+              {diskDetailData.model || "-"}
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-3 px-3 py-2">
+            <span class="shrink-0 text-zinc-500"
+              >{t($lang, "monitor.diskSerial")}</span
+            >
+            <span
+              class="cursor-pointer truncate font-mono text-zinc-200 hover:text-indigo-300"
+              title={diskDetailData.serial || undefined}
+              onclick={() => void copyCell(diskDetailData?.serial ?? "")}
+            >
+              {diskDetailData.serial || "-"}
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-3 px-3 py-2">
+            <span class="shrink-0 text-zinc-500"
+              >{t($lang, "monitor.diskDevice")}</span
+            >
+            <span
+              class="truncate font-mono text-zinc-300"
+              title={diskDetailData.device || undefined}
+            >
+              {diskDetailData.device || "-"}
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-3 px-3 py-2">
+            <span class="shrink-0 text-zinc-500"
+              >{t($lang, "monitor.diskMount")}</span
+            >
+            <span
+              class="truncate font-mono text-zinc-300"
+              title={diskDetailData.mount}
+            >
+              {diskDetailData.mount || "-"}
+            </span>
+          </div>
+          <div class="flex items-center justify-between gap-3 px-3 py-2">
+            <span class="shrink-0 text-zinc-500"
+              >{t($lang, "monitor.diskSize")}</span
+            >
+            <span class="truncate font-mono text-zinc-300">
+              {diskDetailData.size || fmtKb(diskDetailTarget.sizeKb)}
+            </span>
+          </div>
+        </div>
+
+        {#if diskDetailData.note}
+          <p
+            class="mt-2.5 rounded border border-amber-900/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200/90"
+          >
+            {diskDetailData.note}
+          </p>
+        {/if}
+      {/if}
+    </div>
+  {/if}
+</Dialog>
+
+<Dialog
+  open={svcLogUnit !== null}
+  onClose={closeServiceLogs}
+  z={80}
+  panelClass="w-full max-w-3xl px-4"
+>
+  {#if svcLogUnit}
+    <div
+      class="flex h-[70vh] flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-900 shadow-2xl"
+    >
+      <div
+        class="flex items-center justify-between gap-2 border-b border-zinc-800 px-4 py-2.5"
+      >
+        <div class="min-w-0">
+          <h4 class="text-sm font-medium text-zinc-100">
+            {t($lang, "monitor.svcLogsTitle")}
+          </h4>
+          <p class="truncate font-mono text-[11px] text-zinc-400">
+            {svcLogUnit}
+          </p>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="btn-secondary-sm"
+            disabled={svcLogLoading}
+            onclick={() => svcLogUnit && void openServiceLogs(svcLogUnit)}
+          >
+            <RefreshCwIcon
+              size="12"
+              class={svcLogLoading ? "animate-spin" : ""}
+            />
+            <span>{t($lang, "file.tailRefresh")}</span>
+          </button>
+          <button
+            type="button"
+            class="icon-btn !h-6 !w-6"
+            onclick={closeServiceLogs}
+            title={t($lang, "common.close")}
+          >
+            <XIcon size="14" />
+          </button>
+        </div>
+      </div>
+      <div class="min-h-0 flex-1 overflow-auto bg-zinc-950 p-3">
+        {#if svcLogLoading && !svcLogText}
+          <div
+            class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
+          >
+            <RefreshCwIcon size="14" class="animate-spin" />
+            <span>{t($lang, "common.loading")}</span>
+          </div>
+        {:else if svcLogError}
+          <p class="text-xs text-red-300">{svcLogError}</p>
+        {:else}
+          <pre
+            class="select-text whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-zinc-300">{svcLogText ||
+              t($lang, "monitor.svcLogsEmpty")}</pre>
+        {/if}
+      </div>
+    </div>
+  {/if}
 </Dialog>
 
 <Dialog
