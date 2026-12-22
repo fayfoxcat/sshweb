@@ -55,7 +55,6 @@
   import FilePropsDialog, {
     type FilePropsState,
   } from "./FilePropsDialog.svelte";
-  import FileTailDialog from "./FileTailDialog.svelte";
   import FileSearchDialog from "./FileSearchDialog.svelte";
   import CastPlayerDialog, {
     type CastFileInput,
@@ -63,8 +62,8 @@
   import Sidebar from "./Sidebar.svelte";
 
   const dispatch = createEventDispatcher<{
-    sshInDir: { dir: string; sid: number | null };
-    openEditor: { path: string; sid: number; line?: number };
+    sshInDir: { dir: string; sid: number | null; key: string | null };
+    openEditor: { path: string; sid: number; line?: number; tail?: boolean };
     followActive: void;
     /** Bind the panel to the active terminal's server (used by the locate
      *  button when the view currently shows another server, so there is no
@@ -169,6 +168,13 @@
   );
   let prevActiveKey = $state<string | null>(null);
   let prevFollowOpen = $state(false);
+  /** Target key of an explicit browse that is not "follow the active
+   *  terminal" (e.g. a container opened from the monitor, whose host may be a
+   *  different terminal). While the open announcement is in flight the
+   *  follow-active effect must not dispatch `followActive` for the still
+   *  active terminal and steal the pending open (已知坑 129). Cleared by
+   *  `applyBrowse`. */
+  let pinnedBrowseKey: string | null = null;
 
   function saveView() {
     if (currentKey !== null && viewShellId !== null) {
@@ -202,6 +208,7 @@
 
   function applyBrowse(key: string, sid: number, targetPath: string) {
     const serverChanged = currentKey !== key;
+    pinnedBrowseKey = null;
     navDir = "fade";
     restoreScrollOnLoad = false;
     viewShellId = sid;
@@ -219,13 +226,17 @@
 
   $effect(() => {
     if (activeKey !== prevActiveKey || (open && !prevFollowOpen)) {
+      // Switching the active terminal cancels any pending explicit-browse pin:
+      // following the newly active terminal takes over again.
+      if (activeKey !== prevActiveKey) pinnedBrowseKey = null;
       prevActiveKey = activeKey;
       prevFollowOpen = open;
       if (
         open &&
         replaySettled &&
         activeKey !== null &&
-        activeKey !== currentKey
+        activeKey !== currentKey &&
+        pinnedBrowseKey === null
       ) {
         const saved = views.get(activeKey);
         if (saved) {
@@ -307,11 +318,12 @@
     }
   }
 
-  export function prepareBrowse() {
+  export function prepareBrowse(pinnedKey: string | null = null) {
     loading = true;
     listTruncated = false;
     entries = [];
     clearViewState();
+    pinnedBrowseKey = pinnedKey;
   }
 
   export function applyRestoredView(p: string, sid: number, key: string) {
@@ -862,7 +874,11 @@
   function sshInCurrentDir() {
     const target =
       ctxEntry && ctxEntry.isDir ? join(path, ctxEntry.name) : path;
-    dispatch("sshInDir", { dir: target, sid: viewShellId });
+    dispatch("sshInDir", {
+      dir: target,
+      sid: viewShellId,
+      key: currentKey,
+    });
   }
 
   // ---- Custom context menu ----------------------------------------------
@@ -971,18 +987,7 @@
     }
   }
 
-  // ---- Tail viewer & server-side Find/Grep state -------------------------
-  let tailReqSeq = 0;
-  let tailDialog = $state<{
-    reqId: number;
-    sid: number;
-    path: string;
-    loading: boolean;
-    content: string;
-    fileSize: number;
-    truncated: boolean;
-  } | null>(null);
-
+  // ---- Server-side Find/Grep state --------------------------------------
   let grepReqSeq = 0;
   let grepDialog = $state<{
     reqId: number;
@@ -1005,26 +1010,10 @@
     const name = [...selected][0];
     const e = entries.find((x) => x.name === name);
     if (!e || e.isDir) return;
-    const targetPath = join(path, e.name);
-    const reqId = ++tailReqSeq;
-    tailDialog = {
-      reqId,
+    dispatch("openEditor", {
+      path: join(path, e.name),
       sid: viewShellId,
-      path: targetPath,
-      loading: true,
-      content: "",
-      fileSize: e.size,
-      truncated: false,
-    };
-    srocket.send({ sftpTail: [viewShellId, reqId, targetPath, 64 * 1024] });
-  }
-
-  function requestTail(maxBytes: number) {
-    if (!srocket || !tailDialog) return;
-    const reqId = ++tailReqSeq;
-    tailDialog = { ...tailDialog, reqId, loading: true };
-    srocket.send({
-      sftpTail: [tailDialog.sid, reqId, tailDialog.path, maxBytes],
+      tail: true,
     });
   }
 
@@ -1464,23 +1453,6 @@
       ) {
         propsDialog = { ...propsDialog, loading: false, stats: info };
       }
-    } else if (message.sftpTailResult) {
-      const [tailShell, reqId, , bytes, fileSize, truncated] =
-        message.sftpTailResult;
-      if (
-        tailDialog &&
-        tailDialog.sid === tailShell &&
-        tailDialog.reqId === reqId
-      ) {
-        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-        tailDialog = {
-          ...tailDialog,
-          loading: false,
-          content: text,
-          fileSize,
-          truncated,
-        };
-      }
     } else if (message.sftpSearchResult) {
       const [searchShell, reqId, hits, truncated] = message.sftpSearchResult;
       if (
@@ -1663,9 +1635,6 @@
     }
     if (message.startsWith("获取属性失败") && propsDialog?.loading) {
       propsDialog = { ...propsDialog, loading: false };
-    }
-    if (message.startsWith("尾部预览失败") && tailDialog?.loading) {
-      tailDialog = { ...tailDialog, loading: false };
     }
     if (message.startsWith("搜索失败") && grepDialog?.loading) {
       grepDialog = { ...grepDialog, loading: false };
@@ -2145,17 +2114,6 @@
   state={propsDialog}
   onClose={() => (propsDialog = null)}
   onChmod={handleChmod}
-/>
-
-<FileTailDialog
-  open={tailDialog !== null}
-  filePath={tailDialog?.path ?? ""}
-  loading={tailDialog?.loading ?? false}
-  content={tailDialog?.content ?? ""}
-  fileSize={tailDialog?.fileSize ?? 0}
-  truncated={tailDialog?.truncated ?? false}
-  onRequest={requestTail}
-  onClose={() => (tailDialog = null)}
 />
 
 <FileSearchDialog

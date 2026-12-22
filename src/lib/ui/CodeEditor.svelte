@@ -18,6 +18,9 @@
      *  content arrives after this component mounts — see
      *  `Editor.svelte::loadContent`. */
     light?: boolean;
+    /** External read-only lock (used by Tail preview mode so a partial slice
+     *  can never be edited or saved back over a full file). */
+    readOnly?: boolean;
     /** Called on doc change with the current edited/dirty state. */
     onEditedChange?: (dirty: boolean) => void;
     /** Called when the cursor moves. */
@@ -30,6 +33,7 @@
   let {
     filePath = "",
     light = false,
+    readOnly = false,
     onEditedChange = () => {},
     onCursorChange = () => {},
     onSearchOpenChange = () => {},
@@ -155,6 +159,70 @@
     }
   }
 
+  /** Effective read-only state: either progressive streaming or external lock. */
+  function effectiveReadOnly(): boolean {
+    return streaming || readOnly;
+  }
+
+  /** True when the viewport is already scrolled near the bottom (used by Tail
+   *  auto-refresh to avoid yanking the user away while reading older lines). */
+  export function isNearBottom(threshold = 48): boolean {
+    const el = view?.scrollDOM as HTMLElement | undefined;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+  }
+
+  /** Scroll the editor viewport to the very bottom. */
+  export function scrollToBottom() {
+    if (!view) return;
+    requestAnimationFrame(() => {
+      const el = view?.scrollDOM as HTMLElement | undefined;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }
+
+  /** Update the document in Tail mode without resetting user scroll unless
+   *  `stickToBottom` is requested. */
+  export function setTailDoc(
+    text: string,
+    targetLight: boolean,
+    stickToBottom: boolean,
+  ) {
+    streaming = false;
+    streamEndedWithCR = false;
+    const normalized = normalizeText(text);
+    docText = normalized;
+    setBaselineText(normalized);
+    if (targetLight !== lightMode) {
+      if (stickToBottom) pendingScrollBottom = true;
+      return;
+    }
+    if (view && !rebuilding) {
+      const scrollEl = view.scrollDOM as HTMLElement;
+      const prevTop = scrollEl.scrollTop;
+      suppressingDiff = true;
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: normalized },
+        effects:
+          readOnlyComp && loaded
+            ? readOnlyComp.reconfigure(
+                loaded.EditorState.readOnly.of(effectiveReadOnly()),
+              )
+            : undefined,
+      });
+      suppressingDiff = false;
+      if (stickToBottom) {
+        scrollToBottom();
+      } else {
+        requestAnimationFrame(() => {
+          if (view?.scrollDOM) view.scrollDOM.scrollTop = prevTop;
+        });
+      }
+    }
+  }
+
+  let pendingScrollBottom = false;
+
   /** Finalize the progressive stream and unlock editing without rebuilding the
    *  view. */
   export function finishStream() {
@@ -166,7 +234,7 @@
     if (view && !rebuilding && readOnlyComp && loaded) {
       view.dispatch({
         effects: readOnlyComp.reconfigure(
-          loaded.EditorState.readOnly.of(false),
+          loaded.EditorState.readOnly.of(effectiveReadOnly()),
         ),
       });
     }
@@ -194,7 +262,7 @@
         effects:
           readOnlyComp && loaded
             ? readOnlyComp.reconfigure(
-                loaded.EditorState.readOnly.of(streaming),
+                loaded.EditorState.readOnly.of(effectiveReadOnly()),
               )
             : undefined,
       });
@@ -555,7 +623,7 @@
               lineFlags,
             );
           }
-          if (!streaming) {
+          if (!streaming && !readOnly && !suppressingDiff) {
             const dirty = isDocDirty(update.state.doc);
             // Back to the on-disk content (e.g. undo) -> nothing is modified.
             if (!dirty) lineFlags = new Map();
@@ -574,7 +642,7 @@
       lineNumbers(),
       history(),
       drawSelection(),
-      readOnlyComp.of(EditorState.readOnly.of(streaming)),
+      readOnlyComp.of(EditorState.readOnly.of(effectiveReadOnly())),
       keymap.of([
         ...defaultKeymap,
         ...historyKeymap,
@@ -620,6 +688,10 @@
     // Keep the keyboard where it was: a rebuild triggered by the light flip
     // happens while the user may already be typing.
     if (hadFocus) view.focus();
+    if (pendingScrollBottom) {
+      pendingScrollBottom = false;
+      scrollToBottom();
+    }
   }
 
   /** Dirty when the doc differs from the on-disk baseline. The length check is
@@ -644,6 +716,15 @@
     if (!view || want === lightMode) return;
     const head = view.state.selection.main.head;
     void build(want, head);
+  });
+
+  // Sync external readOnly toggles without rebuilding the CodeMirror view.
+  $effect(() => {
+    const want = streaming || readOnly;
+    if (!view || !readOnlyComp || !loaded) return;
+    view.dispatch({
+      effects: readOnlyComp.reconfigure(loaded.EditorState.readOnly.of(want)),
+    });
   });
 
   onDestroy(() => {

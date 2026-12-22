@@ -122,16 +122,21 @@
   import {
     CheckIcon,
     ChevronDownIcon,
+    CopyIcon,
     CornerUpLeftIcon,
     CornerUpRightIcon,
     MinusIcon,
+    PauseIcon,
+    PlayIcon,
     RefreshCwIcon,
     RotateCcwIcon,
     SaveIcon,
+    ScrollTextIcon,
     SearchIcon,
     XIcon,
   } from "$lib/icons";
 
+  import { copyText } from "$lib/clipboard";
   import type { WsClient, WsServer } from "$lib/protocol";
   import { lang, t } from "$lib/i18n";
   import { makeToast } from "$lib/toast";
@@ -165,8 +170,14 @@
     onMinimize?: () => void;
     /** Called when the user clicks this window (bring-to-front). */
     onActivate?: () => void;
+    /** Start this editor directly in Tail preview mode (`sftpTail`). */
+    initialTail?: boolean;
     /** Called when the edited/dirty state changes (for the tab indicator). */
     onEditedChange?: (dirty: boolean) => void;
+    /** Called when Tail mode toggles on or off (for tab persistence). */
+    onTailModeChange?: (tail: boolean) => void;
+    /** Called to request a trailing slice of the file via `sftpTail`. */
+    onTailRequest?: (maxBytes: number) => void;
     /** Called to re-read the file from disk. */
     onReload?: () => void;
   }
@@ -177,10 +188,13 @@
     filePath,
     active = true,
     zIndex = 60,
+    initialTail = false,
     onClose = () => {},
     onMinimize = () => {},
     onActivate = () => {},
     onEditedChange = () => {},
+    onTailModeChange = () => {},
+    onTailRequest = () => {},
     onReload = () => {},
   }: Props = $props();
 
@@ -261,6 +275,94 @@
     },
   });
 
+  const TAIL_BYTE_OPTIONS = [
+    { label: "32 KiB", bytes: 32 * 1024 },
+    { label: "64 KiB", bytes: 64 * 1024 },
+    { label: "256 KiB", bytes: 256 * 1024 },
+    { label: "512 KiB", bytes: 512 * 1024 },
+  ];
+
+  // Tail preview mode (read-only trailing slice with optional 2s auto-refresh
+  // and regex line filtering).
+  let tailMode = $state(false);
+  let tailAuto = $state(false);
+  let tailMaxBytes = $state(64 * 1024);
+  let tailRawBytes = $state<Uint8Array | null>(null);
+  let tailDecodedText = $state("");
+  let tailFileSize = $state(0);
+  let tailTruncated = $state(false);
+  let tailLoading = $state(false);
+  let tailHasLoaded = false;
+  let tailFilterQuery = $state("");
+  let tailRegexMode = $state(false);
+  let tailTimer: ReturnType<typeof setInterval> | null = null;
+
+  let tailCompiledFilter = $derived.by(() => {
+    const q = tailFilterQuery.trim();
+    if (!q || !tailRegexMode) {
+      return { regex: null as RegExp | null, invalid: false };
+    }
+    try {
+      return { regex: new RegExp(q, "i"), invalid: false };
+    } catch {
+      return { regex: null as RegExp | null, invalid: true };
+    }
+  });
+
+  let tailFilteredLines = $derived.by(() => {
+    const all = tailDecodedText ? tailDecodedText.split(/\r?\n/) : [];
+    const q = tailFilterQuery.trim();
+    if (!q) return all;
+    if (tailRegexMode) {
+      if (!tailCompiledFilter.regex) return all;
+      const re = tailCompiledFilter.regex;
+      return all.filter((line) => re.test(line));
+    }
+    const needle = q.toLowerCase();
+    return all.filter((line) => line.toLowerCase().includes(needle));
+  });
+
+  function stopTailTimer() {
+    if (tailTimer) {
+      clearInterval(tailTimer);
+      tailTimer = null;
+    }
+  }
+
+  function requestTail(maxBytes = tailMaxBytes) {
+    if (!tailMode) return;
+    tailLoading = true;
+    onTailRequest(maxBytes);
+  }
+
+  function applyTailView(stickToBottom: boolean) {
+    if (!tailMode) return;
+    const text = tailFilteredLines.join("\n");
+    editor?.setTailDoc(text, true, stickToBottom);
+  }
+
+  $effect(() => {
+    if (!tailMode || !tailAuto) {
+      stopTailTimer();
+      return;
+    }
+    stopTailTimer();
+    tailTimer = setInterval(() => {
+      if (!tailLoading) requestTail(tailMaxBytes);
+    }, 2000);
+    return () => stopTailTimer();
+  });
+
+  // Re-apply client-side line/regex filter when the query or mode changes.
+  $effect(() => {
+    if (!tailMode || !tailHasLoaded) return;
+    void tailFilterQuery;
+    void tailRegexMode;
+    void tailCompiledFilter;
+    const stick = editor?.isNearBottom() ?? true;
+    applyTailView(stick);
+  });
+
   let pendingBytes = $state<Uint8Array | null>(null);
   let pendingJumpLine = $state<number | null>(null);
   let loading = $state(true);
@@ -302,8 +404,8 @@
   function saveDraft() {
     // Only persist genuinely edited, already-loaded buffers: unedited remote
     // files (e.g. `.env`, keys, configs) must never be dumped to sessionStorage
-    // on pagehide/beforeunload, nor may an unloaded buffer save `""`.
-    if (!edited || pendingBytes === null) return;
+    // on pagehide/beforeunload, nor may an unloaded buffer or tail slice save.
+    if (tailMode || !edited || pendingBytes === null) return;
     const text = editor?.getDoc() ?? "";
     if (text.length > EDITOR_DRAFT_MAX_BYTES) return; // skip huge files
     const drafts = { ...readDrafts() };
@@ -338,6 +440,11 @@
   // browsers that skip it. Both run synchronously, which is why `flushDrafts`
   // writes directly instead of waiting for its timer.
   onMount(() => {
+    if (initialTail) {
+      tailMode = true;
+      tailLoading = true;
+      lightMode = true;
+    }
     const flush = () => {
       saveDraft();
       flushDrafts();
@@ -350,6 +457,7 @@
     };
   });
   onDestroy(() => {
+    stopTailTimer();
     // The debounce belongs to this instance: dropping it is all the cleanup the
     // component needs (`closeEditor` already called `markClosed` → `clearDraft`
     // before unmounting). The shared table is deliberately left alone — other
@@ -499,13 +607,13 @@
   let confirmTitle = $state("");
   let confirmMessage = $state("");
   let confirmDanger = $state(false);
-  let confirmAction: "revert" | "close" | "encoding" | null = null;
+  let confirmAction: "revert" | "close" | "encoding" | "tail" | null = null;
   let pendingEncoding: Encoding = "utf-8";
 
   function askConfirm(
     title: string,
     message: string,
-    action: "revert" | "close" | "encoding",
+    action: "revert" | "close" | "encoding" | "tail",
     danger = false,
     enc?: Encoding,
   ) {
@@ -528,19 +636,83 @@
       case "encoding":
         doChangeEncoding(pendingEncoding);
         break;
+      case "tail":
+        doEnterTailMode(true);
+        break;
     }
     confirmAction = null;
     confirmOpen = false;
   }
 
   function save() {
-    if (!srocket || shellId === null) return;
+    if (tailMode || !srocket || shellId === null) return;
     if (!edited) return;
     const text = editor?.getDoc() ?? "";
     const bytes = encodeText(text, encoding);
     savePending = true;
     saveText = text;
     srocket.send({ sftpWrite: [shellId, filePath, bytes] });
+  }
+
+  function toggleTailMode() {
+    if (tailMode) {
+      exitTailMode();
+    } else if (edited) {
+      askConfirm(
+        t($lang, "editor.tailSwitchTitle"),
+        t($lang, "editor.tailSwitchMessage"),
+        "tail",
+        true,
+      );
+    } else {
+      doEnterTailMode(true);
+    }
+  }
+
+  function doEnterTailMode(autoStart: boolean) {
+    clearDraft();
+    savePending = false;
+    saveText = "";
+    setEdited(false);
+    loading = false;
+    streamState = null;
+    streamChunks = [];
+    streamBytes = 0;
+    streamDecode = null;
+    pendingBytes = null;
+    tailMode = true;
+    tailAuto = autoStart;
+    tailHasLoaded = false;
+    tailRawBytes = null;
+    tailDecodedText = "";
+    tailFileSize = 0;
+    tailTruncated = false;
+    lightMode = true;
+    onTailModeChange(true);
+    requestTail(tailMaxBytes);
+  }
+
+  function exitTailMode() {
+    stopTailTimer();
+    tailAuto = false;
+    tailMode = false;
+    tailLoading = false;
+    tailHasLoaded = false;
+    tailRawBytes = null;
+    tailDecodedText = "";
+    tailFilterQuery = "";
+    tailRegexMode = false;
+    loading = true;
+    onTailModeChange(false);
+    onReload();
+  }
+
+  async function copyTailContent() {
+    const ok = await copyText(tailFilteredLines.join("\n"));
+    makeToast({
+      kind: ok ? "success" : "error",
+      message: ok ? t($lang, "common.copied") : t($lang, "file.toastCopyFail"),
+    });
   }
 
   function revert() {
@@ -626,11 +798,20 @@
 
   function doChangeEncoding(enc: Encoding) {
     encoding = enc;
+    if (tailMode) {
+      if (tailRawBytes) {
+        tailDecodedText = decodeBytes(tailRawBytes, encoding);
+        const stick = editor?.isNearBottom() ?? true;
+        applyTailView(stick);
+      }
+      return;
+    }
     if (pendingBytes) loadContent(pendingBytes);
   }
 
   // ---- Public API --------------------------------------------------------
   export function loadFile(data: Uint8Array) {
+    if (tailMode) return;
     loadContent(data);
   }
 
@@ -640,7 +821,50 @@
     chunk: Uint8Array,
     done: boolean,
   ) {
+    if (tailMode) return;
     loadChunk(offset, total, chunk, done);
+  }
+
+  export function enterTailMode() {
+    if (tailMode) {
+      requestTail(tailMaxBytes);
+      return;
+    }
+    if (edited) {
+      askConfirm(
+        t($lang, "editor.tailSwitchTitle"),
+        t($lang, "editor.tailSwitchMessage"),
+        "tail",
+        true,
+      );
+      return;
+    }
+    doEnterTailMode(false);
+  }
+
+  export function loadTail(
+    data: Uint8Array,
+    fileSize: number,
+    truncated: boolean,
+  ) {
+    if (!tailMode) return;
+    const stick = !tailHasLoaded || (editor?.isNearBottom() ?? true);
+    tailLoading = false;
+    loading = false;
+    tailHasLoaded = true;
+    tailRawBytes = data;
+    tailFileSize = fileSize;
+    tailTruncated = truncated;
+    tailDecodedText = decodeBytes(data, encoding);
+    lightMode = true;
+    applyTailView(stick);
+  }
+
+  export function onTailError() {
+    if (tailMode) {
+      tailLoading = false;
+      loading = false;
+    }
   }
 
   /** Reset the diff baseline and clear the "modified" indicator when the
@@ -665,11 +889,13 @@
 
   /** File size in human form; `-` until the content bytes have arrived. */
   let fileSizeText = $derived(
-    pendingBytes
-      ? formatSize(pendingBytes.length)
-      : streamState
-        ? formatSize(streamState.total)
-        : "-",
+    tailMode
+      ? formatSize(tailFileSize)
+      : pendingBytes
+        ? formatSize(pendingBytes.length)
+        : streamState
+          ? formatSize(streamState.total)
+          : "-",
   );
 </script>
 
@@ -727,7 +953,14 @@
         </span>
       {/if}
 
-      {#if lightMode}
+      {#if tailMode}
+        <span
+          class="rounded bg-emerald-900/50 px-1.5 py-0.5 text-[10px] text-emerald-300"
+          title={t($lang, "file.titleTail")}
+        >
+          Tail
+        </span>
+      {:else if lightMode}
         <span
           class="rounded bg-amber-900/40 px-1.5 py-0.5 text-[10px] text-amber-300"
           title={t($lang, "editor.lightTitle")}>{t($lang, "editor.light")}</span
@@ -735,6 +968,22 @@
       {/if}
 
       <div class="flex-1"></div>
+
+      <!-- Tail mode toggle -->
+      <button
+        class="icon-btn flex items-center gap-1 {tailMode
+          ? 'bg-emerald-900/50 text-emerald-300 hover:bg-emerald-800/60'
+          : 'text-zinc-300'}"
+        onclick={toggleTailMode}
+        onpointerdown={(e) => e.stopPropagation()}
+        disabled={streamState !== null}
+        title={tailMode
+          ? t($lang, "editor.tailExit")
+          : t($lang, "editor.tailEnter")}
+      >
+        <ScrollTextIcon size="15" />
+        <span class="text-xs">Tail</span>
+      </button>
 
       <!-- Encoding selector -->
       <div class="relative">
@@ -771,6 +1020,7 @@
         class="icon-btn"
         onclick={undo}
         onpointerdown={(e) => e.stopPropagation()}
+        disabled={tailMode}
         title={t($lang, "editor.undo")}
       >
         <CornerUpLeftIcon size="16" />
@@ -779,6 +1029,7 @@
         class="icon-btn"
         onclick={redo}
         onpointerdown={(e) => e.stopPropagation()}
+        disabled={tailMode}
         title={t($lang, "editor.redo")}
       >
         <CornerUpRightIcon size="16" />
@@ -787,7 +1038,7 @@
         class="icon-btn"
         onclick={revert}
         onpointerdown={(e) => e.stopPropagation()}
-        disabled={streamState !== null}
+        disabled={tailMode || streamState !== null}
         title={t($lang, "editor.revert")}
       >
         <RotateCcwIcon size="16" />
@@ -806,7 +1057,7 @@
         class="icon-btn flex items-center gap-1 text-emerald-400 hover:bg-emerald-900/40 disabled:opacity-40"
         onclick={save}
         onpointerdown={(e) => e.stopPropagation()}
-        disabled={!edited || streamState !== null}
+        disabled={tailMode || !edited || streamState !== null}
         title={t($lang, "editor.save")}
       >
         <SaveIcon size="16" />
@@ -814,12 +1065,87 @@
       </button>
     </div>
 
+    {#if tailMode}
+      <!-- Tail preview toolbar -->
+      <div
+        class="flex flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-950/80 px-3 py-1.5 text-xs"
+      >
+        <select
+          class="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 outline-none"
+          bind:value={tailMaxBytes}
+          onchange={() => requestTail(tailMaxBytes)}
+        >
+          {#each TAIL_BYTE_OPTIONS as opt}
+            <option value={opt.bytes}>{opt.label}</option>
+          {/each}
+        </select>
+
+        <button
+          type="button"
+          class="btn-secondary-sm"
+          onclick={() => requestTail(tailMaxBytes)}
+          disabled={tailLoading}
+        >
+          <RefreshCwIcon size="12" class={tailLoading ? "animate-spin" : ""} />
+          <span>{t($lang, "file.tailRefresh")}</span>
+        </button>
+
+        <button
+          type="button"
+          class={tailAuto
+            ? "btn-primary-sm !bg-emerald-700 hover:!bg-emerald-600"
+            : "btn-secondary-sm"}
+          onclick={() => (tailAuto = !tailAuto)}
+        >
+          {#if tailAuto}
+            <PauseIcon size="12" />
+          {:else}
+            <PlayIcon size="12" />
+          {/if}
+          <span>{t($lang, "file.tailAuto")}</span>
+        </button>
+
+        <div
+          class="flex min-w-[160px] flex-1 items-center gap-1 rounded border bg-zinc-900 px-2 py-0.5 {tailCompiledFilter.invalid
+            ? 'border-red-500/70'
+            : 'border-zinc-700'}"
+        >
+          <input
+            type="text"
+            bind:value={tailFilterQuery}
+            placeholder={t($lang, "file.tailFilterPh")}
+            class="min-w-0 flex-1 bg-transparent text-xs text-zinc-200 outline-none placeholder:text-zinc-600"
+          />
+          <button
+            type="button"
+            class="rounded px-1 font-mono text-[11px] {tailRegexMode
+              ? 'bg-indigo-600 text-white'
+              : 'text-zinc-500 hover:text-zinc-200'}"
+            onclick={() => (tailRegexMode = !tailRegexMode)}
+            title={t($lang, "file.searchRegex")}
+          >
+            .*
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="btn-secondary-sm"
+          onclick={copyTailContent}
+          title={t($lang, "common.copy")}
+        >
+          <CopyIcon size="12" />
+        </button>
+      </div>
+    {/if}
+
     <!-- Editor -->
     <div class="min-h-0 flex-1 overflow-hidden">
       <CodeEditor
         bind:this={editor}
         {filePath}
-        light={lightMode ?? false}
+        light={tailMode ? true : (lightMode ?? false)}
+        readOnly={tailMode}
         onEditedChange={handleEditedChange}
         onCursorChange={(line, col) => {
           cursorLine = line;
@@ -834,7 +1160,23 @@
       class="flex items-center gap-4 border-t border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-400"
     >
       <span class="max-w-[520px] truncate">{filePath}</span>
-      {#if streamState}
+      {#if tailMode}
+        <span class="text-emerald-400/90">
+          {t($lang, "file.tailMeta", {
+            size: formatSize(tailFileSize),
+            lines: tailFilteredLines.length,
+          })}
+          {#if tailTruncated}
+            · {t($lang, "file.tailTruncated")}
+          {/if}
+        </span>
+        {#if tailLoading}
+          <span class="inline-flex items-center gap-1 text-indigo-300">
+            <RefreshCwIcon size="11" class="animate-spin" />
+            {t($lang, "common.loading")}
+          </span>
+        {/if}
+      {:else if streamState}
         <span class="inline-flex items-center gap-1 text-indigo-300">
           <RefreshCwIcon size="11" class="animate-spin" />
           {t($lang, "editor.loadingProgress", {

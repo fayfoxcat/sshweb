@@ -18,6 +18,8 @@ type EditorsState = {
   minimized: Set<string>;
   /** Keys with unsaved edits (for the tab indicator). */
   dirty: Set<string>;
+  /** Keys currently opened in Tail preview mode (restored via `sftpTail`). */
+  tail: Set<string>;
   /** The focused editor key (brought to front); independent of tab order. */
   active: string | null;
 };
@@ -48,6 +50,7 @@ export function loadEditorState(): EditorsState | null {
       shellByKey?: Record<string, number>;
       minimized?: string[];
       dirty?: string[];
+      tail?: string[];
       active?: string | null;
     };
     if (!Array.isArray(parsed.open)) return null;
@@ -85,6 +88,7 @@ export function loadEditorState(): EditorsState | null {
       shellByKey,
       minimized: new Set(parsed.minimized ?? []),
       dirty: new Set(parsed.dirty ?? []),
+      tail: new Set(parsed.tail ?? []),
       active,
     };
   });
@@ -122,6 +126,7 @@ export function createEditors() {
       shellByKey: {},
       minimized: new Set(),
       dirty: new Set(),
+      tail: new Set(),
       active: null,
     },
   );
@@ -135,6 +140,7 @@ export function createEditors() {
       shellByKey: s.shellByKey,
       minimized: [...s.minimized],
       dirty: [...s.dirty],
+      tail: [...s.tail],
       active: s.active,
     });
   });
@@ -152,15 +158,20 @@ export function createEditors() {
     /** Open a path on a shell (append the composite key if new) and focus it.
      *  Re-opening the same key never reorders the tab bar; the same path on a
      *  different shell opens a separate tab. */
-    open(p: string, shellId: number) {
+    open(p: string, shellId: number, tail = false) {
       const key = editorKey(shellId, p);
-      update((s) => ({
-        open: s.open.includes(key) ? s.open : [...s.open, key],
-        pathByKey: { ...s.pathByKey, [key]: p },
-        shellByKey: { ...s.shellByKey, [key]: shellId },
-        minimized: without(s.minimized, key),
-        active: key,
-      }));
+      update((s) => {
+        const nextTail = without(s.tail, key);
+        if (tail || s.tail.has(key)) nextTail.add(key);
+        return {
+          open: s.open.includes(key) ? s.open : [...s.open, key],
+          pathByKey: { ...s.pathByKey, [key]: p },
+          shellByKey: { ...s.shellByKey, [key]: shellId },
+          minimized: without(s.minimized, key),
+          tail: nextTail,
+          active: key,
+        };
+      });
     },
     activate(key: string) {
       update((s) => ({
@@ -185,9 +196,10 @@ export function createEditors() {
         delete shellByKey[key];
         const minimized = without(s.minimized, key);
         const dirty = without(s.dirty, key);
+        const tail = without(s.tail, key);
         const active =
           s.active === key ? fallbackActive(open, minimized) : s.active;
-        return { open, pathByKey, shellByKey, minimized, dirty, active };
+        return { open, pathByKey, shellByKey, minimized, dirty, tail, active };
       });
     },
     markDirty(key: string, dirty: boolean) {
@@ -195,6 +207,13 @@ export function createEditors() {
         const next = without(s.dirty, key);
         if (dirty) next.add(key);
         return { dirty: next };
+      });
+    },
+    setTail(key: string, tail: boolean) {
+      update((s) => {
+        const next = without(s.tail, key);
+        if (tail) next.add(key);
+        return { tail: next };
       });
     },
     reorder(order: string[]) {
