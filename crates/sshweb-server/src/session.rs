@@ -767,13 +767,12 @@ impl Session {
             let (tx, rx) = mpsc::channel(capacity);
             // Publish **and** fill under the subscribers write lock, with the
             // `shells` read lock still held:
-            // - `add_data` (the only ordering-critical producer) needs the
-            //   `shells` write lock, so it either lands in the snapshot or is
-            //   broadcast after the registration — never in between, and never
-            //   lost;
-            // - `send` needs the subscribers read lock, so no live message can
-            //   slip between the replay's own messages: `Hello` is really the
-            //   first thing this client sees, and the replay is contiguous.
+            // - `add_data` (the only ordering-critical producer) needs the `shells` write
+            //   lock, so it either lands in the snapshot or is broadcast after the
+            //   registration — never in between, and never lost;
+            // - `send` needs the subscribers read lock, so no live message can slip between
+            //   the replay's own messages: `Hello` is really the first thing this client
+            //   sees, and the replay is contiguous.
             let mut subscribers = self.subscribers.write();
             subscribers.push((sub_id, tx.clone()));
             for msg in replay {

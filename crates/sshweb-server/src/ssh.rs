@@ -658,10 +658,9 @@ async fn connect_inner(
 
     // Two transports, chosen once, here:
     //
-    // * no proxy and no jump host → russh's built-in `client::connect`. It
-    //   resolves the address and produces the error text users/logs have seen
-    //   since day one, so a plain target keeps byte-for-byte the same failure
-    //   messages.
+    // * no proxy and no jump host → russh's built-in `client::connect`. It resolves
+    //   the address and produces the error text users/logs have seen since day one,
+    //   so a plain target keeps byte-for-byte the same failure messages.
     // * proxy or jump chain → [`connect_stream`] builds the stream and russh
     //   handshakes over it.
     //

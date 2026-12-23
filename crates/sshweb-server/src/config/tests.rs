@@ -424,8 +424,7 @@ fn save_settings_keeps_sections_the_payload_omits() {
     // frontend's encoding select would show blank otherwise).
     assert_eq!(store.local_settings().encoding, "utf-8");
 
-    // 1. A save that carries `local` stores it (including the custom display
-    //    name).
+    // 1. A save that carries `local` stores it (including the custom display name).
     store
         .save_settings(
             Some(&cookie),
@@ -447,8 +446,8 @@ fn save_settings_keeps_sections_the_payload_omits() {
     assert_eq!(store.local_settings().name, "生产主控机");
     assert_eq!(store.local_settings().home, "/data/app");
 
-    // 2. A save that does NOT mention `local` (what an old tab or the server
-    //    form sends) leaves it alone instead of resetting it.
+    // 2. A save that does NOT mention `local` (what an old tab or the server form
+    //    sends) leaves it alone instead of resetting it.
     store
         .save_settings(
             Some(&cookie),
@@ -464,8 +463,8 @@ fn save_settings_keeps_sections_the_payload_omits() {
     assert_eq!(store.local_settings().home, "/data/app");
     assert_eq!(store.local_settings().startup, "export FOO=bar");
 
-    // 3. Clearing all fields is a legitimate save, so an explicit (default)
-    //    value must win over the stored one.
+    // 3. Clearing all fields is a legitimate save, so an explicit (default) value
+    //    must win over the stored one.
     store
         .save_settings(
             Some(&cookie),
@@ -613,8 +612,8 @@ fn save_settings_keeps_a_servers_probed_system_info() {
         Some(&other)
     );
 
-    // 3. A row id that the store never saw (a brand-new server) simply has no
-    //    probe yet — no error.
+    // 3. A row id that the store never saw (a brand-new server) simply has no probe
+    //    yet — no error.
     assert!(!store.record_system_info("root@elsewhere:22", other.clone()));
 
     // 4. Survives a restart: it lives in the encrypted config.
