@@ -88,6 +88,18 @@ const zh = {
   "settings.upgradeTimeout":
     "等待服务重启超时，请查看服务端日志或点击手动刷新页面。",
   "settings.upgradeReload": "立即刷新",
+  "settings.upgradeChannelStable": "正式版",
+  "settings.upgradeChannelBeta": "测试版",
+  "settings.upgradeCheck": "检查更新",
+  "settings.upgradeChecking": "检查中…",
+  "settings.upgradeOnline": "在线更新",
+  "settings.upgradeDownloading": "正在下载并校验更新包…",
+  "settings.upgradeHasUpdate": "发现新版本",
+  "settings.upgradeUpToDate": "已是最新",
+  "settings.upgradeRollingBeta": "滚动测试版",
+  "settings.upgradeReleaseLink": "发布说明",
+  "settings.upgradeOnlineConfirmMessage":
+    "即将从 GitHub 下载「{channel} · {tag}」（{detail}）并立即替换程序、重启服务。当前打开的终端会话将断开，升级完成后需要重新登录。确定继续吗？",
 
   // Session / terminal tab bar
   "session.titleServers": "服务器连接",

@@ -337,6 +337,11 @@ fn backend() -> Router<Arc<ServerState>> {
                 // streaming and returns a structured 413 JSON error.
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .route("/system/upgrade/check", get(upgrade::get_upgrade_check))
+        .route(
+            "/system/upgrade/online",
+            axum::routing::post(upgrade::post_upgrade_online),
+        )
 }
 
 fn error_response(status: StatusCode, error: impl Into<String>) -> Response {
@@ -583,6 +588,8 @@ mod tests {
             ("DELETE", "/api/proxies/nobody%40host%3A22"),
             ("GET", "/api/system/upgrade"),
             ("POST", "/api/system/upgrade"),
+            ("GET", "/api/system/upgrade/check"),
+            ("POST", "/api/system/upgrade/online"),
         ] {
             let response = router
                 .clone()

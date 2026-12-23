@@ -42,10 +42,14 @@
   } from "$lib/shortcuts";
   import { makeToast, toastError } from "$lib/toast";
   import {
+    checkOnlineUpgrade,
     fetchBuildId,
     fetchUpgradeInfo,
+    runOnlineUpgrade,
     uploadUpgradeBinary,
     waitForServerRestart,
+    type UpgradeChannel,
+    type UpgradeCheckResult,
     type UpgradeInfo,
   } from "$lib/upgrade";
   import { enterEscape } from "./shortcuts";
@@ -460,9 +464,19 @@
 
   // ---- Online binary upgrade ----------------------------------------------
   type UpgradeStage =
-    "idle" | "uploading" | "verifying" | "restarting" | "done" | "timeout";
+    | "idle"
+    | "downloading"
+    | "uploading"
+    | "verifying"
+    | "restarting"
+    | "done"
+    | "timeout";
 
   let upgradeInfo = $state<UpgradeInfo | null>(null);
+  let upgradeChannel = $state<UpgradeChannel>("stable");
+  let upgradeChecking = $state(false);
+  let upgradeCheck = $state<UpgradeCheckResult | null>(null);
+  let upgradeOnlineConfirmOpen = $state(false);
   let upgradeFile = $state<File | null>(null);
   let upgradeFileInput = $state<HTMLInputElement | null>(null);
   let upgradeConfirmOpen = $state(false);
@@ -477,11 +491,83 @@
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   let upgradeBusy = $derived(
-    upgradeStage === "uploading" ||
+    upgradeStage === "downloading" ||
+      upgradeStage === "uploading" ||
       upgradeStage === "verifying" ||
       upgradeStage === "restarting" ||
       upgradeStage === "done",
   );
+
+  function selectUpgradeChannel(ch: UpgradeChannel) {
+    if (upgradeBusy || upgradeChecking || ch === upgradeChannel) return;
+    upgradeChannel = ch;
+    upgradeCheck = null;
+    upgradeError = "";
+  }
+
+  async function handleCheckUpdate() {
+    if (upgradeBusy || upgradeChecking) return;
+    upgradeChecking = true;
+    upgradeError = "";
+    try {
+      upgradeCheck = await checkOnlineUpgrade(upgradeChannel);
+    } catch (cause) {
+      upgradeCheck = null;
+      upgradeError =
+        cause instanceof Error
+          ? cause.message
+          : t($lang, "api.invalidResponse");
+    } finally {
+      upgradeChecking = false;
+    }
+  }
+
+  function requestOnlineUpgradeConfirm() {
+    if (upgradeBusy || upgradeChecking) return;
+    if (upgradeInfo && !upgradeInfo.canUpgrade) return;
+    upgradeError = "";
+    upgradeOnlineConfirmOpen = true;
+  }
+
+  async function executeOnlineUpgrade() {
+    if (upgradeBusy) return;
+    upgradeError = "";
+    upgradeVersions = null;
+    upgradePercent = 0;
+    upgradeStage = "downloading";
+
+    const oldBuildId = await fetchBuildId();
+
+    try {
+      const result = await runOnlineUpgrade(upgradeChannel);
+      upgradeVersions = {
+        oldVersion: result.oldVersion,
+        newVersion: result.newVersion,
+      };
+      upgradeStage = "restarting";
+
+      pollAbort?.abort();
+      const controller = new AbortController();
+      pollAbort = controller;
+      const ready = await waitForServerRestart(oldBuildId, controller.signal);
+      if (controller.signal.aborted) return;
+
+      if (ready) {
+        upgradeStage = "done";
+        reloadTimer = setTimeout(() => {
+          window.location.reload();
+        }, 800);
+      } else {
+        upgradeStage = "timeout";
+      }
+    } catch (cause) {
+      upgradeStage = "idle";
+      upgradeError =
+        cause instanceof Error
+          ? cause.message
+          : t($lang, "api.invalidResponse");
+    }
+  }
 
   async function loadUpgradeInfo() {
     try {
@@ -1489,6 +1575,124 @@
                 {upgradeInfo.reason}
               </p>
             {:else}
+              <!-- Online channel selector + check/update actions -->
+              <div
+                class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800/80 bg-zinc-900/40 px-3 py-2"
+              >
+                <div class="tab-strip">
+                  <button
+                    type="button"
+                    class="tab-btn {upgradeChannel === 'stable'
+                      ? 'tab-btn-active'
+                      : ''}"
+                    disabled={upgradeBusy || upgradeChecking}
+                    onclick={() => selectUpgradeChannel("stable")}
+                  >
+                    {t($lang, "settings.upgradeChannelStable")}
+                  </button>
+                  <button
+                    type="button"
+                    class="tab-btn {upgradeChannel === 'beta'
+                      ? 'tab-btn-active'
+                      : ''}"
+                    disabled={upgradeBusy || upgradeChecking}
+                    onclick={() => selectUpgradeChannel("beta")}
+                  >
+                    {t($lang, "settings.upgradeChannelBeta")}
+                  </button>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    class="btn-secondary-sm shrink-0"
+                    disabled={upgradeBusy || upgradeChecking}
+                    onclick={handleCheckUpdate}
+                  >
+                    <RefreshCwIcon
+                      size="13"
+                      class={upgradeChecking ? "animate-spin" : ""}
+                    />
+                    <span>
+                      {upgradeChecking
+                        ? t($lang, "settings.upgradeChecking")
+                        : t($lang, "settings.upgradeCheck")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-primary-sm shrink-0"
+                    disabled={upgradeBusy || upgradeChecking}
+                    onclick={requestOnlineUpgradeConfirm}
+                  >
+                    <DownloadIcon size="13" />
+                    <span>{t($lang, "settings.upgradeOnline")}</span>
+                  </button>
+                </div>
+              </div>
+
+              {#if upgradeCheck}
+                <div
+                  class="flex flex-col gap-1.5 rounded-md border border-zinc-800/90 bg-zinc-900/55 px-3 py-2.5 text-xs"
+                  transition:slide={{ duration: 140, easing: cubicOut }}
+                >
+                  <div
+                    class="flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span
+                        class="inline-flex rounded border px-1.5 py-0.5 text-[10px] font-medium {upgradeCheck.channel ===
+                        'beta'
+                          ? 'border-amber-800/60 bg-amber-950/60 text-amber-300'
+                          : upgradeCheck.hasUpdate
+                            ? 'border-emerald-800/60 bg-emerald-950/60 text-emerald-300'
+                            : 'border-zinc-700 bg-zinc-800 text-zinc-300'}"
+                      >
+                        {upgradeCheck.channel === "beta"
+                          ? t($lang, "settings.upgradeRollingBeta")
+                          : upgradeCheck.hasUpdate
+                            ? t($lang, "settings.upgradeHasUpdate")
+                            : t($lang, "settings.upgradeUpToDate")}
+                      </span>
+                      <span class="font-mono text-zinc-100">
+                        {upgradeCheck.tag}
+                      </span>
+                      <span class="font-mono text-[11px] text-zinc-400">
+                        {upgradeCheck.assetName} ({formatSize(
+                          upgradeCheck.assetSize,
+                        )})
+                      </span>
+                    </div>
+                    <div
+                      class="flex items-center gap-2 text-[11px] text-zinc-500"
+                    >
+                      {#if upgradeCheck.publishedAt}
+                        <span class="font-mono">
+                          {formatDateTime(
+                            Math.floor(
+                              Date.parse(upgradeCheck.publishedAt) / 1000,
+                            ),
+                          )}
+                        </span>
+                      {/if}
+                      {#if upgradeCheck.htmlUrl}
+                        <a
+                          href={upgradeCheck.htmlUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="text-indigo-400 hover:text-indigo-300"
+                        >
+                          {t($lang, "settings.upgradeReleaseLink")}
+                        </a>
+                      {/if}
+                    </div>
+                  </div>
+                  {#if upgradeCheck.notes}
+                    <pre
+                      class="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded bg-zinc-950/70 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-zinc-400">{upgradeCheck.notes}</pre>
+                  {/if}
+                </div>
+              {/if}
+
               <div
                 class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
               >
@@ -1531,7 +1735,7 @@
               </div>
             {/if}
 
-            {#if upgradeStage === "uploading" || upgradeStage === "verifying" || upgradeStage === "restarting" || upgradeStage === "done"}
+            {#if upgradeStage === "downloading" || upgradeStage === "uploading" || upgradeStage === "verifying" || upgradeStage === "restarting" || upgradeStage === "done"}
               <div
                 class="flex flex-col gap-1.5 rounded-md border border-zinc-800/90 bg-zinc-900/60 px-3 py-2.5 text-xs"
                 transition:slide={{ duration: 140, easing: cubicOut }}
@@ -1544,7 +1748,9 @@
                       : 'animate-spin'}"
                   />
                   <span>
-                    {#if upgradeStage === "uploading"}
+                    {#if upgradeStage === "downloading"}
+                      {t($lang, "settings.upgradeDownloading")}
+                    {:else if upgradeStage === "uploading"}
                       {t($lang, "settings.upgradeUploading", {
                         percent: upgradePercent,
                       })}
@@ -1635,6 +1841,30 @@
     void runUpgrade();
   }}
   on:cancel={() => (upgradeConfirmOpen = false)}
+/>
+
+<ConfirmDialog
+  open={upgradeOnlineConfirmOpen}
+  title={t($lang, "settings.upgradeConfirmTitle")}
+  message={t($lang, "settings.upgradeOnlineConfirmMessage", {
+    channel: t(
+      $lang,
+      upgradeChannel === "beta"
+        ? "settings.upgradeChannelBeta"
+        : "settings.upgradeChannelStable",
+    ),
+    tag: upgradeCheck?.tag ?? (upgradeChannel === "beta" ? "beta" : "latest"),
+    detail: upgradeCheck
+      ? `${upgradeCheck.assetName}, ${formatSize(upgradeCheck.assetSize)}`
+      : (upgradeInfo?.arch ?? "x86_64"),
+  })}
+  confirmText={t($lang, "settings.upgradeOnline")}
+  danger
+  on:confirm={() => {
+    upgradeOnlineConfirmOpen = false;
+    void executeOnlineUpgrade();
+  }}
+  on:cancel={() => (upgradeOnlineConfirmOpen = false)}
 />
 
 <style lang="postcss">

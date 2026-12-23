@@ -87,6 +87,18 @@ const en = {
   "settings.upgradeTimeout":
     "Timed out waiting for the server to restart. Check the server logs or reload manually.",
   "settings.upgradeReload": "Reload now",
+  "settings.upgradeChannelStable": "Stable",
+  "settings.upgradeChannelBeta": "Beta",
+  "settings.upgradeCheck": "Check updates",
+  "settings.upgradeChecking": "Checking…",
+  "settings.upgradeOnline": "Online update",
+  "settings.upgradeDownloading": "Downloading and verifying update…",
+  "settings.upgradeHasUpdate": "Update available",
+  "settings.upgradeUpToDate": "Up to date",
+  "settings.upgradeRollingBeta": "Rolling beta",
+  "settings.upgradeReleaseLink": "Release notes",
+  "settings.upgradeOnlineConfirmMessage":
+    'Download "{channel} · {tag}" ({detail}) from GitHub and restart immediately? Active terminal sessions will disconnect and you will need to sign in again.',
 
   "session.titleServers": "Servers",
   "session.titleFiles": "Files (follows active terminal)",

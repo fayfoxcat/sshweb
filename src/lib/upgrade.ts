@@ -1,6 +1,8 @@
-import { ApiError, request } from "./api";
+import { ApiError, parseError, request } from "./api";
 import { withBase } from "./base";
 import { tr } from "./i18n";
+
+export type UpgradeChannel = "stable" | "beta";
 
 export type UpgradeInfo = {
   version: string;
@@ -8,6 +10,19 @@ export type UpgradeInfo = {
   canUpgrade: boolean;
   reason?: string;
   maxBytes: number;
+};
+
+export type UpgradeCheckResult = {
+  channel: UpgradeChannel;
+  currentVersion: string;
+  tag: string;
+  name: string;
+  publishedAt: string;
+  notes: string;
+  htmlUrl: string;
+  assetName: string;
+  assetSize: number;
+  hasUpdate: boolean;
 };
 
 export type UpgradeResult = {
@@ -30,6 +45,68 @@ const PROBE_TIMEOUT_MS = 3_000;
  *  directory is writable for an in-place upgrade. */
 export async function fetchUpgradeInfo(): Promise<UpgradeInfo> {
   return request<UpgradeInfo>("/api/system/upgrade");
+}
+
+/** Query GitHub Releases via the server for the selected channel (`stable` or
+ *  `beta`). Uses a 25s timeout so slow GitHub responses do not hang forever. */
+export async function checkOnlineUpgrade(
+  channel: UpgradeChannel,
+): Promise<UpgradeCheckResult> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25_000);
+  try {
+    const resp = await fetch(
+      withBase(
+        `/api/system/upgrade/check?channel=${encodeURIComponent(channel)}`,
+      ),
+      {
+        credentials: "same-origin",
+        signal: ctrl.signal,
+      },
+    );
+    if (!resp.ok) {
+      throw new ApiError(await parseError(resp));
+    }
+    return (await resp.json()) as UpgradeCheckResult;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError("检查更新超时，请检查服务端网络后重试");
+    }
+    throw new ApiError("检查更新失败，请检查网络连接");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Download, verify, and install the latest binary for `channel` directly on
+ *  the server, then trigger an in-place restart. */
+export async function runOnlineUpgrade(
+  channel: UpgradeChannel,
+): Promise<UpgradeResult> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 200_000);
+  try {
+    const resp = await fetch(withBase("/api/system/upgrade/online"), {
+      method: "POST",
+      credentials: "same-origin",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel }),
+    });
+    if (!resp.ok) {
+      throw new ApiError(await parseError(resp));
+    }
+    return (await resp.json()) as UpgradeResult;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError("在线下载更新超时，请检查网络后重试");
+    }
+    throw new ApiError("在线更新请求失败，请检查连接后重试");
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Read the current frontend build id from `/_app/version.json` (坑 92 & 125).
