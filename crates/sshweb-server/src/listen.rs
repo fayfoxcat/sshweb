@@ -46,7 +46,14 @@ where
 
 /// Attach baseline HTTP security headers to every response, plus HSTS when
 /// serving over HTTPS.
+///
+/// Container reverse-proxy responses (`/api/proxy/...`) use
+/// `Referrer-Policy: same-origin` (instead of `no-referrer`) and
+/// `X-Frame-Options: SAMEORIGIN` so root-relative sub-requests and redirects
+/// emitted by proxied apps still carry a same-origin `Referer` for fallback
+/// routing, while all sshweb routes keep `no-referrer` and `DENY`.
 async fn security_headers(req: Request<axum::body::Body>, next: Next, secure: bool) -> Response {
+    let is_container_proxy = req.uri().path().starts_with("/api/proxy/");
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     headers.insert(
@@ -55,11 +62,19 @@ async fn security_headers(req: Request<axum::body::Body>, next: Next, secure: bo
     );
     headers.insert(
         header::X_FRAME_OPTIONS,
-        header::HeaderValue::from_static("DENY"),
+        header::HeaderValue::from_static(if is_container_proxy {
+            "SAMEORIGIN"
+        } else {
+            "DENY"
+        }),
     );
     headers.insert(
         header::REFERRER_POLICY,
-        header::HeaderValue::from_static("no-referrer"),
+        header::HeaderValue::from_static(if is_container_proxy {
+            "same-origin"
+        } else {
+            "no-referrer"
+        }),
     );
     if secure {
         headers.insert(

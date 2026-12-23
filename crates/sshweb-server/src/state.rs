@@ -44,12 +44,19 @@ pub const MAX_CONTAINER_PROXIES: usize = 64;
 
 /// Target backend for a container HTTP reverse-proxy route
 /// (`/api/proxy/{token}`).
-#[derive(Debug, Clone)]
+///
+/// Remote SSH targets share a single pooled [`russh::client::Handle`] so a
+/// container page's 30+ parallel asset requests multiplex over one SSH
+/// connection instead of triggering an SSH handshake storm / hitting sshd
+/// `MaxStartups`.
+#[derive(Clone)]
 pub struct ContainerProxyTarget {
     pub server: Option<crate::web::protocol::ServerConfig>,
     pub port: u16,
     #[allow(dead_code)]
     pub label: String,
+    pub ssh_handle:
+        Arc<tokio::sync::Mutex<Option<Arc<russh::client::Handle<crate::ssh::SshHandler>>>>>,
 }
 
 /// Shared state object for global server logic.

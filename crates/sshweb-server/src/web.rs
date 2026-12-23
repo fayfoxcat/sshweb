@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::http::uri::Uri;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
@@ -146,9 +145,51 @@ async fn same_origin_guard(
     next.run(req).await
 }
 
-/// Serve a non-API request from the embedded frontend assets.
-async fn embed_handler(uri: Uri, headers: HeaderMap) -> Response {
-    embed::serve(uri.path(), &headers)
+/// Serve a non-API request from the embedded frontend assets, or forward
+/// escaped root-relative requests (`/_next/...`, `/assets/...`, container APIs)
+/// whose `Referer` came from an active `/api/proxy/{token}/` tab.
+async fn embed_handler(
+    State(state): State<Arc<ServerState>>,
+    req: axum::extract::Request,
+) -> Response {
+    let path = req.uri().path();
+    let is_sshweb_static =
+        path.starts_with("/_app/") || path.starts_with("/distro/") || path == "/favicon.svg";
+    if !is_sshweb_static {
+        if let Some(token) = ops::extract_proxy_token_from_referer(req.headers()) {
+            if state.get_container_proxy(&token).is_some() {
+                if req.method() != axum::http::Method::GET
+                    && req.method() != axum::http::Method::HEAD
+                {
+                    if let Some(resp) = verify_same_origin(req.headers(), false) {
+                        return resp;
+                    }
+                }
+                let is_doc_nav = req.method() == axum::http::Method::GET
+                    && (req
+                        .headers()
+                        .get("sec-fetch-dest")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("document"))
+                        || req
+                            .headers()
+                            .get(axum::http::header::ACCEPT)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.contains("text/html")));
+                if is_doc_nav {
+                    let query = req
+                        .uri()
+                        .query()
+                        .map(|q| format!("?{q}"))
+                        .unwrap_or_default();
+                    let target = format!("/api/proxy/{token}{path}{query}");
+                    return axum::response::Redirect::temporary(&target).into_response();
+                }
+                return ops::proxy_container_from_referer(state, token, req).await;
+            }
+        }
+    }
+    embed::serve(path, req.headers())
 }
 
 /// Add `Cache-Control: no-cache` to HTML responses (the SPA shells and any
@@ -233,6 +274,10 @@ fn backend() -> Router<Arc<ServerState>> {
         )
         .route(
             "/proxy/{token}",
+            axum::routing::any(ops::proxy_container_root),
+        )
+        .route(
+            "/proxy/{token}/",
             axum::routing::any(ops::proxy_container_root),
         )
         .route(

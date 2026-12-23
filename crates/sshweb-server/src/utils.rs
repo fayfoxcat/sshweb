@@ -118,10 +118,51 @@ pub fn shell_quote(s: &str) -> String {
 /// Shared by the remote SFTP browse start (`session/sftp_ops.rs`) and the local
 /// start-directory resolver below, so a 「启动目录」/「家目录」 typed in the UI
 /// behaves identically wherever it is used.
+/// Returns `true` for Windows drive-letter paths like `C:`, `C:\`, `C:/foo`,
+/// or `/C:/foo`.
+pub fn is_windows_drive_path(path: &str) -> bool {
+    let p = path.trim();
+    let p = p.strip_prefix('/').unwrap_or(p);
+    let b = p.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
+/// Normalize a Windows drive path for OpenSSH SFTP (`"C:"` → `"/C:/"`,
+/// `"C:\\Users\\a"` → `"/C:/Users/a"`).
+pub fn normalize_windows_sftp_path(path: &str) -> String {
+    let replaced = path.trim().replace('\\', "/");
+    let without_lead = replaced.strip_prefix('/').unwrap_or(&replaced);
+    if without_lead.len() == 2 {
+        format!("/{without_lead}/")
+    } else {
+        format!("/{without_lead}")
+    }
+}
+
+/// Normalize a Windows drive path for `cd /d` in `cmd.exe`
+/// (`"C:"` → `"C:\\"`, `"/C:/Users"` → `"C:\\Users"`).
+pub fn normalize_windows_shell_path(path: &str) -> String {
+    let mut p = path.trim().to_string();
+    if p.starts_with('/') && is_windows_drive_path(&p) {
+        p.remove(0);
+    }
+    p = p.replace('/', "\\");
+    if p.len() == 2 && p.as_bytes()[1] == b':' {
+        p.push('\\');
+    }
+    p
+}
+
 pub fn resolve_start_dir(dir: &str, home: &str) -> String {
     let dir = dir.trim();
     if dir.is_empty() || dir == "~" {
         return home.to_string();
+    }
+    if is_windows_drive_path(dir) {
+        return normalize_windows_sftp_path(dir);
     }
     let rest = if let Some(rest) = dir.strip_prefix("~/") {
         rest

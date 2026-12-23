@@ -758,7 +758,7 @@ const zh = {
   "monitor.svcStop": "停止",
   "monitor.svcRestart": "重启",
   "monitor.svcLogs": "日志",
-  "monitor.svcLogsTitle": "服务日志（journalctl）",
+  "monitor.svcLogsTitle": "服务日志",
   "monitor.svcLogsEmpty": "暂无日志输出",
   "monitor.svcActionDone": "服务 {unit} 已执行{action}",
   "monitor.netIfaces": "网卡流量统计",

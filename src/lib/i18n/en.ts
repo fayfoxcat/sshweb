@@ -769,7 +769,7 @@ const en = {
   "monitor.svcStop": "Stop",
   "monitor.svcRestart": "Restart",
   "monitor.svcLogs": "Logs",
-  "monitor.svcLogsTitle": "Service Logs (journalctl)",
+  "monitor.svcLogsTitle": "Service Logs",
   "monitor.svcLogsEmpty": "No log output",
   "monitor.svcActionDone": "Service {unit} {action}ed",
   "monitor.netIfaces": "Network Interfaces",

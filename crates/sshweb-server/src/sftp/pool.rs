@@ -307,7 +307,10 @@ pub async fn open_sftp_probe(
     // single round-trip for both instead of two serial ones (matters on
     // high-latency remote hosts). The flush interval is a throughput knob, not
     // a latency one — see [`SFTP_FLUSH_INTERVAL`].
-    let (probe_res, sftp_res) = tokio::join!(probe_dir_user(&handle), async {
+    let target_key = server.target_key();
+    let is_windows =
+        ssh::detect_remote_os_cached(&target_key, &handle).await == ssh::RemoteOs::Windows;
+    let (probe_res, sftp_res) = tokio::join!(probe_dir_user(&handle, is_windows), async {
         let channel = handle.channel_open_session().await.map_err(|e| {
             SftpConnectError::Connect(anyhow::anyhow!("open SFTP channel failed: {e}"))
         })?;
@@ -358,13 +361,22 @@ pub async fn open_sftp_probe(
 /// the login directory and user.
 async fn probe_dir_user(
     handle: &russh::client::Handle<SshHandler>,
+    is_windows: bool,
 ) -> Result<(String, String), anyhow::Error> {
     use crate::ssh::ChannelEvent;
 
     let mut channel = handle.channel_open_session().await?;
-    channel
-        .exec(true, "pwd; printf '\\nUSER=%s\\n' \"$(id -un)\"")
-        .await?;
+    if is_windows {
+        let cmd = crate::ssh::ps_encoded_cmd(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8;Write-Output $PWD.Path;Write-Output \
+             ('USER='+$env:USERNAME)",
+        );
+        channel.exec(true, cmd).await?;
+    } else {
+        channel
+            .exec(true, "pwd; printf '\\nUSER=%s\\n' \"$(id -un)\"")
+            .await?;
+    }
     const MAX_PROBE_BYTES: usize = 64 * 1024;
     let mut output = Vec::new();
     loop {
@@ -382,7 +394,13 @@ async fn probe_dir_user(
             _ => {}
         }
     }
-    parse_probe_output(&String::from_utf8_lossy(&output))
+    let (cwd, user) = parse_probe_output(&String::from_utf8_lossy(&output))?;
+    let cwd = if is_windows && crate::utils::is_windows_drive_path(&cwd) {
+        crate::utils::normalize_windows_sftp_path(&cwd)
+    } else {
+        cwd
+    };
+    Ok((cwd, user))
 }
 
 /// Parse the output of the `pwd; printf '\nUSER=%s\n' "$(id -un)"` probe.

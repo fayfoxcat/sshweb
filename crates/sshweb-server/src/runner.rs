@@ -193,7 +193,14 @@ pub async fn ssh_task(
     } else {
         match cwd.as_deref() {
             Some(cwd) if cwd != "~" && cwd != "~/" && !cwd.is_empty() => {
-                let cmd = if let Some(rest) = cwd.strip_prefix("~/") {
+                let is_windows = crate::utils::is_windows_drive_path(cwd)
+                    || ssh::detect_remote_os_cached(&server.target_key(), &handle).await
+                        == ssh::RemoteOs::Windows;
+                let cmd = if is_windows {
+                    let win_cwd = crate::utils::normalize_windows_shell_path(cwd);
+                    let escaped = win_cwd.replace('"', "");
+                    format!("cmd.exe /K \"cd /d \\\"{escaped}\\\"\"")
+                } else if let Some(rest) = cwd.strip_prefix("~/") {
                     format!(
                         "cd ~/'{}' && exec \"${{SHELL:-/bin/sh}}\" -l",
                         crate::utils::shell_quote(rest)

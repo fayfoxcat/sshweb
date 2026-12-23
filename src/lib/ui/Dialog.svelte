@@ -177,7 +177,7 @@
         aria-label={t($lang, "common.close")}
         tabindex="-1"
         onclick={onClose}
-        transition:fade={{ duration: 150 }}>&#8203;</button
+        in:fade={{ duration: 150 }}>&#8203;</button
       >
       <div
         bind:this={panelEl}
@@ -188,7 +188,7 @@
         aria-labelledby={labelledBy || undefined}
         tabindex="-1"
         onkeydown={onPanelKeydown}
-        transition:scale={{ start: 0.95, duration: 150 }}
+        in:scale={{ start: 0.95, duration: 150 }}
       >
         {@render children?.()}
       </div>

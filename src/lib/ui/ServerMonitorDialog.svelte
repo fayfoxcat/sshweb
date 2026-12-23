@@ -1171,7 +1171,7 @@
                         </div>
                         <button
                           type="button"
-                          class="btn-secondary-sm shrink-0 whitespace-nowrap"
+                          class="btn-secondary-sm shrink-0 whitespace-nowrap !px-2 !py-0.5 text-[10px]"
                           onclick={() => void openDiskDetail(d)}
                         >
                           {t($lang, "monitor.diskDetailBtn")}
