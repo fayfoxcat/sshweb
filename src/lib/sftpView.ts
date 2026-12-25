@@ -1,5 +1,5 @@
 import { SFTP_VIEW_STORAGE_KEY } from "$lib/constants";
-import { storageGet, storageSet } from "$lib/storage";
+import { storageGet, storageRemove, storageSet } from "$lib/storage";
 
 /** File-manager view (browsed shell + path), persisted so a refresh returns to
  *  the same directory. */
@@ -22,4 +22,9 @@ export function readSftpView(): SftpView | null {
 /** Persist the file-manager view (called on every navigation). */
 export function writeSftpView(path: string, viewShellId: number): void {
   storageSet(SFTP_VIEW_STORAGE_KEY, { path, viewShellId });
+}
+
+/** Clear the persisted file-manager view (e.g. when a server's startupDir changes). */
+export function clearSftpView(): void {
+  storageRemove(SFTP_VIEW_STORAGE_KEY);
 }

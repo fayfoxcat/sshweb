@@ -801,7 +801,11 @@
   }
 
   function openSavedServerSftp(serverId: string) {
-    fileManager?.prepareBrowse();
+    const server = $servers.servers.find((s) => s.id === serverId);
+    const targetKey = server ? serverTargetKey(toWsServerConfig(server)) : null;
+    // Pin the target key so opening a closed file panel does not let
+    // follow-active steal the pending SFTP open (已知坑 129).
+    fileManager?.prepareBrowse(targetKey);
     connectSavedServer(serverId);
     openPanel = "files";
   }
@@ -809,13 +813,13 @@
   function openLocalSftp() {
     const local = shells.find(([sid]) => !shellServers[sid]);
     if (local) {
-      rt.setPendingOpen({ fromSid: local[0], server: null });
+      rt.setPendingOpen({ fromSid: local[0], server: null, fromList: true });
       rt.send({ sftpOpen: local[0] });
     } else {
       rt.setPendingLocalSftp(true);
       createShell(localTabBase(), null);
     }
-    fileManager?.prepareBrowse();
+    fileManager?.prepareBrowse("local");
     openPanel = "files";
   }
 

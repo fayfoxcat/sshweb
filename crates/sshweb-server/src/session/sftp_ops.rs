@@ -257,15 +257,19 @@ impl Session {
                     // prompt was parsed yet. Prompts abbreviate the home dir to
                     // `~`/`~/…`, so the chosen path is resolved to an absolute
                     // one against the probed home before announcing it.
+                    let latest_startup = self
+                        .config()
+                        .unique_server_startup_dir_for(&server.target_key())
+                        .unwrap_or_else(|| server.startup_dir.clone());
                     let base = shell_cwd
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| {
-                            if server.startup_dir.trim().is_empty() {
+                            if latest_startup.trim().is_empty() {
                                 home.clone()
                             } else {
-                                server.startup_dir.clone()
+                                latest_startup
                             }
                         });
                     let dir = resolve_start_dir(&base, &home);

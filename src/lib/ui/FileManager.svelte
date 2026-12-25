@@ -41,7 +41,8 @@
   } from "$lib/file/download";
   import { copyText } from "$lib/clipboard";
   import { MAX_FILE_ROWS, TOOLTIP_DELAY_MS } from "$lib/constants";
-  import { writeSftpView } from "$lib/sftpView";
+  import { servers, serverTargetKey } from "$lib/connections";
+  import { clearSftpView, writeSftpView } from "$lib/sftpView";
   import { sidebarResize } from "./dragResize";
   import { draggable, droppable } from "./dnd";
   import { enterEscape } from "./shortcuts";
@@ -163,6 +164,12 @@
   let viewShellId = $state<number | null>(null);
   let views = new Map<string, { sid: number; path: string }>();
   let currentKey = $state<string | null>(null);
+  let knownStartupDirs = new Map<string, string>();
+  let startupDirsInitialized = false;
+  /** Keys whose configured startupDir / local home changed in this page: the
+   *  next `browseShell` for them must jump to the server-reported initial path
+   *  instead of reusing a cached directory. */
+  let staleStartKeys = new Set<string>();
   let activeKey = $derived(
     shellId != null ? (shellServerKeys[shellId] ?? null) : null,
   );
@@ -288,6 +295,30 @@
     searchQuery = "";
   }
 
+  $effect(() => {
+    const next = new Map<string, string>();
+    next.set("local", ($servers.local.home ?? "").trim());
+    for (const s of $servers.servers) {
+      const k = serverTargetKey(s);
+      const dir = (s.startupDir ?? "").trim();
+      if (!next.has(k) || dir) next.set(k, dir);
+    }
+    if (startupDirsInitialized) {
+      for (const [k, dir] of next) {
+        const prev = knownStartupDirs.get(k);
+        if (prev !== undefined && prev !== dir) {
+          views.delete(k);
+          staleStartKeys.add(k);
+          if (currentKey === k) {
+            clearSftpView();
+          }
+        }
+      }
+    }
+    knownStartupDirs = next;
+    startupDirsInitialized = true;
+  });
+
   export function browseShell(
     sid: number,
     initialPath: string,
@@ -297,7 +328,9 @@
     if (!explicit && key !== activeKey) {
       return;
     }
-    if (currentKey === key) {
+    const forceInitial = explicit || staleStartKeys.has(key);
+    staleStartKeys.delete(key);
+    if (currentKey === key && !forceInitial) {
       const changed = viewShellId !== sid;
       viewShellId = sid;
       if (changed) {
@@ -305,6 +338,13 @@
         listTruncated = false;
       }
       refresh();
+      return;
+    }
+    if (forceInitial) {
+      const target = initialPath || "/";
+      saveView();
+      views.set(key, { sid, path: target });
+      applyBrowse(key, sid, target);
       return;
     }
     const saved = views.get(key);

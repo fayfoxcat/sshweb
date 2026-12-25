@@ -570,6 +570,26 @@ impl ConfigStore {
             .unwrap_or_default()
     }
 
+    /// Return the saved `startup_dir` for `target` (`user@host:port`) when the
+    /// unlocked server list contains **exactly one** entry matching that
+    /// target. Returns `None` when locked, absent, or ambiguous (multiple
+    /// saved rows sharing the same `user@host:port` with potentially different
+    /// startup dirs).
+    pub fn unique_server_startup_dir_for(&self, target: &str) -> Option<String> {
+        let guard = self.unlocked.read();
+        let state = guard.as_ref()?;
+        let mut matches = state
+            .settings
+            .servers
+            .iter()
+            .filter(|s| s.config.target_key() == target);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first.config.startup_dir.clone())
+    }
+
     /// Replace settings and persist them for an authenticated request.
     ///
     /// This is a **partial** merge, not a whole-struct replace: the browser's

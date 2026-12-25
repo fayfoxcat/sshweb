@@ -73,12 +73,12 @@
   }: Props = $props();
 
   type MonitorTab =
-    "overview" | "processes" | "containers" | "services" | "connections";
+    "overview" | "services" | "processes" | "containers" | "connections";
   const MONITOR_TABS: readonly MonitorTab[] = [
     "overview",
+    "services",
     "processes",
     "containers",
-    "services",
     "connections",
   ];
   let activeTab = $state<MonitorTab>("overview");
@@ -190,17 +190,29 @@
   let portPicker = $state<{
     name: string;
     ports: number[];
+    host?: string | null;
   } | null>(null);
 
   // ---- Disk SMART detail modal -------------------------------------------
   let diskDetailTarget = $state<DiskDetail | null>(null);
   let diskDetailData = $state<DiskSmartDetail | null>(null);
+  let selectedDiskIdx = $state(0);
   let diskDetailLoading = $state(false);
   let diskDetailError = $state("");
+
+  let activeDiskView = $derived.by(() => {
+    if (!diskDetailData) return null;
+    const list = diskDetailData.disks;
+    if (list && list.length > 0) {
+      return list[selectedDiskIdx] ?? list[0];
+    }
+    return diskDetailData;
+  });
 
   async function openDiskDetail(d: DiskDetail) {
     diskDetailTarget = d;
     diskDetailData = null;
+    selectedDiskIdx = 0;
     diskDetailError = "";
     diskDetailLoading = true;
     try {
@@ -220,6 +232,7 @@
   function closeDiskDetail() {
     diskDetailTarget = null;
     diskDetailData = null;
+    selectedDiskIdx = 0;
     diskDetailError = "";
     diskDetailLoading = false;
   }
@@ -242,14 +255,19 @@
     return "border-zinc-700 bg-zinc-800 text-zinc-300";
   }
 
-  async function openContainerPort(c: ContainerDetail, port: number) {
+  async function openProxyPort(
+    label: string,
+    port: number,
+    host?: string | null,
+  ) {
     portPicker = null;
     try {
       const res = await createContainerProxy({
         session: sessionName,
         sid: activeId >= 0 ? activeId : null,
+        host: host || undefined,
         port,
-        label: c.name || c.id,
+        label,
       });
       window.open(withBase(res.url), "_blank", "noopener");
     } catch (err) {
@@ -257,17 +275,43 @@
     }
   }
 
-  function handleVisitContainer(c: ContainerDetail) {
-    const ports = parsePublishedPorts(c.ports);
+  function handleVisitPorts(
+    label: string,
+    ports: number[],
+    host?: string | null,
+  ) {
     if (ports.length === 0) {
       makeToast({ kind: "info", message: t($lang, "monitor.ctrNoPorts") });
       return;
     }
     if (ports.length === 1) {
-      void openContainerPort(c, ports[0]);
+      void openProxyPort(label, ports[0], host);
       return;
     }
-    portPicker = { name: c.name || c.id, ports };
+    portPicker = { name: label, ports, host };
+  }
+
+  function containerVisitTarget(c: ContainerDetail): {
+    ports: number[];
+    host: string | null;
+  } {
+    const pub = parsePublishedPorts(c.ports);
+    if (pub.length > 0) return { ports: pub, host: null };
+    const listen = c.listenPorts ?? [];
+    return { ports: listen, host: c.proxyHost ?? null };
+  }
+
+  function containerPortsDisplay(c: ContainerDetail): string {
+    if (c.ports) return c.ports;
+    const listen = c.listenPorts ?? [];
+    if (listen.length === 0) return "";
+    const prefix = c.proxyHost ? `${c.proxyHost}:` : "host:";
+    return listen.map((p) => `${prefix}${p}`).join(", ");
+  }
+
+  function handleVisitContainer(c: ContainerDetail) {
+    const { ports, host } = containerVisitTarget(c);
+    handleVisitPorts(c.name || c.id, ports, host);
   }
 
   // ---- Systemd services & journal logs -----------------------------------
@@ -382,7 +426,8 @@
       return (
         s.unit.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
-        s.sub.toLowerCase().includes(q)
+        s.sub.toLowerCase().includes(q) ||
+        (s.ports ?? []).some((p) => String(p).includes(q))
       );
     });
   });
@@ -486,15 +531,24 @@
   });
 
   function handleBodyScroll(e: Event) {
-    if (activeTab !== "connections") return;
     const el = e.currentTarget as HTMLElement;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    if (!nearBottom) return;
     if (
-      connVisibleCount < filteredConnections.length &&
-      el.scrollHeight - el.scrollTop - el.clientHeight < 120
+      activeTab === "connections" &&
+      connVisibleCount < filteredConnections.length
     ) {
       connVisibleCount = Math.min(
         filteredConnections.length,
         connVisibleCount + CONN_PAGE_SIZE,
+      );
+    } else if (
+      activeTab === "processes" &&
+      procVisibleCount < filteredProcesses.length
+    ) {
+      procVisibleCount = Math.min(
+        filteredProcesses.length,
+        procVisibleCount + PROC_PAGE_SIZE,
       );
     }
   }
@@ -656,6 +710,9 @@
 
   onDestroy(stopAuto);
 
+  const PROC_PAGE_SIZE = 60;
+  let procVisibleCount = $state(PROC_PAGE_SIZE);
+
   let filteredProcesses = $derived.by(() => {
     const list = detail?.processes ?? [];
     const q = procFilter.trim().toLowerCase();
@@ -664,13 +721,22 @@
           (p) =>
             String(p.pid).includes(q) ||
             p.user.toLowerCase().includes(q) ||
-            p.command.toLowerCase().includes(q),
+            p.command.toLowerCase().includes(q) ||
+            (p.ports ?? []).some((pt) => String(pt).includes(q)),
         )
       : [...list];
     filtered.sort((a, b) =>
       procSort === "cpu" ? b.cpu - a.cpu : b.mem - a.mem,
     );
     return filtered;
+  });
+
+  let visibleProcesses = $derived(filteredProcesses.slice(0, procVisibleCount));
+
+  $effect(() => {
+    void procFilter;
+    void procSort;
+    procVisibleCount = PROC_PAGE_SIZE;
   });
 
   let containerCounts = $derived.by(() => {
@@ -697,7 +763,9 @@
         c.name.toLowerCase().includes(q) ||
         c.image.toLowerCase().includes(q) ||
         c.id.toLowerCase().includes(q) ||
-        c.ports.toLowerCase().includes(q)
+        c.ports.toLowerCase().includes(q) ||
+        (c.proxyHost ?? "").toLowerCase().includes(q) ||
+        (c.listenPorts ?? []).some((p) => String(p).includes(q))
       );
     });
     filtered.sort((a, b) => {
@@ -851,7 +919,7 @@
     <!-- Tabs -->
     <div class="border-b border-zinc-800 bg-zinc-950/60 px-4 py-2">
       <div class="tab-strip inline-flex">
-        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "containers", label: t($lang, "monitor.tabContainers") }, { id: "services", label: t($lang, "monitor.tabServices") }, { id: "connections", label: t($lang, "monitor.tabConnections") }] as tab}
+        {#each [{ id: "overview", label: t($lang, "monitor.tabOverview") }, { id: "services", label: t($lang, "monitor.tabServices") }, { id: "processes", label: t($lang, "monitor.tabProcesses") }, { id: "containers", label: t($lang, "monitor.tabContainers") }, { id: "connections", label: t($lang, "monitor.tabConnections") }] as tab}
           <button
             type="button"
             class="tab-btn {activeTab === tab.id ? 'tab-btn-active' : ''}"
@@ -1297,12 +1365,19 @@
                       <th class="px-2.5 py-2 text-center font-medium">MEM%</th>
                       <th class="px-2.5 py-2 text-center font-medium">RSS</th>
                       <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.colPorts")}
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
                         COMMAND
+                      </th>
+                      <th class="px-2.5 py-2 text-center font-medium">
+                        {t($lang, "monitor.colActions")}
                       </th>
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-zinc-800/60">
-                    {#each filteredProcesses as p (p.pid)}
+                    {#each visibleProcesses as p (p.pid)}
+                      {@const pPorts = p.ports ?? []}
                       <tr class="hover:bg-zinc-800/40">
                         <td
                           class="cursor-pointer px-2.5 py-1.5 text-center text-zinc-400 hover:text-indigo-300"
@@ -1336,17 +1411,69 @@
                           {fmtKb(p.rssKb)}
                         </td>
                         <td
-                          class="max-w-[360px] cursor-pointer select-text truncate px-2.5 py-1.5 text-zinc-200 hover:text-indigo-300"
+                          class="max-w-[120px] truncate px-2.5 py-1.5 text-center text-[11px] text-sky-300"
+                          title={pPorts.length > 0
+                            ? pPorts.join(", ")
+                            : undefined}
+                        >
+                          {#if pPorts.length > 0}
+                            {pPorts.map((pt) => `:${pt}`).join(", ")}
+                          {:else}
+                            <span class="text-zinc-600">-</span>
+                          {/if}
+                        </td>
+                        <td
+                          class="max-w-[320px] cursor-pointer select-text truncate px-2.5 py-1.5 text-zinc-200 hover:text-indigo-300"
                           title={p.command}
                           onclick={() => void copyCell(p.command)}
                         >
                           {p.command}
+                        </td>
+                        <td class="whitespace-nowrap px-2.5 py-1.5 text-center">
+                          <button
+                            type="button"
+                            disabled={pPorts.length === 0}
+                            class="icon-btn !h-6 !w-6 text-indigo-400 hover:!bg-indigo-950/60 hover:text-indigo-300 disabled:opacity-25"
+                            title={pPorts.length === 0
+                              ? t($lang, "monitor.ctrNoPorts")
+                              : t($lang, "monitor.ctrVisit")}
+                            onclick={() =>
+                              handleVisitPorts(
+                                p.command.split(/\s+/)[0] || `PID ${p.pid}`,
+                                pPorts,
+                              )}
+                          >
+                            <ExternalLinkIcon size="12" />
+                          </button>
                         </td>
                       </tr>
                     {/each}
                   </tbody>
                 </table>
               </div>
+              {#if visibleProcesses.length < filteredProcesses.length}
+                <div
+                  class="mt-2.5 flex items-center justify-between text-[11px] text-zinc-500"
+                >
+                  <span>
+                    {t($lang, "monitor.procShowing", {
+                      shown: visibleProcesses.length,
+                      total: filteredProcesses.length,
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    class="btn-secondary-sm"
+                    onclick={() =>
+                      (procVisibleCount = Math.min(
+                        filteredProcesses.length,
+                        procVisibleCount + PROC_PAGE_SIZE,
+                      ))}
+                  >
+                    {t($lang, "monitor.connLoadMore")}
+                  </button>
+                </div>
+              {/if}
             {/if}
           {:else if activeTab === "containers"}
             <!-- Containers tab -->
@@ -1556,7 +1683,8 @@
                           {@const badge = containerStateBadge(c.state)}
                           {@const isRunning = c.state === "running"}
                           {@const busy = !!busyContainerIds[c.id]}
-                          {@const pubPorts = parsePublishedPorts(c.ports)}
+                          {@const visitInfo = containerVisitTarget(c)}
+                          {@const portsText = containerPortsDisplay(c)}
                           <tr
                             class="hover:bg-zinc-800/40"
                             ondblclick={() => {
@@ -1567,27 +1695,30 @@
                           >
                             <td class="px-2.5 py-2">
                               <div class="flex items-center gap-1.5">
-                                <span
-                                  class="cursor-pointer select-text truncate font-medium text-zinc-100 hover:text-indigo-300"
+                                <button
+                                  type="button"
+                                  class="cursor-pointer select-text truncate text-left font-medium text-zinc-100 hover:text-indigo-300"
                                   title={c.name}
                                   onclick={() => void copyCell(c.name)}
                                 >
                                   {c.name}
-                                </span>
-                                <span
+                                </button>
+                                <button
+                                  type="button"
                                   class="shrink-0 cursor-pointer rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-400 hover:text-indigo-300"
                                   onclick={() => void copyCell(c.id)}
                                 >
                                   {c.id}
-                                </span>
+                                </button>
                               </div>
-                              <div
-                                class="mt-0.5 cursor-pointer select-text truncate font-mono text-[11px] text-zinc-500 hover:text-indigo-300"
+                              <button
+                                type="button"
+                                class="mt-0.5 block max-w-full cursor-pointer select-text truncate text-left font-mono text-[11px] text-zinc-500 hover:text-indigo-300"
                                 title={c.image}
                                 onclick={() => void copyCell(c.image)}
                               >
                                 {c.image}
-                              </div>
+                              </button>
                             </td>
                             <td class="px-2.5 py-2 text-center">
                               <span
@@ -1655,13 +1786,14 @@
                             <td
                               class="px-2.5 py-2 text-center font-mono text-[11px] text-zinc-400"
                             >
-                              <div
-                                class="cursor-pointer select-text truncate hover:text-indigo-300"
-                                title={c.ports || undefined}
-                                onclick={() => void copyCell(c.ports)}
+                              <button
+                                type="button"
+                                class="block w-full cursor-pointer select-text truncate text-center hover:text-indigo-300"
+                                title={portsText || undefined}
+                                onclick={() => void copyCell(portsText)}
                               >
-                                {c.ports || "-"}
-                              </div>
+                                {portsText || "-"}
+                              </button>
                             </td>
                             <td class="whitespace-nowrap px-2.5 py-2">
                               <div
@@ -1742,11 +1874,11 @@
                                   type="button"
                                   disabled={!isRunning ||
                                     busy ||
-                                    pubPorts.length === 0}
+                                    visitInfo.ports.length === 0}
                                   class="icon-btn !h-6 !w-6 text-indigo-400 hover:!bg-indigo-950/60 hover:text-indigo-300 disabled:opacity-30"
                                   title={!isRunning
                                     ? t($lang, "monitor.ctrNeedRunning")
-                                    : pubPorts.length === 0
+                                    : visitInfo.ports.length === 0
                                       ? t($lang, "monitor.ctrNoPorts")
                                       : t($lang, "monitor.ctrVisit")}
                                   onclick={() => handleVisitContainer(c)}
@@ -1828,6 +1960,9 @@
                       <th class="px-2.5 py-2 text-center font-medium"
                         >{t($lang, "monitor.svcColState")}</th
                       >
+                      <th class="px-2.5 py-2 text-center font-medium"
+                        >{t($lang, "monitor.colPorts")}</th
+                      >
                       <th class="px-2.5 py-2 font-medium"
                         >{t($lang, "monitor.svcColDesc")}</th
                       >
@@ -1839,9 +1974,10 @@
                   <tbody class="divide-y divide-zinc-800/60">
                     {#each filteredServices as svc (svc.unit)}
                       {@const busy = !!busyServiceUnits[svc.unit]}
+                      {@const svcPorts = svc.ports ?? []}
                       <tr class="hover:bg-zinc-800/40">
                         <td
-                          class="max-w-[240px] truncate px-2.5 py-1.5 font-mono text-zinc-200"
+                          class="max-w-[220px] truncate px-2.5 py-1.5 font-mono text-zinc-200"
                           title={svc.unit}
                         >
                           {svc.unit}
@@ -1856,13 +1992,36 @@
                           </span>
                         </td>
                         <td
-                          class="max-w-[340px] truncate px-2.5 py-1.5 text-[11px] text-zinc-400"
+                          class="max-w-[120px] truncate px-2.5 py-1.5 text-center font-mono text-[11px] text-sky-300"
+                          title={svcPorts.length > 0
+                            ? svcPorts.join(", ")
+                            : undefined}
+                        >
+                          {#if svcPorts.length > 0}
+                            {svcPorts.map((pt) => `:${pt}`).join(", ")}
+                          {:else}
+                            <span class="text-zinc-600">-</span>
+                          {/if}
+                        </td>
+                        <td
+                          class="max-w-[280px] truncate px-2.5 py-1.5 text-[11px] text-zinc-400"
                           title={svc.description}
                         >
                           {svc.description || "-"}
                         </td>
                         <td class="px-2.5 py-1.5">
                           <div class="flex items-center justify-end gap-1">
+                            {#if svcPorts.length > 0}
+                              <button
+                                type="button"
+                                class="icon-btn-sm text-indigo-400 hover:text-indigo-300"
+                                title={t($lang, "monitor.ctrVisit")}
+                                onclick={() =>
+                                  handleVisitPorts(svc.unit, svcPorts)}
+                              >
+                                <ExternalLinkIcon size="12" />
+                              </button>
+                            {/if}
                             {#if svc.active !== "active"}
                               <button
                                 type="button"
@@ -2126,7 +2285,7 @@
   open={diskDetailTarget !== null}
   onClose={closeDiskDetail}
   z={80}
-  panelClass="w-full max-w-md px-4"
+  panelClass="w-full max-w-2xl px-4"
 >
   {#if diskDetailTarget}
     <div
@@ -2167,23 +2326,44 @@
         >
           {diskDetailError}
         </p>
-      {:else if diskDetailData}
-        <div class="grid grid-cols-2 gap-2.5">
+      {:else if diskDetailData && activeDiskView}
+        {#if (diskDetailData.disks?.length ?? 0) > 1}
+          <div class="mb-2.5 flex flex-wrap gap-1.5">
+            {#each diskDetailData.disks ?? [] as item, idx (`${item.device}-${idx}`)}
+              <button
+                type="button"
+                class="flex items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition-colors {selectedDiskIdx ===
+                idx
+                  ? 'border-indigo-500/70 bg-indigo-950/60 text-indigo-200'
+                  : 'border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'}"
+                onclick={() => (selectedDiskIdx = idx)}
+              >
+                <span>{item.device.replace(/^\/dev\//, "")}</span>
+                {#if item.temperature !== null}
+                  <span class={tempTextColor(item.temperature)}>
+                    {item.temperature}°C
+                  </span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
             <p class="text-[11px] text-zinc-500">
               {t($lang, "monitor.diskHealth")}
             </p>
             <p class="mt-1">
-              {#if diskDetailData.health}
+              {#if activeDiskView.health}
                 <span
                   class="inline-flex rounded border px-1.5 py-0.5 font-mono text-[11px] {healthBadgeCls(
-                    diskDetailData.health,
+                    activeDiskView.health,
                   )}"
                 >
-                  {diskDetailData.health}
+                  {activeDiskView.health}
                 </span>
               {:else}
-                <span class="font-mono text-zinc-400">-</span>
+                <span class="font-mono text-zinc-500">-</span>
               {/if}
             </p>
           </div>
@@ -2192,10 +2372,25 @@
               {t($lang, "monitor.diskTemp")}
             </p>
             <p
-              class="mt-1 font-mono {tempTextColor(diskDetailData.temperature)}"
+              class="mt-1 font-mono {tempTextColor(activeDiskView.temperature)}"
             >
-              {diskDetailData.temperature !== null
-                ? `${diskDetailData.temperature}°C`
+              {activeDiskView.temperature !== null
+                ? `${activeDiskView.temperature}°C`
+                : "-"}
+            </p>
+          </div>
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskBusy")}
+            </p>
+            <p
+              class="mt-1 font-mono tabular-nums {pctTextColor(
+                activeDiskView.busyPercent ?? null,
+              )}"
+            >
+              {activeDiskView.busyPercent !== undefined &&
+              activeDiskView.busyPercent !== null
+                ? `${activeDiskView.busyPercent}%`
                 : "-"}
             </p>
           </div>
@@ -2203,11 +2398,17 @@
             <p class="text-[11px] text-zinc-500">
               {t($lang, "monitor.diskPowerOnHours")}
             </p>
-            <p class="mt-1 font-mono text-zinc-200">
-              {diskDetailData.powerOnHours !== null
+            <p
+              class="mt-1 truncate font-mono text-zinc-200"
+              title={activeDiskView.powerOnHours !== null
                 ? t($lang, "monitor.diskHoursUnit", {
-                    h: diskDetailData.powerOnHours,
-                    d: Math.floor(diskDetailData.powerOnHours / 24),
+                    h: activeDiskView.powerOnHours,
+                  })
+                : undefined}
+            >
+              {activeDiskView.powerOnHours !== null
+                ? t($lang, "monitor.diskHoursUnit", {
+                    h: activeDiskView.powerOnHours,
                   })
                 : "-"}
             </p>
@@ -2217,47 +2418,53 @@
               {t($lang, "monitor.diskPowerCycles")}
             </p>
             <p class="mt-1 font-mono text-zinc-200">
-              {diskDetailData.powerCycles !== null
+              {activeDiskView.powerCycles !== null
                 ? t($lang, "monitor.diskCyclesUnit", {
-                    n: diskDetailData.powerCycles,
+                    n: activeDiskView.powerCycles,
                   })
                 : "-"}
             </p>
           </div>
-          {#if diskDetailData.percentageUsed !== undefined && diskDetailData.percentageUsed !== null}
-            <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
-              <p class="text-[11px] text-zinc-500">
-                {t($lang, "monitor.diskPercentUsed")}
-              </p>
-              <p class="mt-1 font-mono text-zinc-200">
-                {diskDetailData.percentageUsed}%
-              </p>
-            </div>
-          {/if}
-          {#if diskDetailData.availableSpare !== undefined && diskDetailData.availableSpare !== null}
-            <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
-              <p class="text-[11px] text-zinc-500">
-                {t($lang, "monitor.diskAvailSpare")}
-              </p>
-              <p class="mt-1 font-mono text-zinc-200">
-                {diskDetailData.availableSpare}%
-              </p>
-            </div>
-          {/if}
-          {#if diskDetailData.mediaErrors !== undefined && diskDetailData.mediaErrors !== null}
-            <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
-              <p class="text-[11px] text-zinc-500">
-                {t($lang, "monitor.diskMediaErrors")}
-              </p>
-              <p
-                class="mt-1 font-mono {diskDetailData.mediaErrors > 0
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskPercentUsed")}
+            </p>
+            <p class="mt-1 font-mono text-zinc-200">
+              {activeDiskView.percentageUsed !== undefined &&
+              activeDiskView.percentageUsed !== null
+                ? `${activeDiskView.percentageUsed}%`
+                : "-"}
+            </p>
+          </div>
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskAvailSpare")}
+            </p>
+            <p class="mt-1 font-mono text-zinc-200">
+              {activeDiskView.availableSpare !== undefined &&
+              activeDiskView.availableSpare !== null
+                ? `${activeDiskView.availableSpare}%`
+                : "-"}
+            </p>
+          </div>
+          <div class="rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+            <p class="text-[11px] text-zinc-500">
+              {t($lang, "monitor.diskMediaErrors")}
+            </p>
+            <p
+              class="mt-1 font-mono {activeDiskView.mediaErrors !== undefined &&
+              activeDiskView.mediaErrors !== null
+                ? activeDiskView.mediaErrors > 0
                   ? 'text-red-400'
-                  : 'text-emerald-300'}"
-              >
-                {diskDetailData.mediaErrors}
-              </p>
-            </div>
-          {/if}
+                  : 'text-emerald-300'
+                : 'text-zinc-500'}"
+            >
+              {activeDiskView.mediaErrors !== undefined &&
+              activeDiskView.mediaErrors !== null
+                ? activeDiskView.mediaErrors
+                : "-"}
+            </p>
+          </div>
         </div>
 
         <div
@@ -2267,25 +2474,27 @@
             <span class="shrink-0 text-zinc-500"
               >{t($lang, "monitor.diskModel")}</span
             >
-            <span
-              class="cursor-pointer truncate font-mono text-zinc-200 hover:text-indigo-300"
-              title={diskDetailData.model || undefined}
-              onclick={() => void copyCell(diskDetailData?.model ?? "")}
+            <button
+              type="button"
+              class="cursor-pointer truncate text-right font-mono text-zinc-200 hover:text-indigo-300"
+              title={activeDiskView.model || undefined}
+              onclick={() => void copyCell(activeDiskView?.model ?? "")}
             >
-              {diskDetailData.model || "-"}
-            </span>
+              {activeDiskView.model || "-"}
+            </button>
           </div>
           <div class="flex items-center justify-between gap-3 px-3 py-2">
             <span class="shrink-0 text-zinc-500"
               >{t($lang, "monitor.diskSerial")}</span
             >
-            <span
-              class="cursor-pointer truncate font-mono text-zinc-200 hover:text-indigo-300"
-              title={diskDetailData.serial || undefined}
-              onclick={() => void copyCell(diskDetailData?.serial ?? "")}
+            <button
+              type="button"
+              class="cursor-pointer truncate text-right font-mono text-zinc-200 hover:text-indigo-300"
+              title={activeDiskView.serial || undefined}
+              onclick={() => void copyCell(activeDiskView?.serial ?? "")}
             >
-              {diskDetailData.serial || "-"}
-            </span>
+              {activeDiskView.serial || "-"}
+            </button>
           </div>
           <div class="flex items-center justify-between gap-3 px-3 py-2">
             <span class="shrink-0 text-zinc-500"
@@ -2293,9 +2502,9 @@
             >
             <span
               class="truncate font-mono text-zinc-300"
-              title={diskDetailData.device || undefined}
+              title={activeDiskView.device || undefined}
             >
-              {diskDetailData.device || "-"}
+              {activeDiskView.device || "-"}
             </span>
           </div>
           <div class="flex items-center justify-between gap-3 px-3 py-2">
@@ -2314,16 +2523,16 @@
               >{t($lang, "monitor.diskSize")}</span
             >
             <span class="truncate font-mono text-zinc-300">
-              {diskDetailData.size || fmtKb(diskDetailTarget.sizeKb)}
+              {activeDiskView.size || fmtKb(diskDetailTarget.sizeKb)}
             </span>
           </div>
         </div>
 
-        {#if diskDetailData.note}
+        {#if activeDiskView.note || (selectedDiskIdx === 0 && diskDetailData.note)}
           <p
             class="mt-2.5 rounded border border-amber-900/50 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200/90"
           >
-            {diskDetailData.note}
+            {activeDiskView.note || diskDetailData.note}
           </p>
         {/if}
       {/if}
@@ -2427,17 +2636,9 @@
             class="btn-secondary-sm font-mono"
             onclick={() => {
               const name = portPicker?.name ?? "";
+              const host = portPicker?.host ?? null;
               portPicker = null;
-              void createContainerProxy({
-                session: sessionName,
-                sid: activeId >= 0 ? activeId : null,
-                port,
-                label: name,
-              })
-                .then((res) =>
-                  window.open(withBase(res.url), "_blank", "noopener"),
-                )
-                .catch(toastError);
+              void openProxyPort(name, port, host);
             }}
           >
             :{port}

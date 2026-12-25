@@ -23,7 +23,7 @@
   import { TERMINAL_ENCODINGS } from "$lib/encoding";
   import { hostKeyPrompt, hostKeyPromptFrom } from "$lib/hostkey";
   import { lang, t, type MessageKey } from "$lib/i18n";
-  import { createKey, installKey, keys } from "$lib/keys";
+  import { installKey, keys } from "$lib/keys";
   import { makeToast, toastError } from "$lib/toast";
   import { copyText } from "$lib/clipboard";
   import OverlayMenu from "./OverlayMenu.svelte";
@@ -57,25 +57,6 @@
     max?: number;
     select?: "auth" | "encoding" | "proxyKind";
   };
-
-  const BASIC_FIELDS: FieldSpec[] = [
-    {
-      key: "name",
-      labelKey: "servers.labelName",
-      placeholderKey: "servers.phName",
-    },
-    { key: "host", labelKey: "servers.labelHost", placeholder: "192.168.1.10" },
-    {
-      key: "port",
-      labelKey: "servers.labelPort",
-      type: "number",
-      min: 1,
-      max: 65535,
-    },
-    { key: "username", labelKey: "servers.labelUser", placeholder: "root" },
-    { select: "auth", labelKey: "servers.authMethod" },
-    { select: "encoding", labelKey: "servers.labelEncoding" },
-  ];
 
   const PROXY_FIELDS: FieldSpec[] = [
     { select: "proxyKind", labelKey: "servers.proxyType" },
@@ -167,7 +148,6 @@
 
   let form = $state<ServerForm & Record<string, any>>(blankForm());
   let macMenuOpen = $state(false);
-  let keyNameOpen = $state(false);
   let installPwdOpen = $state(false);
   let testing = $state(false);
   let formSystem = $state<WsSystemInfo | null>(null);
@@ -315,25 +295,6 @@
         ? t($lang, "servers.keyCopyOk")
         : t($lang, "servers.keyCopyFail"),
     });
-  }
-
-  async function doGenerateKey(raw: string) {
-    keyNameOpen = false;
-    try {
-      const key = await createKey(raw.trim());
-      form.keyId = key.id;
-      makeToast({
-        kind: "success",
-        message: t($lang, "servers.keyGenOk", { name: key.name }),
-      });
-    } catch (err) {
-      makeToast({
-        kind: "error",
-        message: t($lang, "servers.keyGenFail", {
-          error: (err as Error).message,
-        }),
-      });
-    }
   }
 
   async function doInstall(password: string) {
@@ -510,47 +471,71 @@
           </label>
         </div>
 
-        <div class="flex items-center gap-2 pt-1 text-xs">
-          <span class="text-zinc-400">{t($lang, "servers.labelProtocol")}</span>
-          <div class="tab-strip inline-flex">
-            <button
-              type="button"
-              class="tab-btn {form.protocol !== 'telnet' &&
-              form.protocol !== 'serial'
-                ? 'tab-btn-active'
-                : ''}"
-              onclick={() => {
-                form.protocol = "ssh";
-                if (form.port === 23) form.port = DEFAULT_SSH_PORT;
-              }}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs"
+        >
+          <div class="flex items-center gap-2">
+            <span class="text-zinc-400"
+              >{t($lang, "servers.labelProtocol")}</span
             >
-              SSH
-            </button>
-            <button
-              type="button"
-              class="tab-btn {form.protocol === 'telnet'
-                ? 'tab-btn-active'
-                : ''}"
-              onclick={() => {
-                form.protocol = "telnet";
-                if (form.port === DEFAULT_SSH_PORT) form.port = 23;
-              }}
-            >
-              Telnet
-            </button>
-            <button
-              type="button"
-              class="tab-btn {form.protocol === 'serial'
-                ? 'tab-btn-active'
-                : ''}"
-              onclick={() => {
-                form.protocol = "serial";
-                if (!form.baudRate) form.baudRate = 115200;
-              }}
-            >
-              Serial
-            </button>
+            <div class="tab-strip inline-flex">
+              <button
+                type="button"
+                class="tab-btn {form.protocol !== 'telnet' &&
+                form.protocol !== 'serial'
+                  ? 'tab-btn-active'
+                  : ''}"
+                onclick={() => {
+                  form.protocol = "ssh";
+                  if (form.port === 23) form.port = DEFAULT_SSH_PORT;
+                }}
+              >
+                SSH
+              </button>
+              <button
+                type="button"
+                class="tab-btn {form.protocol === 'telnet'
+                  ? 'tab-btn-active'
+                  : ''}"
+                onclick={() => {
+                  form.protocol = "telnet";
+                  if (form.port === DEFAULT_SSH_PORT) form.port = 23;
+                }}
+              >
+                Telnet
+              </button>
+              <button
+                type="button"
+                class="tab-btn {form.protocol === 'serial'
+                  ? 'tab-btn-active'
+                  : ''}"
+                onclick={() => {
+                  form.protocol = "serial";
+                  if (!form.baudRate) form.baudRate = 115200;
+                }}
+              >
+                Serial
+              </button>
+            </div>
           </div>
+          {#if form.protocol !== "telnet" && form.protocol !== "serial" && form.authMethod !== "password"}
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="btn-secondary-sm"
+                onclick={copyPublicKey}
+                title={t($lang, "servers.copyPubkey")}
+                >{t($lang, "servers.copyPubkey")}</button
+              >
+              <button
+                type="button"
+                class="btn-secondary-sm"
+                onclick={startInstall}
+                title={t($lang, "servers.installKey")}
+                >{t($lang, "servers.installKey")}</button
+              >
+            </div>
+          {/if}
         </div>
 
         {#if form.protocol === "serial"}
@@ -639,7 +624,7 @@
             </label>
           </div>
         {:else}
-          <!-- SSH Row 1: 名称 / 主机 / 端口 / 终端编码 -->
+          <!-- SSH Row 1: 名称 / 主机 / 端口 / 启动目录 -->
           <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <label class="field">
               <span>{t($lang, "servers.labelName")}</span>
@@ -670,6 +655,18 @@
               />
             </label>
             <label class="field">
+              <span>{t($lang, "servers.startupDirLabel")}</span>
+              <input
+                class="input-base"
+                bind:value={form.startupDir}
+                placeholder={t($lang, "servers.startupDirPlaceholder")}
+              />
+            </label>
+          </div>
+
+          <!-- SSH Row 2: 终端编码 / 认证方式 / 用户名 / 密码(或密钥) -->
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <label class="field">
               <span>{t($lang, "servers.labelEncoding")}</span>
               <select class="input-base" bind:value={form.encoding}>
                 {#each TERMINAL_ENCODINGS as enc}
@@ -677,10 +674,6 @@
                 {/each}
               </select>
             </label>
-          </div>
-
-          <!-- SSH Row 2: 认证方式 / 用户名 / 密码(或密钥) / 启动目录 -->
-          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <label class="field">
               <span>{t($lang, "servers.authMethod")}</span>
               <select class="input-base" bind:value={form.authMethod}>
@@ -732,41 +725,7 @@
                 </select>
               </label>
             {/if}
-            <label class="field">
-              <span>{t($lang, "servers.startupDirLabel")}</span>
-              <input
-                class="input-base"
-                bind:value={form.startupDir}
-                placeholder={t($lang, "servers.startupDirPlaceholder")}
-              />
-            </label>
           </div>
-
-          {#if form.authMethod !== "password"}
-            <div class="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                class="btn-mini"
-                onclick={copyPublicKey}
-                title={t($lang, "servers.copyPubkey")}
-                >{t($lang, "servers.copyPubkey")}</button
-              >
-              <button
-                type="button"
-                class="btn-mini"
-                onclick={() => (keyNameOpen = true)}
-                title={t($lang, "servers.genKey")}
-                >{t($lang, "servers.genKey")}</button
-              >
-              <button
-                type="button"
-                class="btn-mini"
-                onclick={startInstall}
-                title={t($lang, "servers.installKey")}
-                >{t($lang, "servers.installKey")}</button
-              >
-            </div>
-          {/if}
         {/if}
       </div>
 
@@ -961,17 +920,6 @@
   </form>
 
   <PromptDialog
-    open={keyNameOpen}
-    title={t($lang, "servers.keyNameTitle")}
-    message={t($lang, "servers.keyNameMessage")}
-    label={t($lang, "servers.keyNameLabel")}
-    placeholder={t($lang, "servers.keyNamePh")}
-    confirmText={t($lang, "common.ok")}
-    on:confirm={(event) => doGenerateKey(event.detail)}
-    on:cancel={() => (keyNameOpen = false)}
-  />
-
-  <PromptDialog
     open={installPwdOpen}
     title={t($lang, "servers.keyInstallTitle")}
     message={t($lang, "servers.keyInstallMessage", {
@@ -988,10 +936,6 @@
 <style lang="postcss">
   .btn-test {
     @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-emerald-700/60 bg-emerald-950/50 px-3.5 py-1.5 text-sm font-medium text-emerald-200 transition-colors hover:bg-emerald-900/60 disabled:cursor-not-allowed disabled:opacity-50;
-  }
-
-  .btn-mini {
-    @apply inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-zinc-700/80 bg-zinc-800/80 px-2.5 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700;
   }
 
   .section {

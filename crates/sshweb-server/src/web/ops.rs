@@ -1087,6 +1087,8 @@ struct ProcessDetail {
     mem: f64,
     rss_kb: u64,
     command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1175,7 +1177,9 @@ for iface in $(ifconfig -l 2>/dev/null); do
 done
 route -n get default 2>/dev/null | awk '/gateway:/{gw=$2} /interface:/{dev=$2} END{if(dev&&gw) printf "GW\t%s\t%s\n", dev, gw}'
 echo '===PROC==='
-ps -erww -o pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1' | head -n 35
+ps -erww -o pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1' | head -n 300
+echo '===LSOF==='
+lsof -nP -iTCP -sTCP:LISTEN -F pn 2>/dev/null | head -n 600
 else
 echo '===CORES==='; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1
 echo '===PHYS==='; (for c in /sys/devices/system/cpu/cpu[0-9]*; do [ -r "$c/topology/core_id" ] || continue; printf '%s:%s\n' "$(cat "$c/topology/physical_package_id" 2>/dev/null || echo 0)" "$(cat "$c/topology/core_id" 2>/dev/null)"; done | sort -u | wc -l) 2>/dev/null || echo 0
@@ -1220,7 +1224,22 @@ if [ -r /proc/diskstats ]; then
 fi
 echo '===NET==='; awk 'NR>2 { sub(":", " "); if ($1 != "lo" && NF >= 10) print $1"\t"$2"\t"$10 }' /proc/net/dev 2>/dev/null
 echo '===NETADDR==='; if command -v ip >/dev/null 2>&1; then ip -o -4 addr show 2>/dev/null | awk '{print "IP\t"$2"\t"$4}'; ip -o -6 addr show scope global 2>/dev/null | awk '{print "IP6\t"$2"\t"$4}'; ip -o -6 addr show scope link 2>/dev/null | awk '{print "IP6\t"$2"\t"$4}'; ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i=="via")gw=$(i+1);if($i=="dev")dev=$(i+1)} if(dev&&gw) print "GW\t"dev"\t"gw}'; fi
-echo '===PROC==='; (ps -eww -o pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null || ps -eo pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1') | head -n 35
+echo '===PROC==='; (ps -eww -o pid=,user=,pcpu=,pmem=,rss=,args= --sort=-pcpu 2>/dev/null || ps -eo pid,user,pcpu,pmem,rss,args 2>/dev/null | awk 'NR>1') | awk 'substr($6,1,1) != "["' | head -n 300
+echo '===LISTEN==='
+SS=$(command -v ss 2>/dev/null || true)
+if [ -n "$SS" ]; then
+  SSCMD="$SS"
+  if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n "$SS" -V >/dev/null 2>&1; then
+    SSCMD="sudo -n $SS"
+  fi
+  $SSCMD -tlnpH 2>/dev/null
+elif command -v netstat >/dev/null 2>&1; then
+  NCMD="netstat"
+  if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n netstat -V >/dev/null 2>&1; then
+    NCMD="sudo -n netstat"
+  fi
+  $NCMD -tlnp 2>/dev/null | awk 'NR>2'
+fi
 fi"#;
 
 const WINDOWS_HEALTH_PROBE_PS: &str = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1241,18 +1260,18 @@ if ($d -and $d.Size -gt 0) {
 }"#;
 
 const WINDOWS_HOST_DETAIL_PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
-$ErrorActionPreference='SilentlyContinue';$ProgressPreference='SilentlyContinue'
-$o=gcim Win32_OperatingSystem;$c=gcim Win32_ComputerSystem;$p=@(gcim Win32_Processor -Property NumberOfCores)
+$ErrorActionPreference=$ProgressPreference='SilentlyContinue'
+$o=gcim Win32_OperatingSystem;$c=gcim Win32_ComputerSystem;$p=@(gcim Win32_Processor -Pr NumberOfCores)
 "===HOST===";$env:COMPUTERNAME
 "===KERN===";if($o){"$($o.Caption.Trim()) $($o.Version.Trim()) $($o.OSArchitecture)"}else{'Windows'}
 "===CORES===";$lg=if($c.NumberOfLogicalProcessors){[int]$c.NumberOfLogicalProcessors}else{[int]$env:NUMBER_OF_PROCESSORS};if($lg -le 0){$lg=1};$lg
-"===PHYS===";$ph=($p|measure NumberOfCores -Sum).Sum;if(-not $ph){$ph=$lg};[int]$ph
-"===CPUTEMP===";$tz=gcim -N root/wmi MSAcpi_ThermalZoneTemperature|select -First 1;if($tz.CurrentTemperature -gt 2732){$tc=($tz.CurrentTemperature-2732)/10;if($tc -lt 150){"{0:F1}" -f $tc}}
+"===PHYS===";$ph=($p|measure NumberOfCores -s).Sum;if(-not $ph){$ph=$lg};[int]$ph
+"===CPUTEMP===";$tz=gcim -N root/wmi MSAcpi_ThermalZoneTemperature|select -f 1;if($tz.CurrentTemperature -gt 2732){$tc=($tz.CurrentTemperature-2732)/10;if($tc -lt 150){"{0:F1}" -f $tc}}
 "===UP===";if($o.LastBootUpTime){$u=[int64]((Get-Date)-$o.LastBootUpTime).TotalSeconds;if($u -ge 0){$u}}
 "===MEM==="
 if($o.TotalVisibleMemorySize -gt 0){
 "MemTotal: $([int64]$o.TotalVisibleMemorySize)";"MemAvailable: $([int64]$o.FreePhysicalMemory)"
-$pf=gcim Win32_PageFileUsage;$st=($pf|measure AllocatedBaseSize -Sum).Sum;$su=($pf|measure CurrentUsage -Sum).Sum
+$pf=gcim Win32_PageFileUsage;$st=($pf|measure AllocatedBaseSize -s).Sum;$su=($pf|measure CurrentUsage -s).Sum
 if($st -gt 0){"SwapTotal: $([int64]$st*1024)";"SwapFree: $([math]::Max(0,[int64](($st-$su)*1024)))"}
 }
 "===DISK==="
@@ -1266,18 +1285,20 @@ $s=$_.GetIPStatistics();$rx=[int64]$s.BytesReceived;$tx=[int64]$s.BytesSent
 if($_.OperationalStatus -eq 'Up' -or $rx -gt 0 -or $tx -gt 0){
 $n=$_.Name -replace '\s+','_';"$n`t$rx`t$tx"
 $ip=$_.GetIPProperties();$ua=$ip.UnicastAddresses
-$v4=($ua|?{$_.Address.AddressFamily -eq 'InterNetwork'}|select -First 1).Address.IPAddressToString
+$v4=($ua|?{$_.Address.AddressFamily -eq 2}|select -f 1).Address.IPAddressToString
 if($v4){$a+="IP`t$n`t$v4"}
-$v6=($ua|?{$_.Address.AddressFamily -eq 'InterNetworkV6' -and -not $_.Address.IsIPv6LinkLocal}|select -First 1).Address.IPAddressToString
-if(-not $v6){$v6=($ua|?{$_.Address.AddressFamily -eq 'InterNetworkV6'}|select -First 1).Address.IPAddressToString}
+$v6=($ua|?{$_.Address.AddressFamily -eq 23 -and -not $_.Address.IsIPv6LinkLocal}|select -f 1).Address.IPAddressToString
+if(-not $v6){$v6=($ua|?{$_.Address.AddressFamily -eq 23}|select -f 1).Address.IPAddressToString}
 if($v6){$a+="IP6`t$n`t$v6"}
-$gw=($ip.GatewayAddresses|?{$_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.IPAddressToString -ne '0.0.0.0'}|select -First 1).Address.IPAddressToString
+$gw=($ip.GatewayAddresses|?{$_.Address.AddressFamily -eq 2 -and $_.Address.IPAddressToString -ne '0.0.0.0'}|select -f 1).Address.IPAddressToString
 if($gw){$a+="GW`t$n`t$gw"}
 }
 }
 "===NETADDR===";$a;"===PROC==="
 $mt=if($o){[double]$o.TotalVisibleMemorySize*1024}else{1}
-gps|sort WS -Desc|select -First 35|%{$rk=[int64]($_.WS/1024);$cm=if($_.Path){$_.Path}else{$_.Name};"$($_.Id) - 0.0 $("{0:F1}" -f ($_.WS*100/$mt)) $rk $cm"}"#;
+gps|sort WS -Desc|select -f 300|%{$rk=[int64]($_.WS/1024);$cm=if($_.Path){$_.Path}else{$_.Name};"$($_.Id) - 0.0 $("{0:F1}" -f ($_.WS*100/$mt)) $rk $cm"}
+"===LISTEN==="
+Get-NetTCPConnection -St Listen|%{"$($_.OwningProcess)`t$($_.LocalPort)"}"#;
 
 const WINDOWS_HOST_CONNECTIONS_PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
 $ErrorActionPreference='SilentlyContinue'
@@ -1439,7 +1460,7 @@ pub(crate) async fn get_host_detail(
         &query,
         HOST_DETAIL_CMD,
         Some(WINDOWS_HOST_DETAIL_PS),
-        128 * 1024,
+        512 * 1024,
         Duration::from_secs(15),
     )
     .await
@@ -1467,14 +1488,14 @@ pub(crate) struct DiskDetailQuery {
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DiskSmartDetail {
+struct DiskSmartItem {
     device: String,
-    fs: String,
-    mount: String,
     model: String,
     serial: String,
     health: String,
     temperature: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    busy_percent: Option<u8>,
     power_on_hours: Option<u64>,
     power_cycles: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1487,15 +1508,42 @@ struct DiskSmartDetail {
     note: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskSmartDetail {
+    device: String,
+    fs: String,
+    mount: String,
+    model: String,
+    serial: String,
+    health: String,
+    temperature: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    busy_percent: Option<u8>,
+    power_on_hours: Option<u64>,
+    power_cycles: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    percentage_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_spare: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_errors: Option<u64>,
+    size: String,
+    note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disks: Vec<DiskSmartItem>,
+}
+
 fn build_disk_detail_cmd(fs: &str, mount: &str) -> String {
     let fs_q = crate::utils::shell_quote(fs.trim());
     let mnt_q = crate::utils::shell_quote(mount.trim());
     format!(
-        r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
+        r#"LC_ALL=C; export LC_ALL; PATH="$PATH:/opt/homebrew/sbin:/opt/homebrew/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
 FS='{fs_q}'; MNT='{mnt_q}'
 OS=$(uname -s 2>/dev/null)
 if [ "$OS" = Darwin ]; then
   echo '===OS==='; echo darwin
+  echo '===ITEM==='
   if [ -n "$FS" ] && command -v diskutil >/dev/null 2>&1; then
     INFO=$(diskutil info "$FS" 2>/dev/null)
     echo '===DISKUTIL==='
@@ -1506,116 +1554,452 @@ if [ "$OS" = Darwin ]; then
     DEV="$FS"
   fi
   echo '===DEV==='; printf '%s\n' "$DEV"
-  if command -v smartctl >/dev/null 2>&1 && [ -n "$DEV" ]; then
-    echo '===SMART==='
-    smartctl -H -i -A "$DEV" 2>&1
+  SCMD=$(command -v smartctl 2>/dev/null)
+  if [ -n "$SCMD" ] && [ -n "$DEV" ]; then
+    if $SCMD -j -V >/dev/null 2>&1; then
+      echo '===SMARTJSON==='
+      $SCMD -H -i -A -j "$DEV" 2>&1
+    else
+      echo '===SMART==='
+      $SCMD -H -i -A "$DEV" 2>&1
+    fi
   else
     echo '===SMART==='
     echo 'SMARTCTL_MISSING'
   fi
 else
   echo '===OS==='; echo linux
-  DEV="$FS"
-  if [ -n "$DEV" ] && [ -e "$DEV" ]; then
-    REAL=$(readlink -f "$DEV" 2>/dev/null)
-    [ -n "$REAL" ] && DEV="$REAL"
-  fi
-  PDEV="$DEV"
-  if command -v lsblk >/dev/null 2>&1 && [ -b "$DEV" ]; then
-    DISK_NAME=$(lsblk -s -n -o NAME,TYPE "$DEV" 2>/dev/null | awk '$2=="disk"{{print $1; exit}}')
-    if [ -n "$DISK_NAME" ] && [ -b "/dev/$DISK_NAME" ]; then
-      PDEV="/dev/$DISK_NAME"
-    else
-      CUR=$(basename "$DEV")
-      i=0
-      while [ "$i" -lt 4 ]; do
-        PK=$(lsblk -no PKNAME "/dev/$CUR" 2>/dev/null | head -n 1 | tr -d '[:space:]')
-        [ -z "$PK" ] && break
-        CUR="$PK"
-        i=$((i + 1))
-      done
-      [ -n "$CUR" ] && PDEV="/dev/$CUR"
-    fi
-  fi
-  case "$PDEV" in
-    /dev/nvme[0-9]*n[0-9]*p[0-9]*) PDEV="${{PDEV%p*}}";;
-    /dev/mmcblk[0-9]*p[0-9]*) PDEV="${{PDEV%p*}}";;
-    /dev/sd[a-z][0-9]*|/dev/vd[a-z][0-9]*|/dev/hd[a-z][0-9]*|/dev/xvd[a-z][0-9]*) PDEV=$(printf '%s' "$PDEV" | sed 's/[0-9]*$//');;
-  esac
-  echo '===DEV==='; printf '%s\n' "$PDEV"
-  BASE=$(basename "$PDEV" 2>/dev/null)
-  NVME_CTRL=""
-  case "$BASE" in
-    nvme[0-9]*n[0-9]*) NVME_CTRL=$(printf '%s' "$BASE" | sed 's/n[0-9]*$//');;
-    nvme[0-9]*) NVME_CTRL="$BASE";;
-  esac
-  if [ -n "$BASE" ] && [ -d "/sys/block/$BASE" ]; then
-    [ -r "/sys/block/$BASE/device/model" ] && {{ echo '===SYSMODEL==='; cat "/sys/block/$BASE/device/model" 2>/dev/null; }}
-    [ -r "/sys/block/$BASE/device/serial" ] && {{ echo '===SYSSERIAL==='; cat "/sys/block/$BASE/device/serial" 2>/dev/null; }}
-    [ -r "/sys/block/$BASE/size" ] && {{ echo '===SYSSIZE==='; cat "/sys/block/$BASE/size" 2>/dev/null; }}
-    TEMP_FOUND=""
-    for hf in /sys/block/"$BASE"/device/hwmon/hwmon*/temp1_input /sys/block/"$BASE"/device/nvme/"$NVME_CTRL"/hwmon/hwmon*/temp1_input /sys/class/nvme/"$NVME_CTRL"/hwmon*/temp1_input /sys/class/nvme/"$NVME_CTRL"/device/hwmon/hwmon*/temp1_input; do
-      if [ -r "$hf" ]; then
-        echo '===HWMONTEMP==='
-        cat "$hf" 2>/dev/null
-        TEMP_FOUND=1
-        break
-      fi
-    done
-    if [ -z "$TEMP_FOUND" ] && [ -n "$NVME_CTRL" ]; then
-      for h in /sys/class/hwmon/hwmon*; do
-        [ -r "$h/name" ] && [ -r "$h/temp1_input" ] || continue
-        if [ "$(cat "$h/name" 2>/dev/null)" = "nvme" ]; then
-          echo '===HWMONTEMP==='
-          cat "$h/temp1_input" 2>/dev/null
-          break
-        fi
-      done
-    fi
-  fi
-  if [ -n "$NVME_CTRL" ] && [ -d "/sys/class/nvme/$NVME_CTRL" ]; then
-    [ -r "/sys/class/nvme/$NVME_CTRL/model" ] && {{ echo '===SYSMODEL==='; cat "/sys/class/nvme/$NVME_CTRL/model" 2>/dev/null; }}
-    [ -r "/sys/class/nvme/$NVME_CTRL/serial" ] && {{ echo '===SYSSERIAL==='; cat "/sys/class/nvme/$NVME_CTRL/serial" 2>/dev/null; }}
-  fi
   SMARTCTL=$(command -v smartctl 2>/dev/null)
   [ -z "$SMARTCTL" ] && [ -x /usr/sbin/smartctl ] && SMARTCTL=/usr/sbin/smartctl
   [ -z "$SMARTCTL" ] && [ -x /sbin/smartctl ] && SMARTCTL=/sbin/smartctl
+  [ -z "$SMARTCTL" ] && [ -x /usr/local/sbin/smartctl ] && SMARTCTL=/usr/local/sbin/smartctl
   SCMD="$SMARTCTL"
-  if [ -n "$SMARTCTL" ] && [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1; then
-    if sudo -n "$SMARTCTL" -V >/dev/null 2>&1; then
+  SUDO_PFX=""
+  if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+    SUDO_PFX="sudo -n"
+    if [ -n "$SMARTCTL" ] && sudo -n "$SMARTCTL" -V >/dev/null 2>&1; then
       SCMD="sudo -n $SMARTCTL"
     fi
   fi
-  echo '===SMART==='
+  HAS_JSON=""
+  if [ -n "$SCMD" ] && $SCMD -j -V >/dev/null 2>&1; then
+    HAS_JSON=1
+  fi
+  SCAN_OPEN=""
   if [ -n "$SCMD" ]; then
-    if [ -n "$PDEV" ] && [ -b "$PDEV" ]; then
-      OUT=$($SCMD -H -i -A "$PDEV" 2>&1)
-      printf '%s\n' "$OUT"
-      if [ -n "$NVME_CTRL" ] && ! printf '%s\n' "$OUT" | grep -qi 'Power On Hours'; then
-        if [ -c "/dev/$NVME_CTRL" ]; then
-          $SCMD -d nvme -H -i -A "/dev/$NVME_CTRL" 2>&1
-        fi
-      fi
-    elif [ -n "$NVME_CTRL" ] && [ -c "/dev/$NVME_CTRL" ]; then
-      $SCMD -d nvme -H -i -A "/dev/$NVME_CTRL" 2>&1
-    else
-      echo 'DEVICE_NOT_BLOCK'
-    fi
-  else
-    echo 'SMARTCTL_MISSING'
+    SCAN_OPEN=$($SCMD --scan-open 2>/dev/null || true)
+    [ -z "$SCAN_OPEN" ] && SCAN_OPEN=$($SCMD --scan 2>/dev/null || true)
   fi
   NVMEBIN=$(command -v nvme 2>/dev/null)
   [ -z "$NVMEBIN" ] && [ -x /usr/sbin/nvme ] && NVMEBIN=/usr/sbin/nvme
   [ -z "$NVMEBIN" ] && [ -x /sbin/nvme ] && NVMEBIN=/sbin/nvme
-  if [ -n "$NVME_CTRL" ] && [ -n "$NVMEBIN" ]; then
+  NCMD=""
+  if [ -n "$NVMEBIN" ]; then
     NCMD="$NVMEBIN"
-    if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1; then
-      if sudo -n "$NVMEBIN" version >/dev/null 2>&1; then
-        NCMD="sudo -n $NVMEBIN"
+    if [ -n "$SUDO_PFX" ] && sudo -n "$NVMEBIN" version >/dev/null 2>&1; then
+      NCMD="$SUDO_PFX $NVMEBIN"
+    fi
+  fi
+
+  strip_part() {{
+    _p="$1"
+    case "$_p" in
+      /dev/nvme[0-9]*n[0-9]*p[0-9]*) _p="${{_p%p*}}";;
+      /dev/mmcblk[0-9]*p[0-9]*) _p="${{_p%p*}}";;
+      /dev/sd[a-z]*[0-9]|/dev/vd[a-z]*[0-9]|/dev/hd[a-z]*[0-9]|/dev/xvd[a-z]*[0-9]) _p=$(printf '%s' "$_p" | sed 's/[0-9]*$//');;
+    esac
+    printf '%s' "$_p"
+  }}
+
+  PDEVS=""
+  add_pdev() {{
+    _cand=$(strip_part "$1")
+    [ -z "$_cand" ] && return
+    case " $PDEVS " in
+      *" $_cand "*) return;;
+    esac
+    PDEVS="${{PDEVS:+$PDEVS }}$_cand"
+  }}
+
+  resolve_dev() {{
+    _in="$1"
+    [ -z "$_in" ] && return
+    _real="$_in"
+    [ -e "$_in" ] && _real=$(readlink -f "$_in" 2>/dev/null || printf '%s' "$_in")
+    [ -b "$_real" ] || return
+    _found=""
+    if command -v lsblk >/dev/null 2>&1; then
+      _disks=$(lsblk -s -n -r -o NAME,TYPE "$_real" 2>/dev/null | awk '$2=="disk"{{print $1}}')
+      [ -z "$_disks" ] && _disks=$(lsblk -s -n -l -o NAME,TYPE "$_real" 2>/dev/null | awk '$2=="disk"{{print $1}}')
+      for _dn in $_disks; do
+        if [ -b "/dev/$_dn" ]; then
+          add_pdev "/dev/$_dn"
+          _found=1
+        fi
+      done
+    fi
+    if [ -z "$_found" ]; then
+      _queue=$(basename "$_real")
+      _depth=0
+      while [ -n "$_queue" ] && [ "$_depth" -lt 6 ]; do
+        _next=""
+        for _cur in $_queue; do
+          _has_sl=""
+          if [ -d "/sys/block/$_cur/slaves" ]; then
+            for _sl in /sys/block/"$_cur"/slaves/*; do
+              [ -e "$_sl" ] || continue
+              _has_sl=1
+              _sn=$(basename "$_sl")
+              _next="${{_next:+$_next }}$_sn"
+            done
+          fi
+          if [ -z "$_has_sl" ]; then
+            add_pdev "/dev/$_cur"
+            _found=1
+          fi
+        done
+        _queue="$_next"
+        _depth=$((_depth + 1))
+      done
+    fi
+    [ -z "$_found" ] && add_pdev "$_real"
+  }}
+
+  resolve_dev "$FS"
+
+  if [ -n "$MNT" ] && command -v btrfs >/dev/null 2>&1; then
+    _bdevs=$(btrfs filesystem show "$MNT" 2>/dev/null | awk '/path \/dev\//{{print $NF}}')
+    for _bd in $_bdevs; do
+      resolve_dev "$_bd"
+    done
+  fi
+
+  if [ -z "$PDEVS" ] && [ -n "$FS" ] && command -v zpool >/dev/null 2>&1; then
+    _pool="${{FS%%/*}}"
+    _zdevs=$(zpool status -P "$_pool" 2>/dev/null | awk '$1 ~ /^\/dev\//{{print $1}}')
+    for _zd in $_zdevs; do
+      resolve_dev "$_zd"
+    done
+  fi
+
+  if [ -z "$PDEVS" ]; then
+    echo '===SCOPE_NOTE==='
+    echo '该挂载点为聚合/虚拟文件系统，已列出宿主机检测到的物理磁盘'
+    if [ -n "$SCAN_OPEN" ]; then
+      _sdevs=$(printf '%s\n' "$SCAN_OPEN" | awk '$1 ~ /^\/dev\//{{print $1}}' | sort -u)
+      for _sd in $_sdevs; do
+        case "$_sd" in
+          /dev/bus/*) continue;;
+          /dev/nvme[0-9]*)
+            if [ -b "${{_sd}}n1" ]; then add_pdev "${{_sd}}n1"; else add_pdev "$_sd"; fi;;
+          *) add_pdev "$_sd";;
+        esac
+      done
+    fi
+    for _sb in /sys/block/*; do
+      [ -d "$_sb" ] || continue
+      _bn=$(basename "$_sb")
+      case "$_bn" in
+        loop*|ram*|dm-*|md*|zram*|sr*|fd*|nbd*|mmcblk*boot*|mmcblk*rpmb*) continue;;
+      esac
+      [ -b "/dev/$_bn" ] && add_pdev "/dev/$_bn"
+    done
+  fi
+
+  smart_has_data() {{
+    _txt="$1"
+    if [ -n "$HAS_JSON" ]; then
+      printf '%s\n' "$_txt" | grep -qiE '"smart_status"|"model_name"|"scsi_model_name"|"nvme_smart_health_information_log"|"ata_smart_attributes"|"power_on_time"' \
+        && ! printf '%s\n' "$_txt" | grep -qiE '"exit_status":[[:space:]]*2,|open device:.*failed|INQUIRY failed|Unable to detect device type'
+    else
+      ! printf '%s\n' "$_txt" | grep -qiE 'open device:.*failed|INQUIRY failed|Read Device Identity failed|Unable to detect device type' \
+        && printf '%s\n' "$_txt" | grep -qiE 'SMART overall-health|SMART Health Status|Device Model:|Model Number:|Product:|Serial [Nn]umber:|Power On Hours|Power_On_Hours|Accumulated power on time|Current Drive Temperature'
+    fi
+  }}
+
+  emit_smart() {{
+    if [ -n "$HAS_JSON" ]; then
+      echo '===SMARTJSON==='
+    else
+      echo '===SMART==='
+    fi
+    printf '%s\n' "$1"
+  }}
+
+  run_smart_cmd() {{
+    _dev="$1"
+    _dt="$2"
+    if [ -n "$HAS_JSON" ]; then
+      if [ -n "$_dt" ]; then
+        $SCMD -d "$_dt" -H -i -A -j "$_dev" 2>&1
+      else
+        $SCMD -H -i -A -j "$_dev" 2>&1
+      fi
+    else
+      if [ -n "$_dt" ]; then
+        $SCMD -d "$_dt" -H -i -A "$_dev" 2>&1
+      else
+        $SCMD -H -i -A "$_dev" 2>&1
       fi
     fi
-    echo '===NVMELOG==='
-    $NCMD smart-log "$PDEV" 2>&1 || $NCMD smart-log "/dev/$NVME_CTRL" 2>&1
+  }}
+
+  scan_dtype_for() {{
+    _dev="$1"
+    _nc="$2"
+    [ -z "$SCAN_OPEN" ] && return
+    _dt=$(printf '%s\n' "$SCAN_OPEN" | awk -v d="$_dev" '$1==d{{for(i=2;i<=NF;i++) if($i=="-d" && i+1<=NF){{print $(i+1); exit}}}}')
+    if [ -z "$_dt" ] && [ -n "$_nc" ]; then
+      _dt=$(printf '%s\n' "$SCAN_OPEN" | awk -v d="/dev/$_nc" '$1==d{{for(i=2;i<=NF;i++) if($i=="-d" && i+1<=NF){{print $(i+1); exit}}}}')
+    fi
+    printf '%s' "$_dt"
+  }}
+
+  emit_sysfs_for() {{
+    _base="$1"
+    _nc="$2"
+    if [ -n "$_base" ] && [ -d "/sys/block/$_base" ]; then
+      if [ -r "/sys/block/$_base/device/model" ]; then
+        echo '===SYSMODEL==='; cat "/sys/block/$_base/device/model" 2>/dev/null
+      elif [ -r "/sys/block/$_base/device/name" ]; then
+        echo '===SYSMODEL==='; cat "/sys/block/$_base/device/name" 2>/dev/null
+      fi
+      [ -r "/sys/block/$_base/device/serial" ] && {{ echo '===SYSSERIAL==='; cat "/sys/block/$_base/device/serial" 2>/dev/null; }}
+      [ -r "/sys/block/$_base/size" ] && {{ echo '===SYSSIZE==='; cat "/sys/block/$_base/size" 2>/dev/null; }}
+      [ -r "/sys/block/$_base/device/life_time" ] && {{ echo '===EMMC_LIFE==='; cat "/sys/block/$_base/device/life_time" 2>/dev/null; }}
+      [ -r "/sys/block/$_base/device/pre_eol_info" ] && {{ echo '===EMMC_EOL==='; cat "/sys/block/$_base/device/pre_eol_info" 2>/dev/null; }}
+      _tf=""
+      for _hf in /sys/block/"$_base"/device/hwmon/hwmon*/temp1_input /sys/block/"$_base"/device/nvme/"$_nc"/hwmon/hwmon*/temp1_input /sys/class/nvme/"$_nc"/hwmon*/temp1_input /sys/class/nvme/"$_nc"/device/hwmon/hwmon*/temp1_input; do
+        if [ -r "$_hf" ]; then
+          echo '===HWMONTEMP==='; cat "$_hf" 2>/dev/null
+          _tf=1; break
+        fi
+      done
+      if [ -z "$_tf" ] && [ -n "$_nc" ]; then
+        for _h in /sys/class/hwmon/hwmon*; do
+          [ -r "$_h/name" ] && [ -r "$_h/temp1_input" ] || continue
+          if [ "$(cat "$_h/name" 2>/dev/null)" = "nvme" ]; then
+            echo '===HWMONTEMP==='; cat "$_h/temp1_input" 2>/dev/null
+            break
+          fi
+        done
+      fi
+    fi
+    if [ -n "$_nc" ] && [ -d "/sys/class/nvme/$_nc" ]; then
+      [ -r "/sys/class/nvme/$_nc/model" ] && {{ echo '===SYSMODEL==='; cat "/sys/class/nvme/$_nc/model" 2>/dev/null; }}
+      [ -r "/sys/class/nvme/$_nc/serial" ] && {{ echo '===SYSSERIAL==='; cat "/sys/class/nvme/$_nc/serial" 2>/dev/null; }}
+    fi
+  }}
+
+  probe_megaraid() {{
+    _pdev="$1"
+    _base="$2"
+    _raw_out="$3"
+    _scsi_addr=""
+    [ -L "/sys/block/$_base/device" ] && _scsi_addr=$(basename "$(readlink -f "/sys/block/$_base/device" 2>/dev/null)" 2>/dev/null)
+    _scsi_t=$(printf '%s' "$_scsi_addr" | cut -d: -f3)
+    case "$_scsi_t" in ''|*[!0-9]*) _scsi_t="";; esac
+
+    _cli_dids=""
+    _rcli=""
+    for _bin in storcli64 storcli perccli64 perccli /opt/MegaRAID/storcli/storcli64 /opt/MegaRAID/perccli/perccli64; do
+      if command -v "$_bin" >/dev/null 2>&1; then _rcli=$(command -v "$_bin"); break
+      elif [ -x "$_bin" ]; then _rcli="$_bin"; break; fi
+    done
+    if [ -n "$_rcli" ] && [ -n "$_scsi_t" ]; then
+      if [ -n "$SUDO_PFX" ]; then
+        if sudo -n "$_rcli" -v >/dev/null 2>&1; then _rcli="$SUDO_PFX $_rcli"; else _rcli=""; fi
+      fi
+      [ -n "$_rcli" ] && _cli_dids=$($_rcli /call/v"$_scsi_t" show all 2>/dev/null | awk '/^[0-9]+:[0-9]+[[:space:]]+[0-9]+/{{print $2}}')
+    fi
+    if [ -z "$_cli_dids" ] && [ -n "$_scsi_t" ]; then
+      _mcli=""
+      for _bin in megacli MegaCli64 /opt/MegaRAID/MegaCli/MegaCli64; do
+        if command -v "$_bin" >/dev/null 2>&1; then _mcli=$(command -v "$_bin"); break
+        elif [ -x "$_bin" ]; then _mcli="$_bin"; break; fi
+      done
+      if [ -n "$_mcli" ]; then
+        if [ -n "$SUDO_PFX" ]; then
+          if sudo -n "$_mcli" -v >/dev/null 2>&1; then _mcli="$SUDO_PFX $_mcli"; else _mcli=""; fi
+        fi
+        [ -n "$_mcli" ] && _cli_dids=$($_mcli -LdPdInfo -aALL -NoLog 2>/dev/null | awk -v vd="$_scsi_t" '/^Virtual Drive:/{{in_vd=($3==vd)}} in_vd && /^Device Id:/{{print $3}}')
+      fi
+    fi
+
+    _emitted=0
+    try_one_did() {{
+      _did="$1"
+      _o=$(run_smart_cmd "$_pdev" "megaraid,$_did")
+      if smart_has_data "$_o"; then
+        [ "$_emitted" -gt 0 ] && echo '===ITEM==='
+        printf '===DEV===\n%s (megaraid,%s)\n' "$_pdev" "$_did"
+        emit_smart "$_o"
+        _emitted=$((_emitted + 1))
+        return 0
+      fi
+      if printf '%s\n' "$_o" | grep -qiE 'No such device|INQUIRY failed|does not exist'; then
+        return 1
+      fi
+      _o=$(run_smart_cmd "$_pdev" "sat+megaraid,$_did")
+      if smart_has_data "$_o"; then
+        [ "$_emitted" -gt 0 ] && echo '===ITEM==='
+        printf '===DEV===\n%s (sat+megaraid,%s)\n' "$_pdev" "$_did"
+        emit_smart "$_o"
+        _emitted=$((_emitted + 1))
+        return 0
+      fi
+      return 1
+    }}
+
+    if [ -n "$_cli_dids" ]; then
+      for _d in $_cli_dids; do
+        try_one_did "$_d" || true
+        [ "$_emitted" -ge 12 ] && break
+      done
+    fi
+    if [ "$_emitted" -eq 0 ] && [ -n "$_scsi_t" ]; then
+      try_one_did "$_scsi_t" || true
+    fi
+    if [ "$_emitted" -eq 0 ]; then
+      _scan_dids=$(printf '%s\n' "$SCAN_OPEN" | grep -oE 'megaraid,[0-9]+' | cut -d, -f2 | sort -nu)
+      _cand="$_scan_dids"
+      [ -z "$_cand" ] && _cand="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31"
+      for _d in $_cand; do
+        [ "$_d" = "$_scsi_t" ] && continue
+        try_one_did "$_d" || true
+        [ "$_emitted" -ge 8 ] && break
+      done
+      if [ "$_emitted" -eq 0 ] && [ -z "$_scan_dids" ]; then
+        for _d in 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63; do
+          [ "$_d" = "$_scsi_t" ] && continue
+          try_one_did "$_d" || true
+          [ "$_emitted" -ge 8 ] && break
+        done
+      fi
+    fi
+    if [ "$_emitted" -eq 0 ]; then
+      emit_smart "$_raw_out"
+    fi
+  }}
+
+  probe_one_disk() {{
+    _pdev="$1"
+    echo '===ITEM==='
+    echo '===DEV==='; printf '%s\n' "$_pdev"
+    _base=$(basename "$_pdev" 2>/dev/null)
+    _nc=""
+    case "$_base" in
+      nvme[0-9]*n[0-9]*) _nc=$(printf '%s' "$_base" | sed 's/n[0-9]*$//');;
+      nvme[0-9]*) _nc="$_base";;
+    esac
+    emit_sysfs_for "$_base" "$_nc"
+
+    if [ -z "$SCMD" ]; then
+      echo '===SMART==='
+      echo 'SMARTCTL_MISSING'
+    elif [ -b "$_pdev" ] || [ -c "$_pdev" ]; then
+      _dt=$(scan_dtype_for "$_pdev" "$_nc")
+      _target="$_pdev"
+      [ -n "$_nc" ] && [ -c "/dev/$_nc" ] && [ "$_dt" = "nvme" ] && _target="/dev/$_nc"
+      _out=$(run_smart_cmd "$_target" "$_dt")
+      if printf '%s\n' "$_out" | grep -qi 'megaraid'; then
+        probe_megaraid "$_pdev" "$_base" "$_out"
+      elif printf '%s\n' "$_out" | grep -qi 'cciss'; then
+        _cok=""
+        for _ci in 0 1 2 3 4 5 6 7; do
+          _co=$(run_smart_cmd "$_pdev" "cciss,$_ci")
+          if smart_has_data "$_co"; then
+            printf '===DEV===\n%s (cciss,%s)\n' "$_pdev" "$_ci"
+            emit_smart "$_co"
+            _cok=1; break
+          fi
+        done
+        [ -z "$_cok" ] && emit_smart "$_out"
+      elif smart_has_data "$_out"; then
+        emit_smart "$_out"
+      else
+        _fb_ok=""
+        if [ -n "$_nc" ] && [ -c "/dev/$_nc" ]; then
+          _no=$(run_smart_cmd "/dev/$_nc" "nvme")
+          if smart_has_data "$_no"; then
+            emit_smart "$_no"
+            _fb_ok=1
+          fi
+        else
+          case "$_base" in
+            mmcblk*) ;;
+            *)
+              for _try_dt in sat sat,12 scsi; do
+                [ "$_try_dt" = "$_dt" ] && continue
+                _fo=$(run_smart_cmd "$_pdev" "$_try_dt")
+                if smart_has_data "$_fo"; then
+                  emit_smart "$_fo"
+                  _fb_ok=1; break
+                fi
+              done;;
+          esac
+        fi
+        [ -z "$_fb_ok" ] && emit_smart "$_out"
+      fi
+    else
+      echo '===SMART==='
+      echo 'DEVICE_NOT_BLOCK'
+    fi
+
+    if [ -n "$_nc" ] && [ -n "$NCMD" ]; then
+      echo '===NVMELOG==='
+      $NCMD smart-log "$_pdev" 2>&1 || $NCMD smart-log "/dev/$_nc" 2>&1
+    fi
+  }}
+
+  if [ -z "$PDEVS" ]; then
+    echo '===ITEM==='
+    echo '===DEV==='; printf '%s\n' "$FS"
+    echo '===SMART==='
+    echo 'DEVICE_NOT_BLOCK'
+  else
+    IO_T0=$(awk '{{printf "%.0f", $1*1000}}' /proc/uptime 2>/dev/null || echo 0)
+    IO_SNAP=""
+    for _pd in $PDEVS; do
+      _bn=$(basename "$_pd" 2>/dev/null)
+      if [ -r "/sys/block/$_bn/stat" ]; then
+        _tk=$(awk '{{print $10}}' "/sys/block/$_bn/stat" 2>/dev/null || echo "")
+        [ -n "$_tk" ] && IO_SNAP="${{IO_SNAP:+$IO_SNAP }}$_bn=$_tk"
+      fi
+    done
+
+    _cnt=0
+    for _pd in $PDEVS; do
+      probe_one_disk "$_pd"
+      _cnt=$((_cnt + 1))
+      [ "$_cnt" -ge 16 ] && break
+    done
+
+    if [ -n "$IO_SNAP" ] && [ "$IO_T0" -gt 0 ] 2>/dev/null; then
+      IO_T1=$(awk '{{printf "%.0f", $1*1000}}' /proc/uptime 2>/dev/null || echo 0)
+      if [ $((IO_T1 - IO_T0)) -lt 400 ] 2>/dev/null; then
+        sleep 0.4 2>/dev/null || sleep 1
+        IO_T1=$(awk '{{printf "%.0f", $1*1000}}' /proc/uptime 2>/dev/null || echo 0)
+      fi
+      IO_DT=$((IO_T1 - IO_T0))
+      if [ "$IO_DT" -gt 0 ] 2>/dev/null; then
+        echo '===BUSY==='
+        for _kv in $IO_SNAP; do
+          _bn="${{_kv%%=*}}"
+          _t0="${{_kv#*=}}"
+          [ -r "/sys/block/$_bn/stat" ] || continue
+          _t1=$(awk '{{print $10}}' "/sys/block/$_bn/stat" 2>/dev/null || echo "")
+          [ -n "$_t1" ] || continue
+          awk -v d="/dev/$_bn" -v a="$_t0" -v b="$_t1" -v dt="$IO_DT" 'BEGIN{{
+            diff = b - a;
+            if (diff < 0) diff = 0;
+            pct = int((diff * 100 / dt) + 0.5);
+            if (pct > 100) pct = 100;
+            printf "%s\t%d\n", d, pct;
+          }}'
+        done
+      fi
+    fi
   fi
 fi"#
     )
@@ -1642,6 +2026,8 @@ if($disk){{
 "===SYSSERIAL===";$disk.SerialNumber
 "===HEALTH===";"$($disk.HealthStatus)"
 "===SYSSIZE===";[int64]($disk.Size/512)
+$pd=gcim Win32_PerfFormattedData_PerfDisk_PhysicalDisk|?{{$_.Name -like "$($disk.Number) *"}}|select -f 1
+if($pd -and $null -ne $pd.PercentDiskTime){{"===BUSY===";"$([math]::Min(100,[int]$pd.PercentDiskTime))"}}
 $rel=$disk|Get-StorageReliabilityCounter
 if($rel){{
 if($null -ne $rel.Temperature){{"===TEMP===";"$($rel.Temperature)"}}
@@ -1686,21 +2072,250 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
-    let mut out = DiskSmartDetail {
-        device: fs.clone(),
-        fs,
-        mount,
+#[derive(Default)]
+struct SmartParseFlags {
+    smart_missing: bool,
+    smart_perm_denied: bool,
+    smart_not_supported: bool,
+    smart_err_line: String,
+    notes: Vec<String>,
+}
+
+fn parse_smart_json(out: &mut DiskSmartItem, flags: &mut SmartParseFlags, raw: &str) {
+    let Some(start) = raw.find('{') else {
+        return;
+    };
+    let Some(end) = raw.rfind('}') else {
+        return;
+    };
+    if end <= start {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw[start..=end]) else {
+        return;
+    };
+
+    if let Some(msgs) = val
+        .get("smartctl")
+        .and_then(|s| s.get("messages"))
+        .and_then(|m| m.as_array())
+    {
+        for msg in msgs {
+            if let Some(s) = msg.get("string").and_then(|v| v.as_str()) {
+                let lower = s.to_ascii_lowercase();
+                if lower.contains("permission denied") || lower.contains("operation not permitted")
+                {
+                    flags.smart_perm_denied = true;
+                }
+                if lower.contains("smart support is: unavailable")
+                    || lower.contains("unable to detect device type")
+                    || lower.contains("operation not supported")
+                {
+                    flags.smart_not_supported = true;
+                }
+                if flags.smart_err_line.is_empty()
+                    && (lower.contains("failed:")
+                        || lower.starts_with("smartctl open device:")
+                        || lower.starts_with("read device identity failed"))
+                {
+                    flags.smart_err_line = s.trim().to_string();
+                }
+            }
+        }
+    }
+
+    if let Some(m) = val
+        .get("model_name")
+        .or_else(|| val.get("scsi_model_name"))
+        .or_else(|| val.get("scsi_product"))
+        .or_else(|| val.get("model_family"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.model = m.to_string();
+    }
+    if let Some(s) = val
+        .get("serial_number")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.serial = s.to_string();
+    }
+    if let Some(bytes) = val
+        .get("user_capacity")
+        .and_then(|u| u.get("bytes"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| val.get("nvme_total_capacity").and_then(|v| v.as_u64()))
+    {
+        if bytes > 0 {
+            out.size = format_bytes_human(bytes);
+        }
+    }
+    if let Some(passed) = val
+        .get("smart_status")
+        .and_then(|s| s.get("passed"))
+        .and_then(|v| v.as_bool())
+    {
+        out.health = if passed {
+            "PASSED".to_string()
+        } else {
+            "FAILED".to_string()
+        };
+    }
+    if let Some(t) = val
+        .get("temperature")
+        .and_then(|t| t.get("current"))
+        .and_then(|v| v.as_i64())
+    {
+        if (0..150).contains(&t) {
+            out.temperature = Some(t as i32);
+        }
+    }
+    if let Some(h) = val
+        .get("power_on_time")
+        .and_then(|p| p.get("hours"))
+        .and_then(|v| v.as_u64())
+    {
+        out.power_on_hours = Some(h);
+    }
+    if let Some(c) = val
+        .get("power_cycle_count")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            val.get("scsi_start_stop_cycle_counter")
+                .and_then(|s| s.get("accumulated_start_stop_cycles"))
+                .and_then(|v| v.as_u64())
+        })
+    {
+        out.power_cycles = Some(c);
+    }
+    if let Some(defects) = val.get("scsi_grown_defect_list").and_then(|v| v.as_u64()) {
+        if out.media_errors.is_none() {
+            out.media_errors = Some(defects);
+        }
+    }
+
+    if let Some(nvme) = val.get("nvme_smart_health_information_log") {
+        if out.health.is_empty() {
+            if let Some(cw) = nvme.get("critical_warning").and_then(|v| v.as_u64()) {
+                out.health = if cw == 0 {
+                    "PASSED".to_string()
+                } else {
+                    format!("WARNING ({cw})")
+                };
+            }
+        }
+        if out.temperature.is_none() {
+            if let Some(t) = nvme.get("temperature").and_then(|v| v.as_i64()) {
+                if (0..150).contains(&t) {
+                    out.temperature = Some(t as i32);
+                }
+            }
+        }
+        if out.power_on_hours.is_none() {
+            out.power_on_hours = nvme.get("power_on_hours").and_then(|v| v.as_u64());
+        }
+        if out.power_cycles.is_none() {
+            out.power_cycles = nvme.get("power_cycles").and_then(|v| v.as_u64());
+        }
+        if out.percentage_used.is_none() {
+            out.percentage_used = nvme.get("percentage_used").and_then(|v| v.as_u64());
+        }
+        if out.available_spare.is_none() {
+            out.available_spare = nvme.get("available_spare").and_then(|v| v.as_u64());
+        }
+        if out.media_errors.is_none() {
+            out.media_errors = nvme.get("media_errors").and_then(|v| v.as_u64());
+        }
+    }
+
+    if let Some(table) = val
+        .get("ata_smart_attributes")
+        .and_then(|a| a.get("table"))
+        .and_then(|t| t.as_array())
+    {
+        for attr in table {
+            let id = attr.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let name = attr.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_val = attr
+                .get("raw")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_u64());
+            let raw_str = attr
+                .get("raw")
+                .and_then(|r| r.get("string"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let norm_val = attr.get("value").and_then(|v| v.as_u64());
+
+            if (id == 9 || name == "Power_On_Hours") && out.power_on_hours.is_none() {
+                let h = raw_str
+                    .split(['h', ' ', '+', '('])
+                    .next()
+                    .and_then(parse_first_u64)
+                    .or_else(|| raw_val.map(|v| v & 0xFFFF_FFFF));
+                if let Some(h) = h {
+                    out.power_on_hours = Some(h);
+                }
+            } else if (id == 12 || name == "Power_Cycle_Count") && out.power_cycles.is_none() {
+                if let Some(c) = raw_val.or_else(|| parse_first_u64(raw_str)) {
+                    out.power_cycles = Some(c);
+                }
+            } else if (id == 194
+                || id == 190
+                || name == "Temperature_Celsius"
+                || name == "Airflow_Temperature_Cel")
+                && out.temperature.is_none()
+            {
+                let t = raw_str
+                    .split([' ', '(', '/', 'C', '°'])
+                    .next()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .or_else(|| raw_val.map(|v| (v & 0xFF) as i32));
+                if let Some(t) = t {
+                    if (0..150).contains(&t) {
+                        out.temperature = Some(t);
+                    }
+                }
+            } else if matches!(id, 231 | 233)
+                && out.percentage_used.is_none()
+                && norm_val.is_some_and(|v| v <= 100)
+            {
+                if let Some(left) = norm_val {
+                    out.percentage_used = Some(100u64.saturating_sub(left));
+                }
+            } else if matches!(id, 5 | 197 | 198) && out.media_errors.is_none() {
+                if let Some(e) = raw_val {
+                    if e > 0 {
+                        out.media_errors = Some(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_emmc_hex(s: &str) -> Option<u64> {
+    let t = s.trim();
+    let hex = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn parse_disk_item(default_device: &str, block: &str) -> DiskSmartItem {
+    let mut out = DiskSmartItem {
+        device: default_device.to_string(),
         ..Default::default()
     };
     let mut section = "";
-    let mut smart_missing = false;
-    let mut smart_perm_denied = false;
-    let mut smart_not_supported = false;
-    let mut smart_err_line = String::new();
-    let mut notes = Vec::new();
+    let mut flags = SmartParseFlags::default();
+    let mut json_buf = String::new();
 
-    for line in raw.lines() {
+    for line in block.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1709,6 +2324,10 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
             .strip_prefix("===")
             .and_then(|s| s.strip_suffix("==="))
         {
+            if section == "SMARTJSON" && !json_buf.is_empty() {
+                parse_smart_json(&mut out, &mut flags, &json_buf);
+                json_buf.clear();
+            }
             section = tag;
             continue;
         }
@@ -1719,6 +2338,11 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
             "HEALTH" if out.health.is_empty() => out.health = trimmed.to_string(),
             "TEMP" if out.temperature.is_none() => {
                 out.temperature = trimmed.parse::<i32>().ok();
+            }
+            "BUSY" if out.busy_percent.is_none() => {
+                if let Ok(v) = trimmed.parse::<u8>() {
+                    out.busy_percent = Some(v.min(100));
+                }
             }
             "POH" if out.power_on_hours.is_none() => {
                 out.power_on_hours = trimmed.parse::<u64>().ok();
@@ -1733,6 +2357,26 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                     }
                 }
             }
+            "EMMC_EOL" if out.health.is_empty() => {
+                if let Some(v) = parse_emmc_hex(trimmed) {
+                    out.health = match v {
+                        1 => "PASSED".to_string(),
+                        2 => "WARNING".to_string(),
+                        3 => "FAILED".to_string(),
+                        _ => String::new(),
+                    };
+                }
+            }
+            "EMMC_LIFE" if out.percentage_used.is_none() => {
+                let max_est = trimmed
+                    .split_whitespace()
+                    .filter_map(parse_emmc_hex)
+                    .filter(|&v| (1..=11).contains(&v))
+                    .max();
+                if let Some(est) = max_est {
+                    out.percentage_used = Some((est.saturating_mul(10)).min(100));
+                }
+            }
             "HWMONTEMP" if out.temperature.is_none() => {
                 if let Ok(v) = trimmed.parse::<f64>() {
                     let c = if v > 200.0 { v / 1000.0 } else { v };
@@ -1742,8 +2386,8 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                 }
             }
             "NOTE" => {
-                if !notes.contains(&trimmed.to_string()) {
-                    notes.push(trimmed.to_string());
+                if !flags.notes.contains(&trimmed.to_string()) {
+                    flags.notes.push(trimmed.to_string());
                 }
             }
             "DISKUTIL" => {
@@ -1759,32 +2403,50 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                     }
                 }
             }
+            "SMARTJSON" => {
+                json_buf.push_str(line);
+                json_buf.push('\n');
+            }
             "SMART" => {
                 if trimmed == "SMARTCTL_MISSING" {
-                    smart_missing = true;
+                    flags.smart_missing = true;
                     continue;
                 }
                 if trimmed == "DEVICE_NOT_BLOCK" {
-                    notes.push("该挂载点不是块设备".to_string());
+                    flags.notes.push("该挂载点不是块设备".to_string());
                     continue;
                 }
                 let lower = trimmed.to_ascii_lowercase();
                 if lower.contains("permission denied") || lower.contains("operation not permitted")
                 {
-                    smart_perm_denied = true;
+                    flags.smart_perm_denied = true;
                 }
-                if smart_err_line.is_empty()
+                if flags.smart_err_line.is_empty()
                     && (lower.starts_with("smartctl open device:")
                         || lower.starts_with("read device identity failed")
                         || lower.contains("failed:"))
                 {
-                    smart_err_line = trimmed.to_string();
+                    flags.smart_err_line = trimmed.to_string();
                 }
                 if lower.contains("smart support is: unavailable")
                     || lower.contains("unable to detect device type")
                     || lower.contains("operation not supported")
                 {
-                    smart_not_supported = true;
+                    flags.smart_not_supported = true;
+                }
+
+                if lower.starts_with("accumulated power on time") {
+                    if let Some(tok) = trimmed.split_whitespace().last() {
+                        if let Some(h) = tok.split(':').next().and_then(parse_first_u64) {
+                            out.power_on_hours = Some(h);
+                        }
+                    }
+                } else if lower.starts_with("number of hours powered up") {
+                    if let Some((_, rhs)) = trimmed.split_once('=') {
+                        if let Some(h) = rhs.trim().split('.').next().and_then(parse_first_u64) {
+                            out.power_on_hours = Some(h);
+                        }
+                    }
                 }
 
                 if let Some((k, v)) = trimmed.split_once(':') {
@@ -1794,7 +2456,7 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                         "Device Model" | "Model Number" | "Product" if !val.is_empty() => {
                             out.model = val.to_string();
                         }
-                        "Serial Number" if !val.is_empty() => {
+                        "Serial Number" | "Serial number" if !val.is_empty() => {
                             out.serial = val.to_string();
                         }
                         "SMART overall-health self-assessment test result"
@@ -1817,7 +2479,7 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                                 out.power_on_hours = Some(h);
                             }
                         }
-                        "Power Cycles" => {
+                        "Power Cycles" | "Accumulated start-stop cycles" => {
                             if let Some(c) = parse_first_u64(val) {
                                 out.power_cycles = Some(c);
                             }
@@ -1829,6 +2491,9 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                             out.available_spare = parse_first_u64(val);
                         }
                         "Media and Data Integrity Errors" => {
+                            out.media_errors = parse_first_u64(val);
+                        }
+                        "Elements in grown defect list" if out.media_errors.is_none() => {
                             out.media_errors = parse_first_u64(val);
                         }
                         "Temperature" | "Current Drive Temperature" | "Temperature Sensor 1" => {
@@ -1871,7 +2536,11 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                         "Temperature_Celsius" | "Airflow_Temperature_Cel"
                             if out.temperature.is_none() =>
                         {
-                            if let Some(t) = raw_val.parse::<i32>().ok() {
+                            if let Some(t) = raw_val
+                                .split(['(', '/', 'C'])
+                                .next()
+                                .and_then(|s| s.parse::<i32>().ok())
+                            {
                                 if (0..150).contains(&t) {
                                     out.temperature = Some(t);
                                 }
@@ -1885,7 +2554,7 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
                 let lower = trimmed.to_ascii_lowercase();
                 if lower.contains("permission denied") || lower.contains("operation not permitted")
                 {
-                    smart_perm_denied = true;
+                    flags.smart_perm_denied = true;
                 }
                 if let Some((k, v)) = trimmed.split_once(':') {
                     let key = k.trim().to_ascii_lowercase();
@@ -1934,19 +2603,162 @@ fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
         }
     }
 
-    if out.health.is_empty() && out.power_on_hours.is_none() && out.power_cycles.is_none() {
-        if smart_missing {
-            notes.push("目标主机未安装 smartctl（smartmontools）".to_string());
-        } else if smart_perm_denied {
-            notes.push("权限不足，需要 root 或免密 sudo 运行 smartctl 读取 SMART 信息".to_string());
-        } else if smart_not_supported {
-            notes.push("该设备不支持或未启用 SMART（常见于虚拟机/虚拟磁盘）".to_string());
-        } else if !smart_err_line.is_empty() {
-            notes.push(smart_err_line);
+    if section == "SMARTJSON" && !json_buf.is_empty() {
+        parse_smart_json(&mut out, &mut flags, &json_buf);
+    }
+
+    if out.health.is_empty()
+        && out.power_on_hours.is_none()
+        && out.power_cycles.is_none()
+        && out.percentage_used.is_none()
+    {
+        if flags.smart_missing {
+            flags
+                .notes
+                .push("目标主机未安装 smartctl（smartmontools）".to_string());
+        } else if flags.smart_perm_denied {
+            flags
+                .notes
+                .push("权限不足，需要 root 或免密 sudo 运行 smartctl 读取 SMART 信息".to_string());
+        } else if flags.smart_not_supported {
+            flags
+                .notes
+                .push("该设备不支持或未启用 SMART（常见于虚拟机/虚拟磁盘）".to_string());
+        } else if !flags.smart_err_line.is_empty() {
+            flags.notes.push(flags.smart_err_line);
         }
     }
-    out.note = notes.join("；");
+    out.note = flags.notes.join("；");
     out
+}
+
+fn parse_disk_detail(fs: String, mount: String, raw: &str) -> DiskSmartDetail {
+    let mut scope_note = String::new();
+    let mut in_scope_note = false;
+    let mut in_busy_map = false;
+    let mut busy_by_dev: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut item_blocks: Vec<String> = Vec::new();
+    let mut cur_block = String::new();
+    let mut saw_item_marker = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "===SCOPE_NOTE===" {
+            in_scope_note = true;
+            in_busy_map = false;
+            continue;
+        }
+        if trimmed == "===BUSY===" && saw_item_marker {
+            in_busy_map = true;
+            in_scope_note = false;
+            continue;
+        }
+        if trimmed == "===ITEM===" {
+            in_scope_note = false;
+            in_busy_map = false;
+            if saw_item_marker && !cur_block.trim().is_empty() {
+                item_blocks.push(std::mem::take(&mut cur_block));
+            }
+            saw_item_marker = true;
+            continue;
+        }
+        if in_busy_map {
+            if trimmed.starts_with("===") && trimmed.ends_with("===") {
+                in_busy_map = false;
+            } else {
+                if let Some((dev, pct_s)) = trimmed.split_once('\t') {
+                    if let Ok(pct) = pct_s.trim().parse::<u8>() {
+                        busy_by_dev.insert(dev.trim().to_string(), pct.min(100));
+                    }
+                }
+                continue;
+            }
+        }
+        if in_scope_note {
+            if trimmed.starts_with("===") && trimmed.ends_with("===") {
+                in_scope_note = false;
+            } else if !trimmed.is_empty() {
+                if !scope_note.is_empty() {
+                    scope_note.push('；');
+                }
+                scope_note.push_str(trimmed);
+                continue;
+            }
+        }
+        cur_block.push_str(line);
+        cur_block.push('\n');
+    }
+    if !cur_block.trim().is_empty() {
+        item_blocks.push(cur_block);
+    }
+
+    let mut items: Vec<DiskSmartItem> = item_blocks
+        .iter()
+        .map(|blk| parse_disk_item(&fs, blk))
+        .collect();
+    if items.is_empty() {
+        items.push(DiskSmartItem {
+            device: fs.clone(),
+            ..Default::default()
+        });
+    }
+
+    // Attach per-block-device busy utilization (matches `/dev/sdb` as well as
+    // `/dev/sdb (megaraid,1)`).
+    if !busy_by_dev.is_empty() {
+        for item in &mut items {
+            if item.busy_percent.is_some() {
+                continue;
+            }
+            let base_dev = item.device.split_whitespace().next().unwrap_or("");
+            if let Some(&pct) = busy_by_dev
+                .get(&item.device)
+                .or_else(|| busy_by_dev.get(base_dev))
+            {
+                item.busy_percent = Some(pct);
+            }
+        }
+    }
+
+    // Deduplicate identical physical disks (e.g. same device + serial).
+    let mut deduped: Vec<DiskSmartItem> = Vec::with_capacity(items.len());
+    for item in items {
+        let dup = deduped
+            .iter()
+            .any(|d| d.device == item.device && d.serial == item.serial);
+        if !dup {
+            deduped.push(item);
+        }
+    }
+
+    let first = deduped.first().cloned().unwrap_or_default();
+    let mut top_note = first.note.clone();
+    if !scope_note.is_empty() {
+        if top_note.is_empty() {
+            top_note = scope_note;
+        } else {
+            top_note = format!("{scope_note}；{top_note}");
+        }
+    }
+
+    DiskSmartDetail {
+        device: first.device,
+        fs,
+        mount,
+        model: first.model,
+        serial: first.serial,
+        health: first.health,
+        temperature: first.temperature,
+        busy_percent: first.busy_percent,
+        power_on_hours: first.power_on_hours,
+        power_cycles: first.power_cycles,
+        percentage_used: first.percentage_used,
+        available_spare: first.available_spare,
+        media_errors: first.media_errors,
+        size: first.size,
+        note: top_note,
+        disks: deduped,
+    }
 }
 
 pub(crate) async fn get_disk_detail(
@@ -1973,8 +2785,8 @@ pub(crate) async fn get_disk_detail(
         &host_query,
         &cmd,
         Some(&win_ps),
-        128 * 1024,
-        Duration::from_secs(15),
+        512 * 1024,
+        Duration::from_secs(20),
     )
     .await
     {
@@ -1989,6 +2801,7 @@ pub(crate) async fn get_disk_detail(
                 %target,
                 %fs,
                 %mount,
+                disk_count = parsed.disks.len(),
                 resolved_dev = %parsed.device,
                 model = %parsed.model,
                 serial = %parsed.serial,
@@ -2023,6 +2836,8 @@ struct ServiceItem {
     active: String,
     sub: String,
     description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2070,6 +2885,26 @@ elif command -v service >/dev/null 2>&1; then
   }' | head -n 400
 else
   echo '===NO_SYSTEMD==='
+fi
+echo '===SVCPORTS==='
+SS=$(command -v ss 2>/dev/null || true)
+if [ -n "$SS" ]; then
+  SSCMD="$SS"
+  if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n "$SS" -V >/dev/null 2>&1; then
+    SSCMD="sudo -n $SS"
+  fi
+  $SSCMD -tlnpH 2>/dev/null | while IFS= read -r ln; do
+    case "$ln" in *pid=*) ;; *) continue;; esac
+    addr=$(printf '%s\n' "$ln" | awk '{print $4}')
+    port="${addr##*:}"
+    case "$port" in ''|*[!0-9]*) continue;; esac
+    pids=$(printf '%s\n' "$ln" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
+    for p in $pids; do
+      [ -r "/proc/$p/cgroup" ] || continue
+      u=$(grep -oE '[A-Za-z0-9@._:-]+\.service' "/proc/$p/cgroup" 2>/dev/null | head -n 1)
+      [ -n "$u" ] && printf '%s\t%s\n' "$u" "$port"
+    done
+  done
 fi"#;
 
 const WINDOWS_HOST_SERVICES_PS: &str = r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8
@@ -2081,12 +2916,17 @@ $st="$($_.Status)".ToLower()
 $act=if($st -eq 'running'){'active'}else{'inactive'}
 $dn=($_.DisplayName -replace '[\r\n\t]+',' ')
 "$($_.Name)`tloaded`t$act`t$st`t$dn"
-}"#;
+}
+"===SVCPORTS==="
+$sp=@{};gcim Win32_Service|?{$_.ProcessId -gt 0}|%{$sp["$($_.ProcessId)"]=$_.Name}
+Get-NetTCPConnection -State Listen|%{$u=$sp["$($_.OwningProcess)"];if($u){"$u`t$($_.LocalPort)"}}"#;
 
 fn parse_host_services(target: String, name: String, raw: &str) -> HostServicesResponse {
     let mut section = "";
     let mut available = true;
     let mut services = Vec::new();
+    let mut svc_ports: std::collections::HashMap<String, Vec<u16>> =
+        std::collections::HashMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -2100,6 +2940,10 @@ fn parse_host_services(target: String, name: String, raw: &str) -> HostServicesR
             section = "services";
             continue;
         }
+        if trimmed == "===SVCPORTS===" {
+            section = "svcports";
+            continue;
+        }
         if section == "services" {
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() >= 4 {
@@ -2109,8 +2953,27 @@ fn parse_host_services(target: String, name: String, raw: &str) -> HostServicesR
                     active: cols[2].trim().to_string(),
                     sub: cols[3].trim().to_string(),
                     description: cols.get(4).map(|s| s.trim()).unwrap_or("").to_string(),
+                    ports: Vec::new(),
                 });
             }
+        } else if section == "svcports" {
+            if let Some((u, p)) = trimmed.split_once('\t') {
+                if let Ok(port) = p.trim().parse::<u16>() {
+                    if port > 0 {
+                        svc_ports
+                            .entry(u.trim().to_ascii_lowercase())
+                            .or_default()
+                            .push(port);
+                    }
+                }
+            }
+        }
+    }
+    for svc in &mut services {
+        if let Some(mut ps) = svc_ports.remove(&svc.unit.to_ascii_lowercase()) {
+            ps.sort_unstable();
+            ps.dedup();
+            svc.ports = ps;
         }
     }
     HostServicesResponse {
@@ -2393,6 +3256,10 @@ struct ContainerDetail {
     state: String,
     status: String,
     ports: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    listen_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_host: Option<String>,
     cpu_percent: f64,
     mem_percent: f64,
     mem_usage: String,
@@ -2425,9 +3292,38 @@ for c in docker podman nerdctl; do
       printf '%s\n' "$CRT"
       echo '===PS==='
       [ -n "$out" ] && printf '%s\n' "$out"
-      if [ -n "$("$c" ps -q 2>/dev/null)" ]; then
+      Q=$("$c" ps -q 2>/dev/null)
+      if [ -n "$Q" ]; then
         echo '===STATS==='
         "$c" stats --no-stream --format '{{.ID}}{{"\t"}}{{.CPUPerc}}{{"\t"}}{{.MemUsage}}{{"\t"}}{{.MemPerc}}{{"\t"}}{{.NetIO}}{{"\t"}}{{.BlockIO}}{{"\t"}}{{.PIDs}}' 2>/dev/null
+        echo '===INSPECT==='
+        "$c" inspect --format '{{.Id}}{{"\t"}}{{.State.Pid}}{{"\t"}}{{.HostConfig.NetworkMode}}{{"\t"}}{{if .NetworkSettings.IPAddress}}{{.NetworkSettings.IPAddress}}{{else}}{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}} {{end}}{{end}}{{end}}' $Q 2>/dev/null | while IFS="$(printf '\t')" read -r cid cpid netm cip; do
+          cip=$(printf '%s' "$cip" | awk '{print $1}')
+          lports=""
+          if [ "$netm" != "host" ] && [ -n "$cpid" ] && [ "$cpid" -gt 0 ] 2>/dev/null; then
+            lports=$(awk 'FNR>1 && $4=="0A"{split($2,a,":"); print a[2]}' "/proc/$cpid/net/tcp" "/proc/$cpid/net/tcp6" 2>/dev/null | sort -u | tr '\n' ',')
+          fi
+          printf '%s\t%s\t%s\t%s\t%s\n' "$cid" "$cpid" "$netm" "$cip" "$lports"
+        done
+        echo '===HOST_LISTEN==='
+        SS=$(command -v ss 2>/dev/null || true)
+        if [ -n "$SS" ]; then
+          SSCMD="$SS"
+          if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n "$SS" -V >/dev/null 2>&1; then
+            SSCMD="sudo -n $SS"
+          fi
+          $SSCMD -tlnpH 2>/dev/null | while IFS= read -r ln; do
+            case "$ln" in *pid=*) ;; *) continue;; esac
+            addr=$(printf '%s\n' "$ln" | awk '{print $4}')
+            port="${addr##*:}"
+            case "$port" in ''|*[!0-9]*) continue;; esac
+            pids=$(printf '%s\n' "$ln" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
+            for p in $pids; do
+              cg=$(tr '\n' ' ' < "/proc/$p/cgroup" 2>/dev/null || true)
+              printf '%s\t%s\t%s\n' "$p" "$port" "$cg"
+            done
+          done
+        fi
       fi
       break
     elif [ -z "$ERR" ]; then
@@ -2574,6 +3470,10 @@ fn parse_pct(raw: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn has_published_host_port(ports: &str) -> bool {
+    ports.contains("->")
+}
+
 fn parse_host_containers(target: String, name: String, raw: &str) -> HostContainersResponse {
     let mut section = "";
     let mut runtime = String::new();
@@ -2581,6 +3481,13 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
     let mut containers: Vec<ContainerDetail> = Vec::new();
     let mut stats_map: std::collections::HashMap<String, (f64, String, f64, String, String, u64)> =
         std::collections::HashMap::new();
+    // short_id -> (full_id, pid, net_mode, ip, proc_net_ports)
+    let mut inspect_map: std::collections::HashMap<
+        String,
+        (String, u32, String, String, Vec<u16>),
+    > = std::collections::HashMap::new();
+    // (pid, port, cgroup_text) from host-level `ss -tlnpH`
+    let mut host_listeners: Vec<(u32, u16, String)> = Vec::new();
 
     for raw_line in raw.lines() {
         let line = raw_line.trim_end_matches(['\r', '\n']);
@@ -2617,6 +3524,8 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
                         state,
                         status,
                         ports,
+                        listen_ports: Vec::new(),
+                        proxy_host: None,
                         cpu_percent: 0.0,
                         mem_percent: 0.0,
                         mem_usage: String::new(),
@@ -2645,6 +3554,47 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
                     );
                 }
             }
+            "INSPECT" => {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 3 {
+                    let full_id = cols[0].trim().to_string();
+                    let short_id = short_container_id(&full_id);
+                    if short_id.is_empty() {
+                        continue;
+                    }
+                    let pid = cols[1].trim().parse::<u32>().unwrap_or(0);
+                    let net_mode = cols[2].trim().to_ascii_lowercase();
+                    let ip = cols.get(3).map(|s| s.trim()).unwrap_or("").to_string();
+                    let mut ports = Vec::new();
+                    if let Some(hex_csv) = cols.get(4) {
+                        for tok in hex_csv.split(',') {
+                            let t = tok.trim();
+                            if t.is_empty() {
+                                continue;
+                            }
+                            if let Ok(p) = u16::from_str_radix(t, 16) {
+                                if p > 0 {
+                                    ports.push(p);
+                                }
+                            }
+                        }
+                    }
+                    ports.sort_unstable();
+                    ports.dedup();
+                    inspect_map.insert(short_id, (full_id, pid, net_mode, ip, ports));
+                }
+            }
+            "HOST_LISTEN" => {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 2 {
+                    let pid = cols[0].trim().parse::<u32>().unwrap_or(0);
+                    let port = cols[1].trim().parse::<u16>().unwrap_or(0);
+                    let cg = cols.get(2).map(|s| s.trim()).unwrap_or("").to_string();
+                    if port > 0 && (pid > 0 || !cg.is_empty()) {
+                        host_listeners.push((pid, port, cg));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2657,6 +3607,29 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
             ctr.net_io = net_io.clone();
             ctr.block_io = block_io.clone();
             ctr.pids = *pids;
+        }
+        if !has_published_host_port(&ctr.ports) {
+            if let Some((full_id, cpid, net_mode, ip, proc_ports)) = inspect_map.get(&ctr.id) {
+                if net_mode == "host" {
+                    let mut matched = Vec::new();
+                    for (lpid, lport, cg) in &host_listeners {
+                        if (*cpid > 0 && *lpid == *cpid)
+                            || (!full_id.is_empty() && cg.contains(full_id.as_str()))
+                            || (!ctr.id.is_empty() && cg.contains(ctr.id.as_str()))
+                        {
+                            matched.push(*lport);
+                        }
+                    }
+                    matched.sort_unstable();
+                    matched.dedup();
+                    ctr.listen_ports = matched;
+                } else if !proc_ports.is_empty() {
+                    ctr.listen_ports = proc_ports.clone();
+                    if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
+                        ctr.proxy_host = Some(ip.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -2686,6 +3659,52 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
     }
 }
 
+/// Extract `(pid, local_port)` pairs from one listening socket line emitted by
+/// `ss -tlnpH`, `netstat -tlnp`, or Windows `<pid>\t<port>`.
+fn parse_listen_line_pid_ports(line: &str) -> Vec<(u32, u16)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some((pid_s, port_s)) = trimmed.split_once('\t') {
+        if let (Ok(pid), Ok(port)) = (pid_s.trim().parse::<u32>(), port_s.trim().parse::<u16>()) {
+            if pid > 0 && port > 0 {
+                return vec![(pid, port)];
+            }
+        }
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() < 5 {
+        return Vec::new();
+    }
+    let (_, port) = split_addr_port(parts[3]);
+    if port == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if trimmed.contains("pid=") {
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find("pid=") {
+            rest = &rest[idx + 4..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(pid) = digits.parse::<u32>() {
+                if pid > 0 {
+                    out.push((pid, port));
+                }
+            }
+        }
+    } else if parts.len() >= 7 && parts[5].eq_ignore_ascii_case("LISTEN") {
+        if let Some((pid_s, _)) = parts[6].split_once('/') {
+            if let Ok(pid) = pid_s.parse::<u32>() {
+                if pid > 0 {
+                    out.push((pid, port));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailResponse {
     let mut section = "";
     let mut hostname = String::new();
@@ -2711,6 +3730,8 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
     let mut disks = Vec::new();
     let mut networks = Vec::new();
     let mut processes = Vec::new();
+    let mut pid_ports: std::collections::HashMap<u32, Vec<u16>> = std::collections::HashMap::new();
+    let mut lsof_cur_pid: u32 = 0;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -2878,10 +3899,36 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
                         mem: mem_s.parse::<f64>().unwrap_or(0.0),
                         rss_kb: rss_s.parse::<u64>().unwrap_or(0),
                         command,
+                        ports: Vec::new(),
                     });
                 }
             }
+            "LISTEN" => {
+                for (pid, port) in parse_listen_line_pid_ports(trimmed) {
+                    pid_ports.entry(pid).or_default().push(port);
+                }
+            }
+            "LSOF" => {
+                if let Some(pid_s) = trimmed.strip_prefix('p') {
+                    lsof_cur_pid = pid_s.parse::<u32>().unwrap_or(0);
+                } else if let Some(addr) = trimmed.strip_prefix('n') {
+                    if lsof_cur_pid > 0 {
+                        let (_, port) = split_addr_port(addr);
+                        if port > 0 {
+                            pid_ports.entry(lsof_cur_pid).or_default().push(port);
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    for proc in &mut processes {
+        if let Some(mut ps) = pid_ports.remove(&proc.pid) {
+            ps.sort_unstable();
+            ps.dedup();
+            proc.ports = ps;
         }
     }
 
@@ -3218,6 +4265,119 @@ power_on_hours                      : 2,345
         assert_eq!(nc.power_cycles, Some(89));
         assert_eq!(nc.power_on_hours, Some(2345));
         assert!(nc.note.is_empty());
+
+        let sas_mega = "\
+===DEV===
+/dev/sdb
+===SYSMODEL===
+PERC H730P Mini
+===SMART===
+===DEV===
+/dev/sdb (megaraid,1)
+===SMART===
+Vendor:               SEAGATE
+Product:              ST1200MM0088
+Serial number:        S401ABCD
+User Capacity:        1,200,243,695,616 bytes [1.20 TB]
+SMART Health Status: OK
+Current Drive Temperature:     34 C
+Accumulated power on time, hours:minutes 45123:15
+Accumulated start-stop cycles:  18
+Elements in grown defect list: 0
+";
+        let sm = parse_disk_detail("/dev/sdb1".into(), "/data".into(), sas_mega);
+        assert_eq!(sm.device, "/dev/sdb (megaraid,1)");
+        assert_eq!(sm.model, "ST1200MM0088");
+        assert_eq!(sm.serial, "S401ABCD");
+        assert_eq!(sm.health, "OK");
+        assert_eq!(sm.size, "1.20 TB");
+        assert_eq!(sm.temperature, Some(34));
+        assert_eq!(sm.power_on_hours, Some(45123));
+        assert_eq!(sm.power_cycles, Some(18));
+        assert_eq!(sm.media_errors, Some(0));
+        assert!(sm.note.is_empty());
+
+        let cmd = build_disk_detail_cmd("/dev/sdb1", "/data");
+        assert!(cmd.contains("--scan-open"));
+        assert!(cmd.contains("lsblk -s -n -r -o NAME,TYPE"));
+        assert!(cmd.contains("/sys/block/$_cur/slaves"));
+        assert!(cmd.contains("megaraid"));
+        assert!(cmd.contains("sat+megaraid"));
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&cmd)
+                .status()
+                .expect("run /bin/sh -n");
+            assert!(
+                status.success(),
+                "disk detail shell script must be valid POSIX sh"
+            );
+        }
+
+        let multi_json = r#"===SCOPE_NOTE===
+该挂载点为聚合/虚拟文件系统，已列出宿主机检测到的物理磁盘
+===ITEM===
+===DEV===
+/dev/nvme0n1
+===SMARTJSON===
+{
+  "model_name": "ZHITAI TiPlus7100 2TB",
+  "serial_number": "ZTA42T0BA231763MJB",
+  "user_capacity": {"bytes": 2048408248320},
+  "smart_status": {"passed": true},
+  "temperature": {"current": 36},
+  "power_on_time": {"hours": 26470},
+  "power_cycle_count": 216,
+  "nvme_smart_health_information_log": {
+    "available_spare": 100,
+    "percentage_used": 1,
+    "media_errors": 0
+  }
+}
+===ITEM===
+===DEV===
+/dev/mmcblk0
+===SYSMODEL===
+Y0S256
+===SYSSERIAL===
+0x44472230
+===SYSSIZE===
+500118192
+===EMMC_EOL===
+0x01
+===EMMC_LIFE===
+0x01 0x02
+===SMART===
+/dev/mmcblk0: Unable to detect device type
+===BUSY===
+/dev/nvme0n1	12
+/dev/mmcblk0	3
+"#;
+        let mj = parse_disk_detail("trimafs".into(), "/fs".into(), multi_json);
+        assert_eq!(mj.disks.len(), 2);
+        assert_eq!(mj.device, "/dev/nvme0n1");
+        assert_eq!(mj.model, "ZHITAI TiPlus7100 2TB");
+        assert_eq!(mj.health, "PASSED");
+        assert_eq!(mj.temperature, Some(36));
+        assert_eq!(mj.busy_percent, Some(12));
+        assert_eq!(mj.power_on_hours, Some(26470));
+        assert_eq!(mj.power_cycles, Some(216));
+        assert_eq!(mj.percentage_used, Some(1));
+        assert_eq!(mj.available_spare, Some(100));
+        assert_eq!(mj.media_errors, Some(0));
+        assert!(mj.note.contains("聚合/虚拟文件系统"));
+
+        let emmc = &mj.disks[1];
+        assert_eq!(emmc.device, "/dev/mmcblk0");
+        assert_eq!(emmc.model, "Y0S256");
+        assert_eq!(emmc.serial, "0x44472230");
+        assert_eq!(emmc.health, "PASSED");
+        assert_eq!(emmc.busy_percent, Some(3));
+        assert_eq!(emmc.percentage_used, Some(20));
+        assert!(emmc.note.is_empty());
     }
 
     #[test]
@@ -3284,6 +4444,115 @@ lab-01
         );
         assert!(rw_js.contains("(window.__spPath?window.__spPath():location.pathname).startsWith"));
         assert!(rw_js.contains("window.location.pathname='/login'"));
+
+        assert_eq!(normalize_proxy_host(None).unwrap(), "127.0.0.1");
+        assert_eq!(
+            normalize_proxy_host(Some("localhost")).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            normalize_proxy_host(Some("172.17.0.5")).unwrap(),
+            "172.17.0.5"
+        );
+        assert_eq!(normalize_proxy_host(Some("::1")).unwrap(), "::1");
+        assert!(normalize_proxy_host(Some("evil.example.com")).is_err());
+        assert_eq!(format_host_port("::1", 8080), "[::1]:8080");
+        assert_eq!(format_host_port("172.17.0.5", 80), "172.17.0.5:80");
+    }
+
+    #[test]
+    fn parse_host_detail_attaches_process_listening_ports() {
+        let sample = "\
+===HOST===
+srv-1
+===PROC===
+100 root 1.5 0.8 12345 /usr/sbin/nginx -g daemon off;
+101 www 0.5 0.4 6000 nginx: worker process
+200 cat 0.1 0.2 3000 python3 -m http.server 8000
+===LISTEN===
+LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=100,fd=6),(\"nginx\",pid=101,fd=6))
+LISTEN 0 511 [::]:443 [::]:* users:((\"nginx\",pid=100,fd=7))
+200\t8000
+";
+        let d = parse_host_detail("local".into(), "local".into(), sample);
+        assert_eq!(d.processes.len(), 3);
+        assert_eq!(d.processes[0].ports, vec![80, 443]);
+        assert_eq!(d.processes[1].ports, vec![80]);
+        assert_eq!(d.processes[2].ports, vec![8000]);
+    }
+
+    #[test]
+    fn parse_host_services_attaches_unit_listening_ports() {
+        let sample = "\
+===SERVICES===
+nginx.service\tloaded\tactive\trunning\tA high performance web server
+sshd.service\tloaded\tactive\trunning\tOpenBSD Secure Shell server
+===SVCPORTS===
+nginx.service\t443
+nginx.service\t80
+nginx.service\t80
+sshd.service\t22
+";
+        let res = parse_host_services("local".into(), "local".into(), sample);
+        assert_eq!(res.services.len(), 2);
+        assert_eq!(res.services[0].ports, vec![80, 443]);
+        assert_eq!(res.services[1].ports, vec![22]);
+    }
+
+    #[test]
+    fn parse_host_containers_detects_host_and_bridge_ports_without_publish() {
+        let sample = "\
+===RUNTIME===
+docker
+===PS===
+aaaa11112222\thost-app\tmy/app:latest\trunning\tUp 2 hours\t
+bbbb33334444\tbridge-web\tnginx:alpine\trunning\tUp 1 hour\t
+cccc55556666\tpub-web\tnginx:alpine\trunning\tUp 1 hour\t0.0.0.0:8080->80/tcp
+===INSPECT===
+aaaa11112222ffffffff\t4321\thost\t\t
+bbbb33334444eeeeeeee\t5432\tbridge\t172.17.0.5\t0050,1F90,0050,
+cccc55556666dddddddd\t6543\tbridge\t172.17.0.6\t0050,
+===HOST_LISTEN===
+4321\t9000\t0::/system.slice/docker-aaaa11112222ffffffff.scope
+9999\t9001\t0::/system.slice/docker-aaaa11112222ffffffff.scope
+8888\t22\t0::/system.slice/ssh.service
+";
+        let res = parse_host_containers("local".into(), "local".into(), sample);
+        assert_eq!(res.containers.len(), 3);
+        let host_c = res
+            .containers
+            .iter()
+            .find(|c| c.name == "host-app")
+            .unwrap();
+        assert_eq!(host_c.listen_ports, vec![9000, 9001]);
+        assert_eq!(host_c.proxy_host, None);
+
+        let bridge_c = res
+            .containers
+            .iter()
+            .find(|c| c.name == "bridge-web")
+            .unwrap();
+        assert_eq!(bridge_c.listen_ports, vec![80, 8080]);
+        assert_eq!(bridge_c.proxy_host.as_deref(), Some("172.17.0.5"));
+
+        let pub_c = res.containers.iter().find(|c| c.name == "pub-web").unwrap();
+        assert!(pub_c.listen_ports.is_empty());
+        assert_eq!(pub_c.proxy_host, None);
+
+        #[cfg(unix)]
+        for (label, script) in [
+            ("HOST_DETAIL_CMD", HOST_DETAIL_CMD),
+            ("HOST_SERVICES_CMD", HOST_SERVICES_CMD),
+            ("HOST_CONTAINERS_CMD", HOST_CONTAINERS_CMD),
+        ] {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(script)
+                .status()
+                .expect("run /bin/sh -n");
+            assert!(status.success(), "{label} must be valid POSIX sh");
+        }
     }
 }
 
@@ -3560,9 +4829,33 @@ pub(crate) struct ContainerProxyRequest {
     session: Option<String>,
     #[serde(default)]
     sid: Option<u32>,
+    #[serde(default)]
+    host: Option<String>,
     port: u16,
     #[serde(default)]
     label: Option<String>,
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn normalize_proxy_host(raw: Option<&str>) -> Result<String, &'static str> {
+    let Some(h) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("127.0.0.1".to_string());
+    };
+    let bare = h.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return Ok("127.0.0.1".to_string());
+    }
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(bare.to_string());
+    }
+    Err("代理目标主机必须是有效的 IP 地址或 localhost")
 }
 
 #[derive(Serialize)]
@@ -3583,6 +4876,10 @@ pub(crate) async fn post_container_proxy(
     if req.port == 0 {
         return error_response(StatusCode::BAD_REQUEST, "端口无效");
     }
+    let target_host = match normalize_proxy_host(req.host.as_deref()) {
+        Ok(h) => h,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+    };
     let mut target_server: Option<ServerConfig> = None;
     if let (Some(name), Some(id)) = (req.session.as_deref(), req.sid) {
         if let Some(session) = state.get(name) {
@@ -3595,6 +4892,7 @@ pub(crate) async fn post_container_proxy(
     }
     let token = state.register_container_proxy(crate::state::ContainerProxyTarget {
         server: target_server,
+        host: target_host,
         port: req.port,
         label: req.label.unwrap_or_default(),
         ssh_handle: Arc::new(tokio::sync::Mutex::new(None)),
@@ -3660,16 +4958,16 @@ fn strip_sshweb_cookie(raw: &str) -> String {
         .join("; ")
 }
 
-/// Rewrite an incoming `Referer` header to target the upstream loopback port
+/// Rewrite an incoming `Referer` header to target the upstream host:port
 /// with the `/api/proxy/{token}` prefix removed.
-fn rewrite_upstream_referer(raw: &str, token: &str, port: u16) -> String {
+fn rewrite_upstream_referer(raw: &str, token: &str, host_port: &str) -> String {
     let marker = format!("/api/proxy/{token}");
     if let Some(idx) = raw.find(&marker) {
         let rest = &raw[idx + marker.len()..];
         let path = if rest.is_empty() { "/" } else { rest };
-        format!("http://127.0.0.1:{port}{path}")
+        format!("http://{host_port}{path}")
     } else {
-        format!("http://127.0.0.1:{port}/")
+        format!("http://{host_port}/")
     }
 }
 
@@ -3708,12 +5006,12 @@ async fn proxy_container_impl(
     // the proxied container's own login cookies still work, ask for identity
     // encoding so HTML/JS/CSS can be rewritten cleanly, and align Origin /
     // Referer with the upstream Host so framework CSRF checks pass.
+    let upstream_host_port = format_host_port(&target.host, target.port);
     let mut raw_req = Vec::with_capacity(256 + body_bytes.len());
     raw_req.extend_from_slice(
         format!(
-            "{method} {upstream_path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: \
+            "{method} {upstream_path} HTTP/1.1\r\nHost: {upstream_host_port}\r\nAccept-Encoding: \
              identity\r\nConnection: close\r\n",
-            target.port
         )
         .as_bytes(),
     );
@@ -3736,13 +5034,12 @@ async fn proxy_container_impl(
             continue;
         }
         if name == "origin" {
-            raw_req.extend_from_slice(
-                format!("origin: http://127.0.0.1:{}\r\n", target.port).as_bytes(),
-            );
+            raw_req
+                .extend_from_slice(format!("origin: http://{upstream_host_port}\r\n").as_bytes());
             continue;
         }
         if name == "referer" {
-            let rw = rewrite_upstream_referer(val, &token, target.port);
+            let rw = rewrite_upstream_referer(val, &token, &upstream_host_port);
             raw_req.extend_from_slice(format!("referer: {rw}\r\n").as_bytes());
             continue;
         }
@@ -3784,6 +5081,7 @@ async fn proxy_container_impl(
         .unwrap_or(StatusCode::OK);
 
     let prefix = format!("/api/proxy/{token}");
+    let abs_target_http = format!("http://{upstream_host_port}");
     let abs_local_http = format!("http://127.0.0.1:{}", target.port);
     let abs_localhost_http = format!("http://localhost:{}", target.port);
     let mut is_chunked = false;
@@ -3832,7 +5130,9 @@ async fn proxy_container_impl(
             continue;
         }
         if key == "location" {
-            let rewritten = if let Some(rest) = val.strip_prefix(&abs_local_http) {
+            let rewritten = if let Some(rest) = val.strip_prefix(&abs_target_http) {
+                format!("{prefix}{rest}")
+            } else if let Some(rest) = val.strip_prefix(&abs_local_http) {
                 format!("{prefix}{rest}")
             } else if let Some(rest) = val.strip_prefix(&abs_localhost_http) {
                 format!("{prefix}{rest}")
@@ -4276,7 +5576,8 @@ async fn forward_raw_http(
 
     match &target.server {
         None => {
-            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", target.port)).await?;
+            let mut stream =
+                tokio::net::TcpStream::connect((target.host.as_str(), target.port)).await?;
             let _ = stream.set_nodelay(true);
             stream.write_all(raw_req).await?;
             stream.flush().await?;
@@ -4285,7 +5586,12 @@ async fn forward_raw_http(
         Some(srv) => {
             let mut handle = get_or_connect_proxy_ssh(config, target, srv).await?;
             let channel = match handle
-                .channel_open_direct_tcpip("127.0.0.1", u32::from(target.port), "127.0.0.1", 0)
+                .channel_open_direct_tcpip(
+                    target.host.as_str(),
+                    u32::from(target.port),
+                    "127.0.0.1",
+                    0,
+                )
                 .await
             {
                 Ok(ch) => ch,
@@ -4294,7 +5600,7 @@ async fn forward_raw_http(
                     handle = get_or_connect_proxy_ssh(config, target, srv).await?;
                     handle
                         .channel_open_direct_tcpip(
-                            "127.0.0.1",
+                            target.host.as_str(),
                             u32::from(target.port),
                             "127.0.0.1",
                             0,

@@ -52,6 +52,7 @@ pub const MAX_CONTAINER_PROXIES: usize = 64;
 #[derive(Clone)]
 pub struct ContainerProxyTarget {
     pub server: Option<crate::web::protocol::ServerConfig>,
+    pub host: String,
     pub port: u16,
     #[allow(dead_code)]
     pub label: String,

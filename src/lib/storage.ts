@@ -29,3 +29,13 @@ export function storageSet(key: string, value: unknown): void {
     // Quota exceeded / storage unavailable — non-fatal.
   }
 }
+
+/** Remove a sessionStorage entry; unavailability is swallowed. */
+export function storageRemove(key: string): void {
+  if (!browser) return;
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // Storage unavailable — non-fatal.
+  }
+}

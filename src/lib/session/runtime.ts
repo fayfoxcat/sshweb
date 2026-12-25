@@ -573,7 +573,7 @@ export function createSessionRuntime(env: RuntimeEnv) {
         pendingLocalSftp = false;
         const local = newIds.find((sid) => !get(state).shellServers[sid]);
         if (local !== undefined) {
-          pendingSftpOpen = { fromSid: local, server: null };
+          pendingSftpOpen = { fromSid: local, server: null, fromList: true };
           env.send({ sftpOpen: local });
         }
       }

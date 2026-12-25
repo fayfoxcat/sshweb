@@ -284,6 +284,7 @@ export type ProcessDetail = {
   mem: number;
   rssKb: number;
   command: string;
+  ports?: number[];
 };
 
 export type HostDetail = {
@@ -316,14 +317,13 @@ export async function fetchHostDetail(
   return request<HostDetail>(`/api/ops/host-detail${qs}`);
 }
 
-export type DiskSmartDetail = {
+export type DiskSmartItem = {
   device: string;
-  fs: string;
-  mount: string;
   model: string;
   serial: string;
   health: string;
   temperature: number | null;
+  busyPercent?: number | null;
   powerOnHours: number | null;
   powerCycles: number | null;
   percentageUsed?: number | null;
@@ -331,6 +331,12 @@ export type DiskSmartDetail = {
   mediaErrors?: number | null;
   size: string;
   note: string;
+};
+
+export type DiskSmartDetail = DiskSmartItem & {
+  fs: string;
+  mount: string;
+  disks?: DiskSmartItem[];
 };
 
 export async function fetchDiskDetail(
@@ -355,6 +361,7 @@ export type ServiceItem = {
   active: string;
   sub: string;
   description: string;
+  ports?: number[];
 };
 
 export type HostServices = {
@@ -426,6 +433,8 @@ export type ContainerDetail = {
   state: string;
   status: string;
   ports: string;
+  listenPorts?: number[];
+  proxyHost?: string | null;
   cpuPercent: number;
   memPercent: number;
   memUsage: string;
@@ -521,6 +530,7 @@ export type ContainerProxyResponse = {
 export async function createContainerProxy(payload: {
   session?: string;
   sid?: number | null;
+  host?: string | null;
   port: number;
   label?: string;
 }): Promise<ContainerProxyResponse> {
@@ -532,6 +542,7 @@ export async function createContainerProxy(payload: {
         payload.sid !== null && payload.sid !== undefined && payload.sid >= 0
           ? payload.sid
           : undefined,
+      host: payload.host || undefined,
       port: payload.port,
       label: payload.label,
     }),

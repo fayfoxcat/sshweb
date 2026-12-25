@@ -447,7 +447,7 @@ impl Session {
 
     fn insert_headless_shell_checked(&self, server: ServerConfig) -> Result<Sid> {
         let mut shells = self.shells.write();
-        if let Some((id, _)) = shells.iter().find(|(_, shell)| {
+        if let Some((id, shell)) = shells.iter_mut().find(|(_, shell)| {
             shell.hidden
                 && shell.container.is_none()
                 && shell
@@ -455,6 +455,9 @@ impl Session {
                     .as_ref()
                     .is_some_and(|cfg| same_target(cfg, &server))
         }) {
+            // Refresh the cached config so edits such as `startup_dir` or
+            // updated credentials take effect on reused headless SFTP shells.
+            shell.server = Some(server);
             return Ok(*id);
         }
         let headless_count = shells.iter().filter(|(_, s)| s.hidden).count();
@@ -1721,13 +1724,21 @@ mod tests {
         let first = session
             .insert_headless_shell_checked(remote_config())
             .unwrap();
-        // A concurrent second call (same host/port/user) reuses it — even with
-        // different display details.
+        // A concurrent second call (same host/port/user) reuses it — and
+        // refreshes the stored config (e.g. name / startup_dir) so edits take
+        // effect on subsequent SFTP probes.
         let mut same_target = remote_config();
         same_target.name = "renamed".into();
+        same_target.startup_dir = "/home".into();
         let second = session.insert_headless_shell_checked(same_target).unwrap();
         assert_eq!(first, second, "same target must reuse the headless shell");
         assert_eq!(session.shells.read().len(), 1);
+        let refreshed = session
+            .shell_server_config(second)
+            .flatten()
+            .expect("headless shell must keep its server config");
+        assert_eq!(refreshed.name, "renamed");
+        assert_eq!(refreshed.startup_dir, "/home");
 
         // A different target gets its own headless shell.
         let mut other = remote_config();
