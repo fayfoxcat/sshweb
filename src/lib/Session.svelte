@@ -36,6 +36,7 @@
   import { withBase } from "./base";
   import { Srocket } from "./srocket";
   import { lang, t } from "./i18n";
+  import { navProgress } from "./progress";
   import { makeToast } from "./toast";
   import { basename } from "./path";
   import {
@@ -69,13 +70,9 @@
   } from "./upload";
   import Tab from "./ui/Tab.svelte";
   import XTerm from "./ui/XTerm.svelte";
-  import Editor from "./ui/Editor.svelte";
   import FileManager from "./ui/FileManager.svelte";
-  import SnippetPanel from "./ui/SnippetPanel.svelte";
   import Servers from "./ui/Servers.svelte";
   import ServerStats from "./ui/ServerStats.svelte";
-  import ServerMonitorDialog from "./ui/ServerMonitorDialog.svelte";
-  import Settings from "./ui/Settings.svelte";
   import ConfirmDialog from "./ui/ConfirmDialog.svelte";
   import type { TerminalShortcutAction } from "./shortcuts";
 
@@ -105,13 +102,18 @@
   let serversOpen = $derived(openPanel === "servers");
   let fileManagerOpen = $derived(openPanel === "files");
   let snippetsOpen = $derived(openPanel === "snippets");
+  let snippetsMounted = $state(false);
+
+  $effect(() => {
+    if (snippetsOpen && !snippetsMounted) snippetsMounted = true;
+  });
 
   $effect(() => {
     storageSet(PANEL_STORAGE_KEY, openPanel);
   });
 
   let fileManager: any;
-  let snippetPanel: any;
+  let snippetPanel = $state<any>(undefined);
 
   const writers: Record<number, (data: string) => void> = {};
   const locks: Record<number, any> = {};
@@ -222,6 +224,7 @@
       if (pendingReads.has(key) && openEditors.includes(key)) {
         editorRefs[key]?.loadFile(data);
         pendingReads.delete(key);
+        finishReadProgress(key);
         return true;
       }
       return false;
@@ -230,7 +233,10 @@
       const key = editorKey(sid, path);
       if (pendingReads.has(key) && openEditors.includes(key)) {
         editorRefs[key]?.loadFileChunk(offset, total, data, done);
-        if (done) pendingReads.delete(key);
+        if (done) {
+          pendingReads.delete(key);
+          finishReadProgress(key);
+        }
         return true;
       }
       return false;
@@ -239,6 +245,7 @@
       const key = editorKey(sid, path);
       if (pendingTailReqs.get(key) === reqId && openEditors.includes(key)) {
         pendingTailReqs.delete(key);
+        finishReadProgress(key);
         editorRefs[key]?.loadTail(data, fileSize, truncated);
         return true;
       }
@@ -247,6 +254,7 @@
     routeEditorTailError: () => {
       for (const key of pendingTailReqs.keys()) {
         editorRefs[key]?.onTailError();
+        finishReadProgress(key);
       }
       pendingTailReqs.clear();
     },
@@ -292,7 +300,20 @@
   let tailPaths = $derived($editors.tail);
   let activeEditorPath = $derived($editorsActive);
 
-  const editorRefs: Record<string, Editor> = {};
+  const editorRefs: Record<string, any> = {};
+  let EditorComponent = $state<any>(null);
+  let editorLoadPromise: Promise<any> | null = null;
+
+  function ensureEditorComponent(): Promise<any> {
+    if (EditorComponent) return Promise.resolve(EditorComponent);
+    if (!editorLoadPromise) {
+      editorLoadPromise = import("./ui/Editor.svelte").then((m) => {
+        EditorComponent = m.default;
+        return m.default;
+      });
+    }
+    return editorLoadPromise;
+  }
   const pendingReads: Set<string> = new Set();
   const pendingTailReqs: Map<string, number> = new Map();
   let tailReqSeq = 0;
@@ -305,16 +326,33 @@
     return editorPaths[key] ?? "";
   }
 
+  const readProgressDone = new Map<string, () => void>();
+  function startReadProgress(key: string) {
+    finishReadProgress(key);
+    readProgressDone.set(key, navProgress.start());
+  }
+  function finishReadProgress(key: string) {
+    const done = readProgressDone.get(key);
+    if (done) {
+      readProgressDone.delete(key);
+      done();
+    }
+  }
+
   function sendRead(sid: number, path: string) {
     if (!srocket || sid < 0) return;
-    pendingReads.add(editorKey(sid, path));
+    const key = editorKey(sid, path);
+    pendingReads.add(key);
+    startReadProgress(key);
     srocket.send({ sftpRead: [sid, path] });
   }
 
   function sendTail(sid: number, path: string, maxBytes: number) {
     if (!srocket || sid < 0) return;
     const reqId = ++tailReqSeq;
-    pendingTailReqs.set(editorKey(sid, path), reqId);
+    const key = editorKey(sid, path);
+    pendingTailReqs.set(key, reqId);
+    startReadProgress(key);
     srocket.send({ sftpTail: [sid, reqId, path, maxBytes] });
   }
 
@@ -329,20 +367,26 @@
     const alreadyOpen = openEditors.includes(key);
     if (tail) {
       editors.open(filePath, sid, true);
-      if (alreadyOpen) {
-        void tick().then(() => editorRefs[key]?.enterTailMode());
-      } else {
-        sendTail(sid, filePath, 64 * 1024);
-      }
+      void ensureEditorComponent().then(async () => {
+        await tick();
+        if (alreadyOpen) {
+          editorRefs[key]?.enterTailMode();
+        } else {
+          sendTail(sid, filePath, 64 * 1024);
+        }
+      });
       return;
     }
     editors.open(filePath, sid);
-    if (!alreadyOpen) {
-      sendRead(sid, filePath);
-    }
-    if (line && line > 0) {
-      void tick().then(() => editorRefs[key]?.jumpToLine(line));
-    }
+    void ensureEditorComponent().then(async () => {
+      await tick();
+      if (!alreadyOpen) {
+        sendRead(sid, filePath);
+      }
+      if (line && line > 0) {
+        editorRefs[key]?.jumpToLine(line);
+      }
+    });
   }
 
   function reloadEditor(key: string) {
@@ -369,17 +413,20 @@
     if (editorsRestored) return;
     editorsRestored = true;
     const saved = loadEditorState();
-    if (!saved || !srocket) return;
-    for (const key of saved.open) {
-      const path = saved.pathByKey[key] ?? "";
-      const sid = saved.shellByKey[key] ?? activeId;
-      if (sid < 0 || !path) continue;
-      if (saved.tail.has(key)) {
-        sendTail(sid, path, 64 * 1024);
-      } else {
-        sendRead(sid, path);
+    if (!saved || !srocket || saved.open.length === 0) return;
+    void ensureEditorComponent().then(async () => {
+      await tick();
+      for (const key of saved.open) {
+        const path = saved.pathByKey[key] ?? "";
+        const sid = saved.shellByKey[key] ?? activeId;
+        if (sid < 0 || !path) continue;
+        if (saved.tail.has(key)) {
+          sendTail(sid, path, 64 * 1024);
+        } else {
+          sendRead(sid, path);
+        }
       }
-    }
+    });
   }
 
   let viewRestored = false;
@@ -1123,8 +1170,19 @@
 <main class="flex h-screen flex-col overflow-hidden" style:background={themeBg}>
   <!-- Tab bar -->
   <header
-    class="flex shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-2 py-[0.34rem]"
+    class="relative flex shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-2 py-[0.34rem]"
   >
+    <!-- Non-layout-shifting bottom progress line for async operations -->
+    <div
+      class="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[2px] overflow-hidden transition-opacity duration-300"
+      style:opacity={$navProgress.visible ? 1 : 0}
+      aria-hidden="true"
+    >
+      <div
+        class="h-full bg-gradient-to-r from-indigo-500 via-sky-400 to-emerald-400 transition-[width] duration-200 ease-out"
+        style:width={`${$navProgress.pct}%`}
+      ></div>
+    </div>
     <button
       class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
       class:bg-zinc-800={serversOpen}
@@ -1264,7 +1322,11 @@
     </div>
   </header>
 
-  <Settings open={settingsOpen} on:close={() => (settingsOpen = false)} />
+  {#if settingsOpen}
+    {#await import("./ui/Settings.svelte") then { default: Settings }}
+      <Settings open={settingsOpen} on:close={() => (settingsOpen = false)} />
+    {/await}
+  {/if}
 
   <!-- Terminal area -->
   <div class="flex flex-1 overflow-hidden">
@@ -1281,16 +1343,20 @@
       on:connectLocal={createLocalTerminal}
       on:openLocalSftp={openLocalSftp}
     />
-    <!-- Always mounted: the saved snippets come from the store, and the history
-         mode keeps its per-shell cache across open/close. -->
-    <SnippetPanel
-      bind:this={snippetPanel}
-      {srocket}
-      shellId={activeId >= 0 ? activeId : null}
-      {connected}
-      open={snippetsOpen}
-      onTypeIn={typeIntoTerminal}
-    />
+    <!-- Lazily loaded on first open, then kept mounted so history cache survives
+         open/close toggles without bloating initial page JS. -->
+    {#if snippetsMounted}
+      {#await import("./ui/SnippetPanel.svelte") then { default: SnippetPanel }}
+        <SnippetPanel
+          bind:this={snippetPanel}
+          {srocket}
+          shellId={activeId >= 0 ? activeId : null}
+          {connected}
+          open={snippetsOpen}
+          onTypeIn={typeIntoTerminal}
+        />
+      {/await}
+    {/if}
     <!-- Always mounted so in-progress transfers keep working while hidden. -->
     <FileManager
       bind:this={fileManager}
@@ -1543,40 +1609,46 @@
     </div>
   {/if}
 
-  <!-- Layered editors -->
-  {#each openEditors as key, i (key)}
-    {@const path = editorPathForKey(key)}
-    {@const sid = editorShellForKey(key)}
-    <Editor
-      bind:this={editorRefs[key]}
-      {srocket}
-      shellId={sid >= 0 ? sid : null}
-      filePath={path}
-      active={!minimizedPaths.has(key)}
-      initialTail={tailPaths.has(key)}
-      zIndex={key === activeEditorPath ? 60 + openEditors.length : 60 + i}
-      onMinimize={() => minimizeEditor(key)}
-      onActivate={() => activateEditor(key)}
-      onEditedChange={(dirty) => editors.markDirty(key, dirty)}
-      onTailModeChange={(isTail) => editors.setTail(key, isTail)}
-      onTailRequest={(maxBytes) => sendTail(sid, path, maxBytes)}
-      onReload={() => reloadEditor(key)}
-      onClose={() => closeEditor(key)}
-    />
-  {/each}
-  <ServerMonitorDialog
-    open={monitorOpen}
-    {sessionName}
-    {activeId}
-    targetLabel={activeId >= 0
-      ? tabTitle(activeId)
-      : $servers.local.name.trim() || t($lang, "servers.local")}
-    stats={$statsByShellStore[activeId] ?? null}
-    linkState={$link}
-    onOpenContainerTerminal={openContainerTerminal}
-    onOpenContainerSftp={openContainerSftp}
-    onClose={() => (monitorOpen = false)}
-  />
+  <!-- Layered editors (lazily loaded on first file open) -->
+  {#if EditorComponent}
+    {#each openEditors as key, i (key)}
+      {@const path = editorPathForKey(key)}
+      {@const sid = editorShellForKey(key)}
+      <EditorComponent
+        bind:this={editorRefs[key]}
+        {srocket}
+        shellId={sid >= 0 ? sid : null}
+        filePath={path}
+        active={!minimizedPaths.has(key)}
+        initialTail={tailPaths.has(key)}
+        zIndex={key === activeEditorPath ? 60 + openEditors.length : 60 + i}
+        onMinimize={() => minimizeEditor(key)}
+        onActivate={() => activateEditor(key)}
+        onEditedChange={(dirty: boolean) => editors.markDirty(key, dirty)}
+        onTailModeChange={(isTail: boolean) => editors.setTail(key, isTail)}
+        onTailRequest={(maxBytes: number) => sendTail(sid, path, maxBytes)}
+        onReload={() => reloadEditor(key)}
+        onClose={() => closeEditor(key)}
+      />
+    {/each}
+  {/if}
+  {#if monitorOpen}
+    {#await import("./ui/ServerMonitorDialog.svelte") then { default: ServerMonitorDialog }}
+      <ServerMonitorDialog
+        open={monitorOpen}
+        {sessionName}
+        {activeId}
+        targetLabel={activeId >= 0
+          ? tabTitle(activeId)
+          : $servers.local.name.trim() || t($lang, "servers.local")}
+        stats={$statsByShellStore[activeId] ?? null}
+        linkState={$link}
+        onOpenContainerTerminal={openContainerTerminal}
+        onOpenContainerSftp={openContainerSftp}
+        onClose={() => (monitorOpen = false)}
+      />
+    {/await}
+  {/if}
 
   <ConfirmDialog
     open={dangerPrompt !== null}

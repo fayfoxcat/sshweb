@@ -2,6 +2,7 @@
   import { cubicOut } from "svelte/easing";
   import { fly } from "svelte/transition";
   import {
+    ArchiveIcon,
     ChevronRightIcon,
     ClipboardIcon,
     CopyIcon,
@@ -40,6 +41,8 @@
     canTail?: boolean;
     /** True when exactly one `.cast` recording file is selected. */
     canPlayCast?: boolean;
+    /** True when exactly one supported archive file is selected. */
+    canExtract?: boolean;
     onClose: () => void;
     /** Fired with a menu action id after the menu is closed. */
     onAction: (action: string) => void;
@@ -54,35 +57,23 @@
     pasteTargetName = null,
     canTail = false,
     canPlayCast = false,
+    canExtract = false,
     onClose,
     onAction,
   }: Props = $props();
 
   let newSubmenuOpen = $state(false);
-  let uploadSubmenuOpen = $state(false);
 
-  /** Width of the widest flyout (`w-48` = 192px + 2px border): what decides
-   *  whether a flyout still fits to the right of its row. */
-  const FLYOUT_WIDTH = 194;
-  /** Gap kept between the menu and the viewport edges (px). */
+  const FLYOUT_WIDTH = 180;
   const EDGE_MARGIN = 4;
 
   let el = $state<HTMLDivElement>();
-  /** Clamped position, or `null` until the menu has been measured: the menu's
-   *  real size only exists once it has been rendered, so until then it stays at
-   *  the pointer and is kept invisible — it must never paint a frame outside
-   *  the viewport, which is the bug this replaced (see the effect below). */
   let placed = $state<{ left: number; top: number } | null>(null);
-  /** Whether the flyouts have to open to the left of their row. */
   let flipFlyout = $state(false);
 
   $effect(() => {
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    // Clamp against the **measured** box. This is why the size is not
-    // hardcoded: the menu's height depends on how many rows it has, and a
-    // right-click near the bottom edge used to cut the last rows off whenever
-    // the assumed height was too small.
     const width = rect.width;
     const height = rect.height;
     const nextLeft = Math.max(
@@ -93,16 +84,9 @@
       EDGE_MARGIN,
       Math.min(y, window.innerHeight - height - EDGE_MARGIN),
     );
-    // A flyout opens to the right of its row (`left-full`). Flip it, but only
-    // when flipping is what actually keeps it on screen — otherwise a menu
-    // sitting in the middle of a narrow window would keep its flyouts on the
-    // left for no reason.
     const roomRight = window.innerWidth - (nextLeft + width + EDGE_MARGIN);
     const roomLeft = nextLeft - EDGE_MARGIN;
     flipFlyout = roomRight < FLYOUT_WIDTH && roomLeft > roomRight;
-    // No vertical flip needs to exist: the clamped menu keeps every row inside
-    // the viewport, and the two flyout rows sit in its first ~125px, so a
-    // ~78px flyout cannot leave through the bottom.
     placed = { left: nextLeft, top: nextTop };
   });
 
@@ -111,8 +95,6 @@
     onAction(action);
   }
 
-  /** Click a menu button: stop propagation (keep the menu open handler from
-   *  treating it as an outside click) then fire the action. */
   function stopClick(event: MouseEvent, action: string) {
     event.stopPropagation();
     fire(action);
@@ -127,7 +109,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed z-[90] w-52 rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
+  class="fixed z-[90] w-56 rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
   class:invisible={!placed}
   class:ctx-pop={Boolean(placed)}
   bind:this={el}
@@ -135,6 +117,7 @@
   style:top={`${placed?.top ?? y}px`}
   oncontextmenu={(event) => event.preventDefault()}
 >
+  <!-- Group 1: 新建、上传、下载、属性（无横线分隔） -->
   <!-- 新建 (flyout: 新建文件 / 新建文件夹) -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -185,57 +168,47 @@
       </div>
     {/if}
   </div>
-  <div class="my-1 border-t border-zinc-800"></div>
-  <!-- 上传 (flyout: 上传文件 / 上传文件夹) -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- 上传（无二级菜单：主区域上传文件，右侧快捷上传文件夹） -->
   <div
-    class="relative"
-    onmouseenter={() => (uploadSubmenuOpen = true)}
-    onmouseleave={() => (uploadSubmenuOpen = false)}
+    class="flex w-full items-center text-sm text-zinc-300 transition-colors hover:bg-zinc-700/80"
   >
     <button
-      class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-zinc-300 transition-colors hover:bg-zinc-700 hover:text-zinc-100 {uploadSubmenuOpen
-        ? 'bg-zinc-700 text-zinc-100'
-        : ''}"
+      class="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-3 pr-2 text-left transition-colors hover:text-zinc-100"
       onclick={(event) => stopClick(event, "uploadFiles")}
-      title={t($lang, "file.titleUploadMenu")}
+      title={t($lang, "file.titleUploadFiles")}
     >
       <UploadIcon size="14" class="shrink-0" />
-      <span class="flex-1">{t($lang, "file.menuUpload")}</span>
-      <ChevronRightIcon size="14" class="shrink-0 text-zinc-500" />
+      <span class="truncate">{t($lang, "file.menuUpload")}</span>
     </button>
-    {#if uploadSubmenuOpen}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div
-        class="absolute top-0 z-[95] w-48 rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl {flipFlyout
-          ? 'right-full'
-          : 'left-full'}"
-        transition:fly={{
-          x: flipFlyout ? 4 : -4,
-          duration: 110,
-          easing: cubicOut,
-        }}
-        onmouseleave={() => (uploadSubmenuOpen = false)}
-      >
-        <button
-          class={menuItemClass(false)}
-          onclick={(event) => stopClick(event, "uploadFiles")}
-          title={t($lang, "file.titleUploadFiles")}
-        >
-          <UploadIcon size="14" class="shrink-0" />
-          <span>{t($lang, "file.menuUploadFile")}</span>
-        </button>
-        <button
-          class={menuItemClass(false)}
-          onclick={(event) => stopClick(event, "uploadFolder")}
-          title={t($lang, "file.titleUploadFolder")}
-        >
-          <UploadCloudIcon size="14" class="shrink-0" />
-          <span>{t($lang, "file.menuUploadFolder")}</span>
-        </button>
-      </div>
-    {/if}
+    <button
+      class="mr-1.5 inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-zinc-600/80 hover:text-zinc-100"
+      onclick={(event) => stopClick(event, "uploadFolder")}
+      title={t($lang, "file.titleUploadFolder")}
+    >
+      <UploadCloudIcon size="12" class="shrink-0" />
+      <span>{t($lang, "file.menuUploadFolderShort")}</span>
+    </button>
   </div>
+  <button
+    class={menuItemClass(selectedCount === 0)}
+    disabled={selectedCount === 0}
+    onclick={(event) => stopClick(event, "download")}
+    title={t($lang, "file.titleDownload")}
+  >
+    <DownloadIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuDownload")}</span>
+  </button>
+  <button
+    class={menuItemClass(false)}
+    onclick={(event) => stopClick(event, "properties")}
+    title={t($lang, "file.titleProperties")}
+  >
+    <InfoIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuProperties")}</span>
+  </button>
+
+  <!-- Group 2: 重命名、剪切、复制、粘贴、删除 -->
+  <div class="my-1 border-t border-zinc-800"></div>
   <button
     class={menuItemClass(selectedCount !== 1)}
     disabled={selectedCount !== 1}
@@ -245,16 +218,6 @@
     <TypeIcon size="14" class="shrink-0" />
     <span>{t($lang, "file.menuRename")}</span>
   </button>
-  <div class="my-1 border-t border-zinc-800"></div>
-  <button
-    class={menuItemClass(selectedCount === 0)}
-    disabled={selectedCount === 0}
-    onclick={(event) => stopClick(event, "copy")}
-    title={t($lang, "file.titleCopy")}
-  >
-    <CopyIcon size="14" class="shrink-0" />
-    <span>{t($lang, "file.menuCopy")}</span>
-  </button>
   <button
     class={menuItemClass(selectedCount === 0)}
     disabled={selectedCount === 0}
@@ -263,6 +226,15 @@
   >
     <ScissorsIcon size="14" class="shrink-0" />
     <span>{t($lang, "file.menuCut")}</span>
+  </button>
+  <button
+    class={menuItemClass(selectedCount === 0)}
+    disabled={selectedCount === 0}
+    onclick={(event) => stopClick(event, "copy")}
+    title={t($lang, "file.titleCopy")}
+  >
+    <CopyIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuCopy")}</span>
   </button>
   <button
     class={menuItemClass(!canPaste)}
@@ -279,16 +251,6 @@
         : t($lang, "file.menuPaste")}</span
     >
   </button>
-  <div class="my-1 border-t border-zinc-800"></div>
-  <button
-    class={menuItemClass(selectedCount === 0)}
-    disabled={selectedCount === 0}
-    onclick={(event) => stopClick(event, "download")}
-    title={t($lang, "file.titleDownload")}
-  >
-    <DownloadIcon size="14" class="shrink-0" />
-    <span>{t($lang, "file.menuDownload")}</span>
-  </button>
   <button
     class={menuItemClass(selectedCount === 0)}
     disabled={selectedCount === 0}
@@ -298,23 +260,20 @@
     <TrashIcon size="14" class="shrink-0" />
     <span>{t($lang, "file.menuDelete")}</span>
   </button>
+
+  <!-- Group 3: 解压（单独分类） -->
   <div class="my-1 border-t border-zinc-800"></div>
   <button
-    class={menuItemClass(false)}
-    onclick={(event) => stopClick(event, "copyPath")}
-    title={t($lang, "file.titleCopyPath")}
+    class={menuItemClass(!canExtract)}
+    disabled={!canExtract}
+    onclick={(event) => stopClick(event, "extract")}
+    title={t($lang, "file.titleExtract")}
   >
-    <LinkIcon size="14" class="shrink-0" />
-    <span>{t($lang, "file.menuCopyPath")}</span>
+    <ArchiveIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuExtract")}</span>
   </button>
-  <button
-    class={menuItemClass(false)}
-    onclick={(event) => stopClick(event, "sshInDir")}
-    title={t($lang, "file.titleSshInDir")}
-  >
-    <TerminalIcon size="14" class="shrink-0" />
-    <span>{t($lang, "file.menuSshInDir")}</span>
-  </button>
+
+  <!-- Group 4: 尾部预览、目录搜索（及 .cast 回放） -->
   <div class="my-1 border-t border-zinc-800"></div>
   {#if canPlayCast}
     <button
@@ -343,14 +302,24 @@
     <FileSearchIcon size="14" class="shrink-0" />
     <span>{t($lang, "file.menuGrep")}</span>
   </button>
+
+  <!-- Group 5: 复制绝对路径、目录中启动会话 -->
   <div class="my-1 border-t border-zinc-800"></div>
   <button
     class={menuItemClass(false)}
-    onclick={(event) => stopClick(event, "properties")}
-    title={t($lang, "file.titleProperties")}
+    onclick={(event) => stopClick(event, "copyPath")}
+    title={t($lang, "file.titleCopyPath")}
   >
-    <InfoIcon size="14" class="shrink-0" />
-    <span>{t($lang, "file.menuProperties")}</span>
+    <LinkIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuCopyPath")}</span>
+  </button>
+  <button
+    class={menuItemClass(false)}
+    onclick={(event) => stopClick(event, "sshInDir")}
+    title={t($lang, "file.titleSshInDir")}
+  >
+    <TerminalIcon size="14" class="shrink-0" />
+    <span>{t($lang, "file.menuSshInDir")}</span>
   </button>
 </div>
 

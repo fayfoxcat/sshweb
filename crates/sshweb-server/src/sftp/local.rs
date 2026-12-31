@@ -27,12 +27,11 @@ pub fn suggest_local(path: &str) -> Result<Vec<String>> {
             break;
         }
         let item = item?;
-        let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false)
-            // A symlink to a directory completes too: the path box is about
-            // reaching a directory the shell would accept, not about lstat.
-            || (std::fs::symlink_metadata(item.path())
-                .map(|md| md.file_type().is_symlink())
-                .unwrap_or(false)
+        let ft = item.file_type().ok();
+        let is_dir = ft.as_ref().is_some_and(|t| t.is_dir())
+            // A symlink to a directory completes too: use `file_type()` first
+            // so regular files never pay an extra `lstat` syscall.
+            || (ft.as_ref().is_some_and(|t| t.is_symlink())
                 && std::fs::metadata(item.path())
                     .map(|md| md.is_dir())
                     .unwrap_or(false));

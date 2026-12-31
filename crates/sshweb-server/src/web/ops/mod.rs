@@ -12,6 +12,11 @@
 //! - `GET /api/totp/setup`, `POST /api/totp/enable`, `POST /api/totp/disable`
 //! - `POST /api/config/export-file`, `POST /api/config/import-file`
 
+mod cache;
+mod ext;
+mod local_detail;
+mod proxy;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +25,14 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+pub(crate) use ext::{
+    get_host_container_inspect, get_host_container_logs, post_host_container_recreate,
+    post_sftp_extract,
+};
+pub(crate) use proxy::{
+    extract_proxy_token_from_referer, post_container_proxy, proxy_container_from_referer,
+    proxy_container_path, proxy_container_root,
+};
 use serde::{Deserialize, Serialize};
 
 use super::auth::cookie_header;
@@ -1215,12 +1228,9 @@ echo '===UP==='; awk '{print int($1)}' /proc/uptime 2>/dev/null
 echo '===LOAD==='; awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null
 echo '===MEM==='; awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{print $1, $2}' /proc/meminfo 2>/dev/null
 echo '===DISK==='; df -Pk 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|squashfs|udev|none|shm)$/ { mnt=$6; for (i=7; i<=NF; i++) mnt=mnt" "$i; print $1"\t"$2"\t"$3"\t"$4"\t"$5"\t"mnt }'
-echo '===DISKIO==='
+echo '===DISKIO_RAW==='
 if [ -r /proc/diskstats ]; then
-  d1=$(awk '$3 ~ /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ { r+=$6; w+=$10 } END { printf "%d %d", r, w }' /proc/diskstats 2>/dev/null)
-  sleep 0.2
-  d2=$(awk '$3 ~ /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ { r+=$6; w+=$10 } END { printf "%d %d", r, w }' /proc/diskstats 2>/dev/null)
-  awk -v a="$d1" -v b="$d2" 'BEGIN { split(a, x, " "); split(b, y, " "); dr=y[1]-x[1]; dw=y[2]-x[2]; if (dr<0) dr=0; if (dw<0) dw=0; printf "%.0f\t%.0f\n", dr*512*5, dw*512*5 }'
+  awk '$3 ~ /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ { r+=$6; w+=$10 } END { printf "%d\t%d\n", r, w }' /proc/diskstats 2>/dev/null
 fi
 echo '===NET==='; awk 'NR>2 { sub(":", " "); if ($1 != "lo" && NF >= 10) print $1"\t"$2"\t"$10 }' /proc/net/dev 2>/dev/null
 echo '===NETADDR==='; if command -v ip >/dev/null 2>&1; then ip -o -4 addr show 2>/dev/null | awk '{print "IP\t"$2"\t"$4}'; ip -o -6 addr show scope global 2>/dev/null | awk '{print "IP6\t"$2"\t"$4}'; ip -o -6 addr show scope link 2>/dev/null | awk '{print "IP6\t"$2"\t"$4}'; ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i=="via")gw=$(i+1);if($i=="dev")dev=$(i+1)} if(dev&&gw) print "GW\t"dev"\t"gw}'; fi
@@ -1447,6 +1457,32 @@ async fn exec_host_probe_os(
     }
 }
 
+/// Resolve the cache scope key (`"local"` or `"user@host:port"`) for a
+/// monitoring query without opening an SSH connection.
+fn probe_cache_scope(state: &ServerState, query: &HostDetailQuery) -> Result<String, Response> {
+    if let (Some(name), Some(id)) = (query.session.as_deref(), query.sid) {
+        if let Some(session) = state.get(name) {
+            match session.shell_server_config(sshweb_core::Sid(id)) {
+                Some(Some(cfg)) => {
+                    return Ok(format!("{}@{}:{}", cfg.username, cfg.host, cfg.port));
+                }
+                Some(None) => return Ok("local".into()),
+                None => return Err(error_response(StatusCode::NOT_FOUND, "终端不存在")),
+            }
+        }
+    }
+    Ok("local".into())
+}
+
+fn json_cached_response(payload: Arc<String>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from((*payload).clone()),
+    )
+        .into_response()
+}
+
 pub(crate) async fn get_host_detail(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -1455,19 +1491,47 @@ pub(crate) async fn get_host_detail(
     if let Some(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    match exec_host_probe_os(
-        &state,
-        &query,
-        HOST_DETAIL_CMD,
-        Some(WINDOWS_HOST_DETAIL_PS),
-        512 * 1024,
-        Duration::from_secs(15),
-    )
-    .await
+    let scope = match probe_cache_scope(&state, &query) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let key = format!("host-detail:{scope}");
+    match cache::ops_cache()
+        .get_or_fetch(&key, Duration::from_millis(1500), || async {
+            #[cfg(target_os = "linux")]
+            if scope == "local" {
+                let local_name = {
+                    let n = state.config().local_settings().name;
+                    if n.trim().is_empty() {
+                        "本机".to_string()
+                    } else {
+                        n.trim().to_string()
+                    }
+                };
+                let detail = tokio::task::spawn_blocking(move || {
+                    local_detail::collect_local_host_detail("local".into(), local_name)
+                })
+                .await
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                return serde_json::to_string(&detail)
+                    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            let (target, name, stdout) = exec_host_probe_os(
+                &state,
+                &query,
+                HOST_DETAIL_CMD,
+                Some(WINDOWS_HOST_DETAIL_PS),
+                512 * 1024,
+                Duration::from_secs(15),
+            )
+            .await?;
+            let detail = parse_host_detail(target, name, &stdout);
+            serde_json::to_string(&detail)
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
     {
-        Ok((target, name, stdout)) => {
-            Json(parse_host_detail(target, name, &stdout)).into_response()
-        }
+        Ok(payload) => json_cached_response(payload),
         Err(resp) => resp,
     }
 }
@@ -2778,19 +2842,24 @@ pub(crate) async fn get_disk_detail(
         session: query.session,
         sid: query.sid,
     };
-    let cmd = build_disk_detail_cmd(&fs, &mount);
-    let win_ps = build_windows_disk_detail_ps(&mount);
-    match exec_host_probe_os(
-        &state,
-        &host_query,
-        &cmd,
-        Some(&win_ps),
-        512 * 1024,
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok((target, _name, stdout)) => {
+    let scope = match probe_cache_scope(&state, &host_query) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let key = format!("disk-detail:{scope}:{fs}:{mount}");
+    match cache::ops_cache()
+        .get_or_fetch(&key, Duration::from_secs(3), || async {
+            let cmd = build_disk_detail_cmd(&fs, &mount);
+            let win_ps = build_windows_disk_detail_ps(&mount);
+            let (target, _name, stdout) = exec_host_probe_os(
+                &state,
+                &host_query,
+                &cmd,
+                Some(&win_ps),
+                512 * 1024,
+                Duration::from_secs(20),
+            )
+            .await?;
             let parsed = parse_disk_detail(fs.clone(), mount.clone(), &stdout);
             let preview: String = stdout
                 .chars()
@@ -2817,8 +2886,12 @@ pub(crate) async fn get_disk_detail(
                 stdout_preview = %preview,
                 "disk detail probe completed"
             );
-            Json(parsed).into_response()
-        }
+            serde_json::to_string(&parsed)
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+    {
+        Ok(payload) => json_cached_response(payload),
         Err(resp) => {
             tracing::warn!(%fs, %mount, "disk detail probe failed before parsing");
             resp
@@ -3007,19 +3080,28 @@ pub(crate) async fn get_host_services(
     if let Some(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    match exec_host_probe_os(
-        &state,
-        &query,
-        HOST_SERVICES_CMD,
-        Some(WINDOWS_HOST_SERVICES_PS),
-        256 * 1024,
-        Duration::from_secs(15),
-    )
-    .await
+    let scope = match probe_cache_scope(&state, &query) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let key = format!("host-services:{scope}");
+    match cache::ops_cache()
+        .get_or_fetch(&key, Duration::from_secs(2), || async {
+            let (target, name, stdout) = exec_host_probe_os(
+                &state,
+                &query,
+                HOST_SERVICES_CMD,
+                Some(WINDOWS_HOST_SERVICES_PS),
+                256 * 1024,
+                Duration::from_secs(15),
+            )
+            .await?;
+            serde_json::to_string(&parse_host_services(target, name, &stdout))
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
     {
-        Ok((target, name, stdout)) => {
-            Json(parse_host_services(target, name, &stdout)).into_response()
-        }
+        Ok(payload) => json_cached_response(payload),
         Err(resp) => resp,
     }
 }
@@ -3132,6 +3214,7 @@ printf 'RC=%d\n%s\n' "$rc" "$out""#
                 ok,
             );
             if ok {
+                cache::ops_cache().invalidate_prefix(&format!("host-services:{target}"));
                 StatusCode::NO_CONTENT.into_response()
             } else {
                 let msg = if output.is_empty() {
@@ -3336,6 +3419,19 @@ if [ -z "$CRT" ] && [ -n "$ERR" ]; then
   printf '%s\n' "$ERR"
 fi"#;
 
+#[cfg(target_os = "linux")]
+fn local_has_container_runtime() -> bool {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        for bin in ["docker", "podman", "nerdctl"] {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) async fn get_host_containers(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -3344,19 +3440,48 @@ pub(crate) async fn get_host_containers(
     if let Some(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    match exec_host_probe_os(
-        &state,
-        &query,
-        HOST_CONTAINERS_CMD,
-        Some(WINDOWS_HOST_CONTAINERS_PS),
-        256 * 1024,
-        Duration::from_secs(15),
-    )
-    .await
+    let scope = match probe_cache_scope(&state, &query) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let key = format!("host-containers:{scope}");
+    match cache::ops_cache()
+        .get_or_fetch(&key, Duration::from_secs(2), || async {
+            #[cfg(target_os = "linux")]
+            if scope == "local" && !local_has_container_runtime() {
+                let local_name = {
+                    let n = state.config().local_settings().name;
+                    if n.trim().is_empty() {
+                        "本机".to_string()
+                    } else {
+                        n.trim().to_string()
+                    }
+                };
+                let empty = HostContainersResponse {
+                    target: "local".into(),
+                    name: local_name,
+                    runtime: String::new(),
+                    containers: Vec::new(),
+                    error: None,
+                };
+                return serde_json::to_string(&empty)
+                    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            let (target, name, stdout) = exec_host_probe_os(
+                &state,
+                &query,
+                HOST_CONTAINERS_CMD,
+                Some(WINDOWS_HOST_CONTAINERS_PS),
+                256 * 1024,
+                Duration::from_secs(15),
+            )
+            .await?;
+            serde_json::to_string(&parse_host_containers(target, name, &stdout))
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
     {
-        Ok((target, name, stdout)) => {
-            Json(parse_host_containers(target, name, &stdout)).into_response()
-        }
+        Ok(payload) => json_cached_response(payload),
         Err(resp) => resp,
     }
 }
@@ -3444,6 +3569,7 @@ pub(crate) async fn post_host_container_action(
                 ok,
             );
             if ok {
+                cache::ops_cache().invalidate_prefix(&format!("host-containers:{target}"));
                 StatusCode::NO_CONTENT.into_response()
             } else {
                 let msg = if output.is_empty() {
@@ -3835,6 +3961,16 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
                 if cols.len() >= 2 {
                     disk_io_read_bps = cols[0].trim().parse::<u64>().unwrap_or(0);
                     disk_io_write_bps = cols[1].trim().parse::<u64>().unwrap_or(0);
+                }
+            }
+            "DISKIO_RAW" => {
+                let cols: Vec<&str> = trimmed.split('\t').collect();
+                if cols.len() >= 2 {
+                    let r = cols[0].trim().parse::<u64>().unwrap_or(0);
+                    let w = cols[1].trim().parse::<u64>().unwrap_or(0);
+                    let (rbps, wbps) = cache::disk_io_tracker().record(&target, r, w);
+                    disk_io_read_bps = rbps;
+                    disk_io_write_bps = wbps;
                 }
             }
             "NET" => {
@@ -4393,74 +4529,6 @@ lab-01
     }
 
     #[test]
-    fn proxy_decode_chunked_and_rewrite_html() {
-        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked(raw), b"hello world");
-
-        let html = br#"<link href="/assets/a.css"><script src="/app.js"></script><img src="//cdn.example/x.png"><a href="/api/proxy/tok/ok">"#;
-        let rewritten = String::from_utf8(rewrite_proxy_html(html, "/api/proxy/tok/")).unwrap();
-        assert!(rewritten.contains(r#"href="/api/proxy/tok/assets/a.css""#));
-        assert!(rewritten.contains(r#"src="/api/proxy/tok/app.js""#));
-        assert!(rewritten.contains(r#"src="//cdn.example/x.png""#));
-        assert!(rewritten.contains(r#"href="/api/proxy/tok/ok""#));
-
-        assert!(is_proxy_public_meta_asset("manifest.json"));
-        assert!(is_proxy_public_meta_asset("sub/app.webmanifest"));
-        assert!(is_proxy_public_meta_asset("favicon.ico"));
-        assert!(!is_proxy_public_meta_asset("api/users"));
-        assert!(!is_proxy_public_meta_asset("dashboard"));
-
-        assert_eq!(
-            strip_sshweb_cookie("sshweb_auth=secret; session=abc; theme=dark"),
-            "session=abc; theme=dark"
-        );
-        assert_eq!(
-            String::from_utf8(rewrite_proxy_js(br#"r.p="/_next/";"#, "/api/proxy/tok")).unwrap(),
-            r#"r.p="/api/proxy/tok/_next/";"#
-        );
-        assert_eq!(
-            String::from_utf8(rewrite_proxy_css(
-                b"src:url(/fonts/a.woff2),url(//cdn/b.woff2)",
-                "/api/proxy/tok"
-            ))
-            .unwrap(),
-            "src:url(/api/proxy/tok/fonts/a.woff2),url(//cdn/b.woff2)"
-        );
-        let mut hm = HeaderMap::new();
-        hm.insert(
-            header::REFERER,
-            "http://localhost:2223/api/proxy/abc123def456/login?returnTo=%2F"
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(
-            extract_proxy_token_from_referer(&hm).as_deref(),
-            Some("abc123def456")
-        );
-        assert!(chunked_is_complete(b"5\r\nhello\r\n0\r\n\r\n"));
-        assert!(!chunked_is_complete(b"5\r\nhello\r\n"));
-        let rw_js = rewrite_js_location_pathname(
-            "if(!window.location.pathname.startsWith('/login')){window.location.pathname='/login'}",
-        );
-        assert!(rw_js.contains("(window.__spPath?window.__spPath():location.pathname).startsWith"));
-        assert!(rw_js.contains("window.location.pathname='/login'"));
-
-        assert_eq!(normalize_proxy_host(None).unwrap(), "127.0.0.1");
-        assert_eq!(
-            normalize_proxy_host(Some("localhost")).unwrap(),
-            "127.0.0.1"
-        );
-        assert_eq!(
-            normalize_proxy_host(Some("172.17.0.5")).unwrap(),
-            "172.17.0.5"
-        );
-        assert_eq!(normalize_proxy_host(Some("::1")).unwrap(), "::1");
-        assert!(normalize_proxy_host(Some("evil.example.com")).is_err());
-        assert_eq!(format_host_port("::1", 8080), "[::1]:8080");
-        assert_eq!(format_host_port("172.17.0.5", 80), "172.17.0.5:80");
-    }
-
-    #[test]
     fn parse_host_detail_attaches_process_listening_ports() {
         let sample = "\
 ===HOST===
@@ -4802,816 +4870,46 @@ pub(crate) async fn get_host_connections(
     if let Some(resp) = require_auth(&state, &headers) {
         return resp;
     }
-    match exec_host_probe_os(
-        &state,
-        &query,
-        HOST_CONNECTIONS_CMD,
-        Some(WINDOWS_HOST_CONNECTIONS_PS),
-        512 * 1024,
-        Duration::from_secs(15),
-    )
-    .await
-    {
-        Ok((target, name, stdout)) => {
-            Json(parse_host_connections(target, name, &stdout)).into_response()
-        }
-        Err(resp) => resp,
-    }
-}
-
-// ---- Container HTTP reverse proxy (`/api/ops/container-proxy` +
-// `/api/proxy/{token}`)
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ContainerProxyRequest {
-    #[serde(default)]
-    session: Option<String>,
-    #[serde(default)]
-    sid: Option<u32>,
-    #[serde(default)]
-    host: Option<String>,
-    port: u16,
-    #[serde(default)]
-    label: Option<String>,
-}
-
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-fn normalize_proxy_host(raw: Option<&str>) -> Result<String, &'static str> {
-    let Some(h) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok("127.0.0.1".to_string());
+    let scope = match probe_cache_scope(&state, &query) {
+        Ok(s) => s,
+        Err(resp) => return resp,
     };
-    let bare = h.trim_start_matches('[').trim_end_matches(']');
-    if bare.eq_ignore_ascii_case("localhost") {
-        return Ok("127.0.0.1".to_string());
-    }
-    if bare.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(bare.to_string());
-    }
-    Err("代理目标主机必须是有效的 IP 地址或 localhost")
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ContainerProxyResponse {
-    token: String,
-    url: String,
-}
-
-pub(crate) async fn post_container_proxy(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(req): Json<ContainerProxyRequest>,
-) -> Response {
-    if let Some(resp) = require_auth(&state, &headers) {
-        return resp;
-    }
-    if req.port == 0 {
-        return error_response(StatusCode::BAD_REQUEST, "端口无效");
-    }
-    let target_host = match normalize_proxy_host(req.host.as_deref()) {
-        Ok(h) => h,
-        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
-    };
-    let mut target_server: Option<ServerConfig> = None;
-    if let (Some(name), Some(id)) = (req.session.as_deref(), req.sid) {
-        if let Some(session) = state.get(name) {
-            match session.shell_server_config(sshweb_core::Sid(id)) {
-                Some(Some(cfg)) => target_server = Some(cfg),
-                Some(None) => {}
-                None => return error_response(StatusCode::NOT_FOUND, "终端不存在"),
-            }
-        }
-    }
-    let token = state.register_container_proxy(crate::state::ContainerProxyTarget {
-        server: target_server,
-        host: target_host,
-        port: req.port,
-        label: req.label.unwrap_or_default(),
-        ssh_handle: Arc::new(tokio::sync::Mutex::new(None)),
-    });
-    let url = format!("/api/proxy/{token}/");
-    Json(ContainerProxyResponse { token, url }).into_response()
-}
-
-pub(crate) async fn proxy_container_root(
-    State(state): State<Arc<ServerState>>,
-    axum::extract::Path(token): axum::extract::Path<String>,
-    req: axum::extract::Request,
-) -> Response {
-    proxy_container_impl(state, token, String::new(), req).await
-}
-
-pub(crate) async fn proxy_container_path(
-    State(state): State<Arc<ServerState>>,
-    axum::extract::Path((token, rest)): axum::extract::Path<(String, String)>,
-    req: axum::extract::Request,
-) -> Response {
-    proxy_container_impl(state, token, rest, req).await
-}
-
-/// Forward a root-relative request (e.g. `/_next/...`, `/assets/...`, or an
-/// unprefixed container `/api/...` call) whose `Referer` originated from an
-/// active `/api/proxy/{token}/` page.
-pub(crate) async fn proxy_container_from_referer(
-    state: Arc<ServerState>,
-    token: String,
-    req: axum::extract::Request,
-) -> Response {
-    let rest = req.uri().path().trim_start_matches('/').to_string();
-    proxy_container_impl(state, token, rest, req).await
-}
-
-/// Extract an active container proxy token from a `Referer` header URL
-/// containing `/api/proxy/<token>` (returns `None` if absent or malformed).
-pub(crate) fn extract_proxy_token_from_referer(headers: &HeaderMap) -> Option<String> {
-    let referer = headers.get(axum::http::header::REFERER)?.to_str().ok()?;
-    let idx = referer.find("/api/proxy/")?;
-    let after = &referer[idx + "/api/proxy/".len()..];
-    let token = after.split(['/', '?', '#']).next().unwrap_or("");
-    if !token.is_empty() && token.len() <= 32 && token.chars().all(|c| c.is_ascii_alphanumeric()) {
-        Some(token.to_string())
-    } else {
-        None
-    }
-}
-
-/// Strip `sshweb_auth` from an incoming `Cookie` header while preserving any
-/// cookies belonging to the proxied container app.
-fn strip_sshweb_cookie(raw: &str) -> String {
-    raw.split(';')
-        .map(str::trim)
-        .filter(|part| {
-            !part.is_empty()
-                && !part
-                    .split_once('=')
-                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("sshweb_auth"))
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-/// Rewrite an incoming `Referer` header to target the upstream host:port
-/// with the `/api/proxy/{token}` prefix removed.
-fn rewrite_upstream_referer(raw: &str, token: &str, host_port: &str) -> String {
-    let marker = format!("/api/proxy/{token}");
-    if let Some(idx) = raw.find(&marker) {
-        let rest = &raw[idx + marker.len()..];
-        let path = if rest.is_empty() { "/" } else { rest };
-        format!("http://{host_port}{path}")
-    } else {
-        format!("http://{host_port}/")
-    }
-}
-
-async fn proxy_container_impl(
-    state: Arc<ServerState>,
-    token: String,
-    rest: String,
-    req: axum::extract::Request,
-) -> Response {
-    let is_public_browser_meta = matches!(
-        *req.method(),
-        axum::http::Method::GET | axum::http::Method::HEAD
-    ) && is_proxy_public_meta_asset(&rest);
-    if !is_public_browser_meta {
-        if let Some(resp) = require_auth(&state, req.headers()) {
-            return resp;
-        }
-    }
-    let Some(target) = state.get_container_proxy(&token) else {
-        return error_response(StatusCode::NOT_FOUND, "代理目标不存在或已失效");
-    };
-    let method = req.method().clone();
-    let query = req
-        .uri()
-        .query()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
-    let upstream_path = format!("/{rest}{query}");
-    let req_headers = req.headers().clone();
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大"),
-    };
-
-    // Build minimal HTTP/1.1 request: strip only `sshweb_auth` from Cookie so
-    // the proxied container's own login cookies still work, ask for identity
-    // encoding so HTML/JS/CSS can be rewritten cleanly, and align Origin /
-    // Referer with the upstream Host so framework CSRF checks pass.
-    let upstream_host_port = format_host_port(&target.host, target.port);
-    let mut raw_req = Vec::with_capacity(256 + body_bytes.len());
-    raw_req.extend_from_slice(
-        format!(
-            "{method} {upstream_path} HTTP/1.1\r\nHost: {upstream_host_port}\r\nAccept-Encoding: \
-             identity\r\nConnection: close\r\n",
-        )
-        .as_bytes(),
-    );
-    for (k, v) in &req_headers {
-        let name = k.as_str();
-        if matches!(
-            name,
-            "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding"
-        ) {
-            continue;
-        }
-        let Ok(val) = v.to_str() else {
-            continue;
-        };
-        if name == "cookie" {
-            let cleaned = strip_sshweb_cookie(val);
-            if !cleaned.is_empty() {
-                raw_req.extend_from_slice(format!("cookie: {cleaned}\r\n").as_bytes());
-            }
-            continue;
-        }
-        if name == "origin" {
-            raw_req
-                .extend_from_slice(format!("origin: http://{upstream_host_port}\r\n").as_bytes());
-            continue;
-        }
-        if name == "referer" {
-            let rw = rewrite_upstream_referer(val, &token, &upstream_host_port);
-            raw_req.extend_from_slice(format!("referer: {rw}\r\n").as_bytes());
-            continue;
-        }
-        raw_req.extend_from_slice(format!("{name}: {val}\r\n").as_bytes());
-    }
-    if !body_bytes.is_empty() {
-        raw_req.extend_from_slice(format!("Content-Length: {}\r\n", body_bytes.len()).as_bytes());
-    }
-    raw_req.extend_from_slice(b"\r\n");
-    raw_req.extend_from_slice(&body_bytes);
-
-    let proxy_res = tokio::time::timeout(
-        Duration::from_secs(15),
-        forward_raw_http(&state.config(), &target, &raw_req),
-    )
-    .await;
-    let raw_resp = match proxy_res {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                format!("代理访问容器端口 {} 失败：{err:#}", target.port),
-            )
-        }
-        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "代理访问超时"),
-    };
-
-    let Some(hdr_end) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return error_response(StatusCode::BAD_GATEWAY, "容器服务返回了无效的 HTTP 响应");
-    };
-    let head = String::from_utf8_lossy(&raw_resp[..hdr_end]);
-    let raw_body = &raw_resp[hdr_end + 4..];
-    let mut lines = head.lines();
-    let status_code = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .and_then(|c| StatusCode::from_u16(c).ok())
-        .unwrap_or(StatusCode::OK);
-
-    let prefix = format!("/api/proxy/{token}");
-    let abs_target_http = format!("http://{upstream_host_port}");
-    let abs_local_http = format!("http://127.0.0.1:{}", target.port);
-    let abs_localhost_http = format!("http://localhost:{}", target.port);
-    let mut is_chunked = false;
-    let mut is_gzip = false;
-    let mut is_html = false;
-    let mut is_js = false;
-    let mut is_css = false;
-    let mut kept_headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim();
-        if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-            is_chunked = true;
-            continue;
-        }
-        if key == "content-encoding" && val.to_ascii_lowercase().contains("gzip") {
-            is_gzip = true;
-            continue;
-        }
-        if key == "content-type" {
-            let ct = val.to_ascii_lowercase();
-            if ct.contains("text/html") {
-                is_html = true;
-            } else if ct.contains("javascript") || ct.contains("ecmascript") {
-                is_js = true;
-            } else if ct.contains("text/css") {
-                is_css = true;
-            }
-        }
-        if matches!(
-            key.as_str(),
-            "transfer-encoding"
-                | "connection"
-                | "content-length"
-                | "content-security-policy"
-                | "x-frame-options"
-                | "link"
-        ) {
-            continue;
-        }
-        if key == "set-cookie" {
-            kept_headers.push(("set-cookie".to_string(), rewrite_set_cookie(val, &prefix)));
-            continue;
-        }
-        if key == "location" {
-            let rewritten = if let Some(rest) = val.strip_prefix(&abs_target_http) {
-                format!("{prefix}{rest}")
-            } else if let Some(rest) = val.strip_prefix(&abs_local_http) {
-                format!("{prefix}{rest}")
-            } else if let Some(rest) = val.strip_prefix(&abs_localhost_http) {
-                format!("{prefix}{rest}")
-            } else if val.starts_with('/')
-                && !val.starts_with("//")
-                && !val.starts_with(&format!("{prefix}/"))
-                && val != prefix
-            {
-                format!("{prefix}{val}")
-            } else {
-                val.to_string()
-            };
-            kept_headers.push(("location".to_string(), rewritten));
-            continue;
-        }
-        kept_headers.push((k.trim().to_string(), val.to_string()));
-    }
-    let mut body = if is_chunked {
-        decode_chunked(raw_body)
-    } else {
-        raw_body.to_vec()
-    };
-    let should_rewrite = is_html || is_js || is_css;
-    if is_gzip {
-        if should_rewrite {
-            use std::io::Read;
-            let mut decoded = Vec::new();
-            if flate2::read::GzDecoder::new(&body[..])
-                .read_to_end(&mut decoded)
-                .is_ok()
-            {
-                body = decoded;
-            } else {
-                kept_headers.push(("content-encoding".to_string(), "gzip".to_string()));
-            }
-        } else {
-            kept_headers.push(("content-encoding".to_string(), "gzip".to_string()));
-        }
-    }
-    let body = if is_html {
-        rewrite_proxy_html(&body, &format!("{prefix}/"))
-    } else if is_js {
-        rewrite_proxy_js(&body, &prefix)
-    } else if is_css {
-        rewrite_proxy_css(&body, &prefix)
-    } else {
-        body
-    };
-    let mut builder = Response::builder().status(status_code);
-    for (k, v) in kept_headers {
-        builder = builder.header(k, v);
-    }
-    builder
-        .body(axum::body::Body::from(body))
-        .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "构建代理响应失败"))
-}
-
-/// Browser metadata fetches such as `<link rel="manifest">` default to
-/// `credentials: "omit"` and therefore do not send the `sshweb_auth` cookie.
-/// Allowing GET/HEAD of these static descriptors behind an already-issued
-/// active proxy token prevents spurious 401 console errors.
-fn is_proxy_public_meta_asset(rest: &str) -> bool {
-    let name = rest.rsplit('/').next().unwrap_or(rest).to_ascii_lowercase();
-    matches!(
-        name.as_str(),
-        "manifest.json"
-            | "site.webmanifest"
-            | "favicon.ico"
-            | "favicon.svg"
-            | "favicon.png"
-            | "apple-touch-icon.png"
-    ) || name.ends_with(".webmanifest")
-}
-
-/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body into raw bytes.
-/// Falls back to returning the input slice unchanged if malformed.
-fn decode_chunked(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut pos = 0;
-    while pos < input.len() {
-        let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return input.to_vec();
-        };
-        let size_line = &input[pos..pos + rel_end];
-        let size_str = String::from_utf8_lossy(size_line);
-        let hex = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
-            return input.to_vec();
-        };
-        pos += rel_end + 2;
-        if chunk_len == 0 {
-            return out;
-        }
-        if pos + chunk_len > input.len() {
-            out.extend_from_slice(&input[pos..]);
-            return out;
-        }
-        out.extend_from_slice(&input[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if input[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        }
-    }
-    out
-}
-
-/// Scope upstream `Set-Cookie` headers to the proxy prefix so container
-/// auth cookies never collide with `sshweb_auth` or other proxied services.
-fn rewrite_set_cookie(val: &str, prefix: &str) -> String {
-    let mut parts: Vec<String> = val
-        .split(';')
-        .map(|s| s.trim())
-        .filter(|s| {
-            let lower = s.to_ascii_lowercase();
-            !lower.starts_with("domain=") && !lower.starts_with("path=")
-        })
-        .map(str::to_string)
-        .collect();
-    parts.push(format!("Path={prefix}/"));
-    parts.join("; ")
-}
-
-/// Rewrite root-relative HTML attribute URLs (`src="/..."`, `href="/..."`,
-/// `action="/..."`) and Next.js `/_next/` references to stay under `prefix`
-/// (e.g. `"/api/proxy/<token>/"`), and inject a small fetch/XHR bootstrapper.
-fn rewrite_proxy_html(raw: &[u8], prefix: &str) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    let mut out = String::with_capacity(text.len() + 512);
-    let mut s = text.as_ref();
-    let base = prefix.trim_end_matches('/');
-    while !s.is_empty() {
-        let mut best: Option<(usize, &str)> = None;
-        for pat in [
-            "src=\"/",
-            "src='/",
-            "href=\"/",
-            "href='/",
-            "action=\"/",
-            "action='/",
-        ] {
-            if let Some(i) = s.find(pat) {
-                if best.is_none_or(|(bi, _)| i < bi) {
-                    best = Some((i, pat));
-                }
-            }
-        }
-        let Some((idx, pat)) = best else {
-            out.push_str(s);
-            break;
-        };
-        out.push_str(&s[..idx]);
-        let after = &s[idx + pat.len()..];
-        if after.starts_with('/') || after.starts_with("api/proxy/") {
-            out.push_str(pat);
-        } else {
-            out.push_str(&pat[..pat.len() - 1]);
-            out.push_str(base);
-            out.push('/');
-        }
-        s = after;
-    }
-    let out = out
-        .replace("\"/_next/", &format!("\"{base}/_next/"))
-        .replace("'/_next/", &format!("'{base}/_next/"))
-        .replace("\\\"/_next/", &format!("\\\"{base}/_next/"));
-    let patch = format!(
-        "<script>(function(){{var p={base:?};window.__sp=p;window.__spPath=function(){{var \
-         l=location.pathname;if(l.indexOf(p)===0)return l.slice(p.length)||'/';return \
-         l;}};function rw(u){{if(typeof \
-         u==='string'){{if(u.charAt(0)==='/'&&u.charAt(1)!=='/'&&u.indexOf(p)!==0&&u.indexOf('/\
-         api/proxy/')!==0)return p+u;if(u.indexOf(location.origin+'/')===0){{var \
-         r=u.slice(location.origin.length);if(r.indexOf(p)!==0&&r.indexOf('/api/proxy/')!\
-         ==0)return location.origin+p+r;}}}}return u;}}var \
-         f=window.fetch;if(f)window.fetch=function(i,n){{if(typeof i==='string')i=rw(i);else if(i \
-         instanceof URL)i=new URL(rw(i.href));else if(i&&typeof i.url==='string'){{var \
-         nu=rw(i.url);if(nu!==i.url)i=new Request(nu,i);}}return f.call(this,i,n);}};var \
-         x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,\
-         u){{arguments[1]=rw(u);return \
-         x.apply(this,arguments);}};['pushState','replaceState'].forEach(function(k){{var \
-         o=history[k];if(o)history[k]=function(s,t,u){{if(u!=null)u=rw(String(u));return \
-         o.call(this,s,t,u);}};}});}})();</script>"
-    );
-    if let Some(pos) = out.to_ascii_lowercase().find("<head") {
-        if let Some(gt) = out[pos..].find('>') {
-            let insert_at = pos + gt + 1;
-            let mut with_patch = String::with_capacity(out.len() + patch.len());
-            with_patch.push_str(&out[..insert_at]);
-            with_patch.push_str(&patch);
-            with_patch.push_str(&out[insert_at..]);
-            return with_patch.into_bytes();
-        }
-    }
-    out.into_bytes()
-}
-
-/// Rewrite Next.js / Webpack / Turbopack `/_next/` public paths and read-only
-/// `location.pathname` checks inside JS bundles so dynamically loaded client
-/// chunks and SPA route guards (e.g.
-/// `window.location.pathname.startsWith('/login')`) stay aware of the
-/// `/api/proxy/{token}` mount prefix.
-fn rewrite_proxy_js(raw: &[u8], prefix: &str) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    let has_next = text.contains("/_next/");
-    let has_pathname = text.contains("location.pathname");
-    if !has_next && !has_pathname {
-        return raw.to_vec();
-    }
-    let base = prefix.trim_end_matches('/');
-    let mut s = if has_next {
-        text.replace("\"/_next/", &format!("\"{base}/_next/"))
-            .replace("'/_next/", &format!("'{base}/_next/"))
-            .replace("`/_next/", &format!("`{base}/_next/"))
-    } else {
-        text.into_owned()
-    };
-    if has_pathname {
-        s = rewrite_js_location_pathname(&s);
-    }
-    s.into_bytes()
-}
-
-/// Replace read-only occurrences of `window.location.pathname` and
-/// `location.pathname` with
-/// `(window.__spPath?window.__spPath():location.pathname)`. Skips property
-/// assignments (`=`, while keeping `==` / `===`) and identifier suffixes (like
-/// `my_location.pathname`).
-fn rewrite_js_location_pathname(src: &str) -> String {
-    const NEEDLE: &str = "location.pathname";
-    let mut out = String::with_capacity(src.len() + 128);
-    let bytes = src.as_bytes();
-    let mut pos = 0;
-    while let Some(rel) = src[pos..].find(NEEDLE) {
-        let mut start = pos + rel;
-        let end = start + NEEDLE.len();
-        let has_window_prefix = start >= 7 && &src[start - 7..start] == "window.";
-        if has_window_prefix {
-            start -= 7;
-        }
-        let prev_ok = if start == 0 {
-            true
-        } else {
-            let b = bytes[start - 1];
-            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.')
-        };
-        let next_ok = if end >= bytes.len() {
-            true
-        } else {
-            let b = bytes[end];
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-                false
-            } else {
-                let mut k = end;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if k < bytes.len() && bytes[k] == b'=' {
-                    k + 1 < bytes.len() && bytes[k + 1] == b'='
-                } else {
-                    true
-                }
-            }
-        };
-        if prev_ok && next_ok {
-            out.push_str(&src[pos..start]);
-            out.push_str("(window.__spPath?window.__spPath():location.pathname)");
-            pos = end;
-        } else {
-            out.push_str(&src[pos..end]);
-            pos = end;
-        }
-    }
-    out.push_str(&src[pos..]);
-    out
-}
-
-/// Rewrite root-relative `url(/...)` asset references inside CSS stylesheets.
-fn rewrite_proxy_css(raw: &[u8], prefix: &str) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    if !text.contains("url(") {
-        return raw.to_vec();
-    }
-    let base = prefix.trim_end_matches('/');
-    let mut out = String::with_capacity(text.len() + 64);
-    let mut s = text.as_ref();
-    while !s.is_empty() {
-        let mut best: Option<(usize, &str)> = None;
-        for pat in ["url(/", "url(\"/", "url('/"] {
-            if let Some(i) = s.find(pat) {
-                if best.is_none_or(|(bi, _)| i < bi) {
-                    best = Some((i, pat));
-                }
-            }
-        }
-        let Some((idx, pat)) = best else {
-            out.push_str(s);
-            break;
-        };
-        out.push_str(&s[..idx]);
-        let after = &s[idx + pat.len()..];
-        if after.starts_with('/') || after.starts_with("api/proxy/") {
-            out.push_str(pat);
-        } else {
-            out.push_str(&pat[..pat.len() - 1]);
-            out.push_str(base);
-            out.push('/');
-        }
-        s = after;
-    }
-    out.into_bytes()
-}
-
-/// Read a single HTTP/1.1 response from `stream` without waiting for a
-/// keep-alive upstream to close the TCP socket once `Content-Length` bytes or
-/// the chunked `0\r\n\r\n` terminator have been received.
-async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
-    stream: &mut S,
-    max_resp: usize,
-) -> anyhow::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
-    let mut buf = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 16384];
-    let mut hdr_end: Option<usize> = None;
-    let mut content_len: Option<usize> = None;
-    let mut is_chunked = false;
-    let mut no_body = false;
-
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        let room = max_resp.saturating_sub(buf.len());
-        let take = n.min(room);
-        buf.extend_from_slice(&tmp[..take]);
-        if hdr_end.is_none() {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                hdr_end = Some(pos);
-                let head = String::from_utf8_lossy(&buf[..pos]);
-                let mut lines = head.lines();
-                if let Some(status_line) = lines.next() {
-                    if let Some(code) = status_line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|c| c.parse::<u16>().ok())
-                    {
-                        if (100..200).contains(&code) || code == 204 || code == 304 {
-                            no_body = true;
-                        }
+    let key = format!("host-connections:{scope}");
+    match cache::ops_cache()
+        .get_or_fetch(&key, Duration::from_millis(1500), || async {
+            #[cfg(target_os = "linux")]
+            if scope == "local" {
+                let local_name = {
+                    let n = state.config().local_settings().name;
+                    if n.trim().is_empty() {
+                        "本机".to_string()
+                    } else {
+                        n.trim().to_string()
                     }
-                }
-                for line in lines {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let key = k.trim().to_ascii_lowercase();
-                        let val = v.trim();
-                        if key == "content-length" {
-                            content_len = val.parse::<usize>().ok();
-                        } else if key == "transfer-encoding"
-                            && val.to_ascii_lowercase().contains("chunked")
-                        {
-                            is_chunked = true;
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(h_end) = hdr_end {
-            let body_start = h_end + 4;
-            let body_len = buf.len().saturating_sub(body_start);
-            if no_body {
-                break;
-            }
-            if let Some(cl) = content_len {
-                if body_len >= cl {
-                    break;
-                }
-            } else if is_chunked && chunked_is_complete(&buf[body_start..]) {
-                break;
-            }
-        }
-        if buf.len() >= max_resp {
-            break;
-        }
-    }
-    Ok(buf)
-}
-
-/// Returns `true` when `input` contains a complete HTTP/1.1 chunked body
-/// terminated by the zero-length chunk and trailing CRLF.
-fn chunked_is_complete(input: &[u8]) -> bool {
-    let mut pos = 0;
-    while pos < input.len() {
-        let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return false;
-        };
-        let size_str = String::from_utf8_lossy(&input[pos..pos + rel_end]);
-        let hex = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
-            return false;
-        };
-        pos += rel_end + 2;
-        if chunk_len == 0 {
-            return input[pos..].windows(2).any(|w| w == b"\r\n");
-        }
-        if pos + chunk_len + 2 > input.len() {
-            return false;
-        }
-        pos += chunk_len + 2;
-    }
-    false
-}
-
-/// Obtain or lazily connect the pooled SSH handle for a remote container proxy.
-async fn get_or_connect_proxy_ssh(
-    config: &Arc<crate::config::ConfigStore>,
-    target: &crate::state::ContainerProxyTarget,
-    srv: &ServerConfig,
-) -> anyhow::Result<Arc<russh::client::Handle<crate::ssh::SshHandler>>> {
-    {
-        let guard = target.ssh_handle.lock().await;
-        if let Some(h) = guard.as_ref() {
-            if !h.is_closed() {
-                return Ok(Arc::clone(h));
-            }
-        }
-    }
-    let mut resolved = srv.clone();
-    config.resolve_auth(&mut resolved)?;
-    let handle = Arc::new(crate::ssh::connect(&resolved, Some(config)).await?);
-    *target.ssh_handle.lock().await = Some(Arc::clone(&handle));
-    Ok(handle)
-}
-
-async fn forward_raw_http(
-    config: &Arc<crate::config::ConfigStore>,
-    target: &crate::state::ContainerProxyTarget,
-    raw_req: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    use tokio::io::AsyncWriteExt;
-    const MAX_RESP: usize = 16 * 1024 * 1024;
-
-    match &target.server {
-        None => {
-            let mut stream =
-                tokio::net::TcpStream::connect((target.host.as_str(), target.port)).await?;
-            let _ = stream.set_nodelay(true);
-            stream.write_all(raw_req).await?;
-            stream.flush().await?;
-            read_http_response(&mut stream, MAX_RESP).await
-        }
-        Some(srv) => {
-            let mut handle = get_or_connect_proxy_ssh(config, target, srv).await?;
-            let channel = match handle
-                .channel_open_direct_tcpip(
-                    target.host.as_str(),
-                    u32::from(target.port),
-                    "127.0.0.1",
-                    0,
-                )
+                };
+                let conns = tokio::task::spawn_blocking(move || {
+                    local_detail::collect_local_host_connections("local".into(), local_name)
+                })
                 .await
-            {
-                Ok(ch) => ch,
-                Err(_) => {
-                    *target.ssh_handle.lock().await = None;
-                    handle = get_or_connect_proxy_ssh(config, target, srv).await?;
-                    handle
-                        .channel_open_direct_tcpip(
-                            target.host.as_str(),
-                            u32::from(target.port),
-                            "127.0.0.1",
-                            0,
-                        )
-                        .await?
-                }
-            };
-            let mut stream = channel.into_stream();
-            stream.write_all(raw_req).await?;
-            stream.flush().await?;
-            read_http_response(&mut stream, MAX_RESP).await
-        }
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                return serde_json::to_string(&conns)
+                    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            let (target, name, stdout) = exec_host_probe_os(
+                &state,
+                &query,
+                HOST_CONNECTIONS_CMD,
+                Some(WINDOWS_HOST_CONNECTIONS_PS),
+                512 * 1024,
+                Duration::from_secs(15),
+            )
+            .await?;
+            serde_json::to_string(&parse_host_connections(target, name, &stdout))
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+    {
+        Ok(payload) => json_cached_response(payload),
+        Err(resp) => resp,
     }
 }

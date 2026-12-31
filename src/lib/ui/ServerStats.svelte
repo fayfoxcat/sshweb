@@ -27,7 +27,7 @@
   let clockText = $derived(time > 0 ? formatClock(time) : "--:--:--");
 </script>
 
-<div class="flex items-center gap-[4.8px] select-none">
+<div class="flex items-center gap-[5px] select-none tabular-nums">
   <!-- CPU / GPU usage (two lines, fixed width) -->
   <div
     class="flex w-[4.75rem] flex-col items-start justify-center gap-[3px] leading-tight whitespace-nowrap"
@@ -93,21 +93,21 @@
 
 <style lang="postcss">
   .label {
-    @apply inline-block w-8 text-zinc-300;
+    @apply inline-block w-8 text-zinc-400;
   }
 
   .value {
-    @apply inline-block text-right text-zinc-300;
+    @apply inline-block text-right text-zinc-100;
     width: 1rem;
   }
 
   .value-wide {
-    @apply inline-block text-right text-zinc-300;
+    @apply inline-block text-right text-zinc-100;
     width: 1.75rem;
   }
 
   .unit {
-    @apply inline-block text-left text-zinc-300;
+    @apply inline-block text-left text-zinc-400;
     width: 1.25rem;
   }
 </style>

@@ -54,11 +54,6 @@
     droppable,
   } from "./dnd";
   import ConfirmDialog from "./ConfirmDialog.svelte";
-  import LocalSettingsDialog from "./LocalSettingsDialog.svelte";
-  import ServerFormDialog from "./ServerFormDialog.svelte";
-  import BatchExecDialog from "./BatchExecDialog.svelte";
-  import HealthCheckDialog from "./HealthCheckDialog.svelte";
-  import PortForwardDialog from "./PortForwardDialog.svelte";
   import DistroIcon from "./DistroIcon.svelte";
   import Sidebar from "./Sidebar.svelte";
 
@@ -434,10 +429,10 @@
       <!-- Local machine row -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class="flex items-center gap-2 rounded-md border {$servers.local.env ===
-        'prod'
+        class="group relative flex items-center gap-2.5 rounded-lg border {$servers
+          .local.env === 'prod'
           ? 'border-red-900/50'
-          : 'border-emerald-900/40'} bg-zinc-900 px-2.5 py-2"
+          : 'border-emerald-900/40'} bg-zinc-900/90 px-2.5 py-2 transition-colors duration-150 hover:border-zinc-700/80 hover:bg-zinc-900"
         title={$servers.local.note || t($lang, "servers.localDesc")}
         ondblclick={() => dispatch("connectLocal")}
       >
@@ -485,7 +480,7 @@
         </div>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
-          class="flex shrink-0 items-center gap-0.5"
+          class="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-zinc-900/95 pl-1.5 py-0.5 opacity-0 shadow-sm backdrop-blur-sm transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100"
           ondblclick={(event) => event.stopPropagation()}
         >
           <button
@@ -731,7 +726,8 @@
         {#each groupedServers as grp (grp.name || "__ungrouped")}
           {@const gKey = grp.name || "__ungrouped"}
           {@const collapsed = collapsedGroups.has(gKey)}
-          {@const isDropTarget = dragOverGroup === gKey && $serversSource !== null}
+          {@const isDropTarget =
+            dragOverGroup === gKey && $serversSource !== null}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             class="flex flex-col gap-1.5 rounded-lg border p-1.5 transition-all duration-150 {isDropTarget
@@ -804,7 +800,11 @@
   </div>
 </Sidebar>
 
-<ServerFormDialog open={formOpen} {editing} onClose={closeForm} />
+{#if formOpen}
+  {#await import("./ServerFormDialog.svelte") then { default: ServerFormDialog }}
+    <ServerFormDialog open={formOpen} {editing} onClose={closeForm} />
+  {/await}
+{/if}
 
 <ConfirmDialog
   open={deleteTarget !== null}
@@ -818,11 +818,32 @@
   on:cancel={() => (deleteTarget = null)}
 />
 
-<LocalSettingsDialog
-  open={localSettingsOpen}
-  on:close={() => (localSettingsOpen = false)}
-/>
+{#if localSettingsOpen}
+  {#await import("./LocalSettingsDialog.svelte") then { default: LocalSettingsDialog }}
+    <LocalSettingsDialog
+      open={localSettingsOpen}
+      on:close={() => (localSettingsOpen = false)}
+    />
+  {/await}
+{/if}
 
-<BatchExecDialog open={batchOpen} onClose={() => (batchOpen = false)} />
-<HealthCheckDialog open={healthOpen} onClose={() => (healthOpen = false)} />
-<PortForwardDialog open={forwardOpen} onClose={() => (forwardOpen = false)} />
+{#if batchOpen}
+  {#await import("./BatchExecDialog.svelte") then { default: BatchExecDialog }}
+    <BatchExecDialog open={batchOpen} onClose={() => (batchOpen = false)} />
+  {/await}
+{/if}
+
+{#if healthOpen}
+  {#await import("./HealthCheckDialog.svelte") then { default: HealthCheckDialog }}
+    <HealthCheckDialog open={healthOpen} onClose={() => (healthOpen = false)} />
+  {/await}
+{/if}
+
+{#if forwardOpen}
+  {#await import("./PortForwardDialog.svelte") then { default: PortForwardDialog }}
+    <PortForwardDialog
+      open={forwardOpen}
+      onClose={() => (forwardOpen = false)}
+    />
+  {/await}
+{/if}

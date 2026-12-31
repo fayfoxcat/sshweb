@@ -4,7 +4,9 @@
 //! `/proc/net/dev` deltas between successive samples; memory usage is read
 //! from `/proc/meminfo`. On unsupported platforms these report zero.
 
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -71,6 +73,11 @@ pub(crate) struct Sample {
     pub dt_ms: u64,
 }
 
+/// Minimum interval between fresh local `/proc` snapshots. Concurrent or
+/// rapid `/api/stats` requests within this window share the same snapshot
+/// instead of re-reading `/proc` and serializing behind the lock.
+const LOCAL_STATS_TTL: Duration = Duration::from_millis(500);
+
 /// Tracks the previous counter snapshot to compute rates over an interval.
 ///
 /// The state is a plain value behind a [`Mutex`], **not** a set of atomics: the
@@ -82,6 +89,11 @@ pub(crate) struct Sample {
 #[derive(Debug)]
 pub struct SystemStats {
     last: Mutex<Counters>,
+    /// Coalesced short-TTL snapshot shared across concurrent `/api/stats`
+    /// polls.
+    cached: Mutex<Option<(Instant, Sample)>>,
+    /// Single-flight gate around a fresh `/proc` read (sub-millisecond).
+    sample_gate: Mutex<()>,
 }
 
 impl Default for SystemStats {
@@ -101,21 +113,41 @@ impl SystemStats {
     fn seeded(baseline: Counters) -> Self {
         Self {
             last: Mutex::new(baseline),
+            cached: Mutex::new(None),
+            sample_gate: Mutex::new(()),
         }
     }
 
     /// Sample every local counter once and compute the deltas against the
-    /// previous sample.
+    /// previous sample, coalescing concurrent or rapid polls within
+    /// [`LOCAL_STATS_TTL`].
     ///
-    /// **Blocking**: reads `/proc/stat`, `/proc/net/dev` and `/proc/meminfo`,
-    /// so callers on the async runtime must wrap it in
-    /// `tokio::task::spawn_blocking` (the `/api/stats` handler does).
+    /// GPU utilization is refreshed asynchronously on a low-frequency cadence
+    /// so `/api/stats` never blocks on `nvidia-smi`.
     pub(crate) fn sample(&self) -> Sample {
+        if let Some(hit) = self.fresh_cached() {
+            return hit;
+        }
+        let _gate = self.sample_gate.lock();
+        if let Some(hit) = self.fresh_cached() {
+            return hit;
+        }
         let mut s = self.sample_with(|| (Counters::read(), memory_usage()));
         s.disk = disk_usage();
-        s.gpu = gpu_usage();
+        s.gpu = gpu_usage_cached();
         s.load = load_average();
+        *self.cached.lock() = Some((Instant::now(), s.clone()));
         s
+    }
+
+    fn fresh_cached(&self) -> Option<Sample> {
+        let guard = self.cached.lock();
+        let (ts, sample) = guard.as_ref()?;
+        if ts.elapsed() < LOCAL_STATS_TTL {
+            Some(sample.clone())
+        } else {
+            None
+        }
     }
 
     /// [`Self::sample`] with an injectable counter source, so the update
@@ -304,24 +336,88 @@ fn load_average() -> String {
     String::new()
 }
 
+/// Non-blocking cached GPU utilization reader.
+///
+/// `nvidia-smi` takes ~40–60 ms per invocation and serializes under concurrent
+/// calls. We return the last cached reading immediately (0 ms) and refresh at
+/// most once every 3 seconds in a single background task, short-circuiting
+/// `nvidia-smi` permanently once `ENOENT` is observed.
+#[cfg(target_os = "linux")]
+fn gpu_usage_cached() -> Option<f64> {
+    struct GpuCache {
+        value: Mutex<Option<f64>>,
+        last_probe: Mutex<Option<Instant>>,
+        in_flight: AtomicBool,
+        nvidia_missing: AtomicBool,
+    }
+    static CACHE: OnceLock<GpuCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| GpuCache {
+        value: Mutex::new(None),
+        last_probe: Mutex::new(None),
+        in_flight: AtomicBool::new(false),
+        nvidia_missing: AtomicBool::new(false),
+    });
+
+    const GPU_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+    let needs_refresh = {
+        let guard = cache.last_probe.lock();
+        guard
+            .map(|ts| ts.elapsed() >= GPU_REFRESH_INTERVAL)
+            .unwrap_or(true)
+    };
+    if needs_refresh
+        && cache
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let probe = move || {
+            let val = gpu_usage_blocking(&cache.nvidia_missing);
+            *cache.value.lock() = val;
+            *cache.last_probe.lock() = Some(Instant::now());
+            cache.in_flight.store(false, Ordering::Release);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(probe);
+        } else {
+            std::thread::spawn(probe);
+        }
+    }
+
+    *cache.value.lock()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_usage_cached() -> Option<f64> {
+    None
+}
+
 /// Sample primary GPU utilization (0..100), preferring discrete GPUs
 /// (`nvidia-smi`, then non-Intel
 /// `/sys/class/drm/card*/device/gpu_busy_percent`).
 #[cfg(target_os = "linux")]
-fn gpu_usage() -> Option<f64> {
-    if let Ok(out) = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    {
-        if out.status.success() {
-            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                if let Ok(v) = first.trim().parse::<f64>() {
-                    return Some(v.clamp(0.0, 100.0));
+fn gpu_usage_blocking(nvidia_missing: &AtomicBool) -> Option<f64> {
+    if !nvidia_missing.load(Ordering::Relaxed) {
+        match std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                        if let Ok(v) = first.trim().parse::<f64>() {
+                            return Some(v.clamp(0.0, 100.0));
+                        }
+                    }
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                nvidia_missing.store(true, Ordering::Relaxed);
+            }
+            Err(_) => {}
         }
     }
     let drm = std::fs::read_dir("/sys/class/drm").ok()?;
@@ -356,7 +452,8 @@ fn gpu_usage() -> Option<f64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn gpu_usage() -> Option<f64> {
+#[allow(dead_code)]
+fn gpu_usage_blocking(_nvidia_missing: &AtomicBool) -> Option<f64> {
     None
 }
 

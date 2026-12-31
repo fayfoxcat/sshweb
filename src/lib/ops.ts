@@ -527,6 +527,113 @@ export type ContainerProxyResponse = {
   url: string;
 };
 
+export type ContainerLogsResponse = {
+  containerId: string;
+  logs: string;
+};
+
+export type ContainerInspectDetail = {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  created: string;
+  restartPolicy: string;
+  networkMode: string;
+  networks: string[];
+  ports: string[];
+  mounts: string[];
+  env: string[];
+  cmd: string[];
+  entrypoint: string[];
+  workingDir: string;
+  hostname: string;
+  privileged: boolean;
+  labels: string[];
+};
+
+export type ContainerRecreatePayload = {
+  session?: string;
+  sid?: number;
+  runtime: string;
+  containerId: string;
+  name: string;
+  image: string;
+  restartPolicy: string;
+  networkMode: string;
+  ports: string[];
+  mounts: string[];
+  env: string[];
+  cmd: string[];
+  workingDir: string;
+  privileged: boolean;
+};
+
+export async function fetchContainerLogs(params: {
+  session?: string;
+  sid?: number | null;
+  runtime: string;
+  containerId: string;
+  lines?: number;
+}): Promise<ContainerLogsResponse> {
+  const qs = new URLSearchParams();
+  if (params.session) qs.set("session", params.session);
+  if (params.sid !== null && params.sid !== undefined && params.sid >= 0) {
+    qs.set("sid", String(params.sid));
+  }
+  qs.set("runtime", params.runtime);
+  qs.set("containerId", params.containerId);
+  if (params.lines !== undefined) qs.set("lines", String(params.lines));
+  return request<ContainerLogsResponse>(
+    `/api/ops/host-containers/logs?${qs.toString()}`,
+  );
+}
+
+export async function fetchContainerInspect(params: {
+  session?: string;
+  sid?: number | null;
+  runtime: string;
+  containerId: string;
+}): Promise<ContainerInspectDetail> {
+  const qs = new URLSearchParams();
+  if (params.session) qs.set("session", params.session);
+  if (params.sid !== null && params.sid !== undefined && params.sid >= 0) {
+    qs.set("sid", String(params.sid));
+  }
+  qs.set("runtime", params.runtime);
+  qs.set("containerId", params.containerId);
+  return request<ContainerInspectDetail>(
+    `/api/ops/host-containers/inspect?${qs.toString()}`,
+  );
+}
+
+export async function recreateContainer(
+  payload: ContainerRecreatePayload,
+): Promise<void> {
+  await request<void>("/api/ops/host-containers/recreate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function extractSftpArchive(params: {
+  session?: string;
+  sid?: number | null;
+  path: string;
+}): Promise<{ ok: boolean; message: string }> {
+  return request<{ ok: boolean; message: string }>("/api/ops/sftp-extract", {
+    method: "POST",
+    body: JSON.stringify({
+      session: params.session,
+      sid:
+        params.sid !== null && params.sid !== undefined && params.sid >= 0
+          ? params.sid
+          : undefined,
+      path: params.path,
+    }),
+  });
+}
+
 export async function createContainerProxy(payload: {
   session?: string;
   sid?: number | null;

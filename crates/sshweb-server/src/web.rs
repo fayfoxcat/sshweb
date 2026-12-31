@@ -269,6 +269,22 @@ fn backend() -> Router<Arc<ServerState>> {
             axum::routing::post(ops::post_host_container_action),
         )
         .route(
+            "/ops/host-containers/logs",
+            get(ops::get_host_container_logs),
+        )
+        .route(
+            "/ops/host-containers/inspect",
+            get(ops::get_host_container_inspect),
+        )
+        .route(
+            "/ops/host-containers/recreate",
+            axum::routing::post(ops::post_host_container_recreate),
+        )
+        .route(
+            "/ops/sftp-extract",
+            axum::routing::post(ops::post_sftp_extract),
+        )
+        .route(
             "/ops/container-proxy",
             axum::routing::post(ops::post_container_proxy),
         )

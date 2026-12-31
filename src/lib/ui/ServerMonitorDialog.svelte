@@ -4,6 +4,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import {
+    EditIcon,
     ExternalLinkIcon,
     FolderIcon,
     HardDriveIcon,
@@ -11,12 +12,14 @@
     PlayIcon,
     RefreshCwIcon,
     RotateCcwIcon,
+    ScrollTextIcon,
     SearchIcon,
     ServerIcon,
     SquareIcon,
     TerminalIcon,
     XIcon,
   } from "$lib/icons";
+  import { navProgress } from "$lib/progress";
 
   import { withBase } from "$lib/base";
   import { copyText } from "$lib/clipboard";
@@ -47,6 +50,7 @@
   import { makeToast, toastError } from "$lib/toast";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import Dialog from "./Dialog.svelte";
+  import MonitorConnectionsTab from "./monitor/MonitorConnectionsTab.svelte";
 
   interface Props {
     open: boolean;
@@ -171,6 +175,85 @@
       id: c.id,
       name: c.name || c.id,
     };
+  }
+
+  // ---- Container batch selection, logs viewer & config editor ------------
+  let selectedContainerIds = $state<Set<string>>(new Set());
+  let batchContainerBusy = $state(false);
+  let confirmBatchContainerAction = $state<"stop" | "restart" | null>(null);
+  let logsContainerTarget = $state<{
+    runtime: string;
+    id: string;
+    name: string;
+  } | null>(null);
+  let editContainerTarget = $state<{
+    runtime: string;
+    id: string;
+    name: string;
+  } | null>(null);
+
+  function isAllFilteredContainersSelected(): boolean {
+    return (
+      filteredContainers.length > 0 &&
+      filteredContainers.every((c) => selectedContainerIds.has(c.id))
+    );
+  }
+
+  function toggleContainerSelect(id: string) {
+    const next = new Set(selectedContainerIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    selectedContainerIds = next;
+  }
+
+  function toggleSelectAllContainers() {
+    if (isAllFilteredContainersSelected()) {
+      selectedContainerIds = new Set();
+    } else {
+      selectedContainerIds = new Set(filteredContainers.map((c) => c.id));
+    }
+  }
+
+  async function runBatchContainerAction(action: "start" | "stop" | "restart") {
+    const runtime = containersData?.runtime;
+    if (!runtime || selectedContainerIds.size === 0 || batchContainerBusy)
+      return;
+    const ids = [...selectedContainerIds];
+    batchContainerBusy = true;
+    const done = navProgress.start();
+    let ok = 0;
+    try {
+      await Promise.all(
+        ids.map(async (id) => {
+          busyContainerIds = { ...busyContainerIds, [id]: true };
+          try {
+            await runContainerAction({
+              session: sessionName || undefined,
+              sid: activeId >= 0 ? activeId : undefined,
+              runtime,
+              containerId: id,
+              action,
+            });
+            ok++;
+          } catch (err) {
+            toastError(err);
+          } finally {
+            const next = { ...busyContainerIds };
+            delete next[id];
+            busyContainerIds = next;
+          }
+        }),
+      );
+      makeToast({
+        kind: ok === ids.length ? "success" : "info",
+        message: t($lang, "monitor.ctrBatchDone", { ok, total: ids.length }),
+      });
+      selectedContainerIds = new Set();
+      await loadContainers(true);
+    } finally {
+      batchContainerBusy = false;
+      done();
+    }
   }
 
   /** Extract unique published host ports from Docker/Podman port strings
@@ -1617,6 +1700,57 @@
                   </div>
                 </div>
 
+                {#if selectedContainerIds.size > 0}
+                  <div
+                    class="mb-2.5 flex flex-wrap items-center gap-2 rounded-md border border-indigo-800/60 bg-indigo-950/35 px-3 py-1.5 text-xs"
+                  >
+                    <span class="font-medium text-indigo-200 tabular-nums">
+                      {t($lang, "monitor.ctrSelectedCount", {
+                        n: selectedContainerIds.size,
+                      })}
+                    </span>
+                    <div class="flex-1"></div>
+                    <button
+                      type="button"
+                      class="btn-secondary-sm inline-flex items-center gap-1 text-emerald-300"
+                      disabled={batchContainerBusy}
+                      onclick={() => void runBatchContainerAction("start")}
+                    >
+                      <PlayIcon size="11" />
+                      <span>{t($lang, "monitor.ctrBatchStart")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary-sm inline-flex items-center gap-1 text-amber-300"
+                      disabled={batchContainerBusy}
+                      onclick={() => (confirmBatchContainerAction = "restart")}
+                    >
+                      <RotateCcwIcon
+                        size="11"
+                        class={batchContainerBusy ? "animate-spin" : ""}
+                      />
+                      <span>{t($lang, "monitor.ctrBatchRestart")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary-sm inline-flex items-center gap-1 text-red-300"
+                      disabled={batchContainerBusy}
+                      onclick={() => (confirmBatchContainerAction = "stop")}
+                    >
+                      <SquareIcon size="11" />
+                      <span>{t($lang, "monitor.ctrBatchStop")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="text-[11px] text-zinc-400 hover:text-zinc-200"
+                      disabled={batchContainerBusy}
+                      onclick={() => (selectedContainerIds = new Set())}
+                    >
+                      {t($lang, "monitor.ctrBatchClear")}
+                    </button>
+                  </div>
+                {/if}
+
                 {#if filteredContainers.length === 0}
                   <div class="py-10 text-center text-xs text-zinc-500">
                     {t($lang, "monitor.ctrEmpty")}
@@ -1626,21 +1760,30 @@
                     class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
                   >
                     <table
-                      class="w-full min-w-[940px] table-fixed border-collapse text-left text-xs"
+                      class="w-full min-w-[1020px] table-fixed border-collapse text-left text-xs"
                     >
                       <colgroup>
-                        <col class="w-[21%]" />
+                        <col class="w-[36px]" />
+                        <col class="w-[19%]" />
                         <col class="w-[10%]" />
                         <col class="w-[7%]" />
+                        <col class="w-[12%]" />
                         <col class="w-[13%]" />
-                        <col class="w-[14%]" />
-                        <col class="w-[17%]" />
-                        <col class="w-[18%]" />
+                        <col class="w-[15%]" />
+                        <col class="w-[21%]" />
                       </colgroup>
                       <thead
                         class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
                       >
                         <tr>
+                          <th class="px-2 py-2 text-center">
+                            <input
+                              type="checkbox"
+                              checked={isAllFilteredContainersSelected()}
+                              onchange={toggleSelectAllContainers}
+                              class="h-3.5 w-3.5 cursor-pointer rounded border-zinc-600 bg-zinc-900 accent-indigo-500"
+                            />
+                          </th>
                           <th
                             class="whitespace-nowrap px-2.5 py-2 text-center font-medium"
                           >
@@ -1693,6 +1836,17 @@
                               if (target) onOpenContainerTerminal?.(target);
                             }}
                           >
+                            <td
+                              class="px-2 py-2 text-center"
+                              ondblclick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={selectedContainerIds.has(c.id)}
+                                onchange={() => toggleContainerSelect(c.id)}
+                                class="h-3.5 w-3.5 cursor-pointer rounded border-zinc-600 bg-zinc-900 accent-indigo-500"
+                              />
+                            </td>
                             <td class="px-2.5 py-2">
                               <div class="flex items-center gap-1.5">
                                 <button
@@ -1869,6 +2023,42 @@
                                   }}
                                 >
                                   <FolderIcon size="12" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  class="icon-btn !h-6 !w-6 text-cyan-400 hover:!bg-cyan-950/60 hover:text-cyan-300 disabled:opacity-30"
+                                  title={t($lang, "monitor.ctrLogs")}
+                                  onclick={() => {
+                                    const rt = containersData?.runtime;
+                                    if (rt) {
+                                      logsContainerTarget = {
+                                        runtime: rt,
+                                        id: c.id,
+                                        name: c.name || c.id,
+                                      };
+                                    }
+                                  }}
+                                >
+                                  <ScrollTextIcon size="12" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  class="icon-btn !h-6 !w-6 text-violet-400 hover:!bg-violet-950/60 hover:text-violet-300 disabled:opacity-30"
+                                  title={t($lang, "monitor.ctrEdit")}
+                                  onclick={() => {
+                                    const rt = containersData?.runtime;
+                                    if (rt) {
+                                      editContainerTarget = {
+                                        runtime: rt,
+                                        id: c.id,
+                                        name: c.name || c.id,
+                                      };
+                                    }
+                                  }}
+                                >
+                                  <EditIcon size="12" />
                                 </button>
                                 <button
                                   type="button"
@@ -2071,209 +2261,24 @@
               </div>
             {/if}
           {:else if activeTab === "connections"}
-            <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
-              <div
-                class="flex h-8 min-w-[160px] flex-1 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 focus-within:border-indigo-500/70"
-              >
-                <SearchIcon size="13" class="shrink-0 text-zinc-500" />
-                <input
-                  type="text"
-                  bind:value={connIpFilter}
-                  placeholder={t($lang, "monitor.connIpPh")}
-                  class="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
-                />
-                {#if connIpFilter}
-                  <button
-                    type="button"
-                    class="text-zinc-500 hover:text-zinc-200"
-                    onclick={() => (connIpFilter = "")}
-                  >
-                    <XIcon size="12" />
-                  </button>
-                {/if}
-              </div>
-              <div
-                class="flex h-8 w-36 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 focus-within:border-indigo-500/70"
-              >
-                <input
-                  type="text"
-                  bind:value={connPortFilter}
-                  placeholder={t($lang, "monitor.connPortPh")}
-                  class="min-w-0 flex-1 bg-transparent font-mono text-xs text-zinc-100 outline-none placeholder:text-zinc-600"
-                />
-                {#if connPortFilter}
-                  <button
-                    type="button"
-                    class="text-zinc-500 hover:text-zinc-200"
-                    onclick={() => (connPortFilter = "")}
-                  >
-                    <XIcon size="12" />
-                  </button>
-                {/if}
-              </div>
-              <div class="tab-strip">
-                {#each [{ id: "all", label: t($lang, "monitor.connAll") }, { id: "inbound", label: t($lang, "monitor.connInbound") }, { id: "outbound", label: t($lang, "monitor.connOutbound") }, { id: "listen", label: t($lang, "monitor.connListen") }] as opt}
-                  <button
-                    type="button"
-                    class="tab-btn {connDirFilter === opt.id
-                      ? 'tab-btn-active'
-                      : ''}"
-                    onclick={() =>
-                      (connDirFilter = opt.id as
-                        "all" | "inbound" | "outbound" | "listen")}
-                  >
-                    {opt.label}
-                  </button>
-                {/each}
-              </div>
-            </div>
-
-            {#if connectionsError}
-              <p
-                class="mb-3 rounded border border-red-900/60 bg-red-950/40 px-3 py-2 text-xs text-red-300"
-              >
-                {connectionsError}
-              </p>
-            {/if}
-
-            {#if connectionsLoading && connectionsList.length === 0}
-              <div
-                class="flex items-center justify-center gap-2 py-12 text-xs text-zinc-400"
-              >
-                <RefreshCwIcon size="14" class="animate-spin" />
-                <span>{t($lang, "common.loading")}</span>
-              </div>
-            {:else if filteredConnections.length === 0}
-              <div class="py-10 text-center text-xs text-zinc-500">
-                {t($lang, "monitor.connEmpty")}
-              </div>
-            {:else}
-              <div
-                class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/60"
-              >
-                <table
-                  class="w-full min-w-[820px] table-fixed border-collapse text-left text-xs"
-                >
-                  <colgroup>
-                    <col class="w-[7%]" />
-                    <col class="w-[6%]" />
-                    <col class="w-[11%]" />
-                    <col class="w-[8%]" />
-                    <col class="w-[22%]" />
-                    <col class="w-[37%]" />
-                    <col class="w-[9%]" />
-                  </colgroup>
-                  <thead
-                    class="border-b border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400"
-                  >
-                    <tr>
-                      <th class="px-2.5 py-2 text-center font-medium">
-                        {t($lang, "monitor.connColDir")}
-                      </th>
-                      <th class="px-2.5 py-2 text-center font-medium">
-                        {t($lang, "monitor.connColProto")}
-                      </th>
-                      <th class="px-2.5 py-2 text-center font-medium">
-                        {t($lang, "monitor.connColRemote")}
-                      </th>
-                      <th class="px-2.5 py-2 text-center font-medium">
-                        {t($lang, "monitor.connColLocal")}
-                      </th>
-                      <th class="px-2.5 py-2 text-center font-medium">
-                        {t($lang, "monitor.connColProgram")}
-                      </th>
-                      <th class="px-2.5 py-2 text-center font-medium">
-                        {t($lang, "monitor.connColExe")}
-                      </th>
-                      <th class="px-2.5 py-2 text-center font-medium">
-                        {t($lang, "monitor.connColTime")}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody
-                    class="divide-y divide-zinc-800/60 font-mono text-[11px]"
-                  >
-                    {#each visibleConnections as conn (conn.key)}
-                      {@const b = connDirBadge(conn.direction)}
-                      <tr class="hover:bg-zinc-800/40">
-                        <td class="px-2.5 py-1.5 text-center">
-                          <span
-                            class="inline-flex rounded border px-1.5 py-0.5 text-[10px] {b.cls}"
-                          >
-                            {b.label}
-                          </span>
-                        </td>
-                        <td
-                          class="px-2.5 py-1.5 text-center uppercase text-zinc-400"
-                        >
-                          {conn.proto}
-                        </td>
-                        <td
-                          class="cursor-pointer select-text truncate px-2.5 py-1.5 text-center text-zinc-200 hover:text-indigo-300"
-                          title={`${conn.remoteAddr}:${conn.remotePort}`}
-                          onclick={() =>
-                            void copyCell(
-                              `${conn.remoteAddr}:${conn.remotePort}`,
-                            )}
-                        >
-                          {conn.remoteAddr}:{conn.remotePort}
-                        </td>
-                        <td
-                          class="cursor-pointer px-2.5 py-1.5 text-center text-zinc-300 hover:text-indigo-300"
-                          onclick={() => void copyCell(String(conn.localPort))}
-                        >
-                          {conn.localPort}
-                        </td>
-                        <td
-                          class="cursor-pointer select-text truncate px-2.5 py-1.5 text-zinc-200 hover:text-indigo-300"
-                          title={conn.program
-                            ? `${conn.program}${conn.pid ? ` (${conn.pid})` : ""}`
-                            : undefined}
-                          onclick={() => void copyCell(conn.program)}
-                        >
-                          {conn.program || "-"}{conn.pid
-                            ? ` (${conn.pid})`
-                            : ""}
-                        </td>
-                        <td
-                          class="cursor-pointer select-text truncate px-2.5 py-1.5 text-zinc-400 hover:text-indigo-300"
-                          title={conn.exePath || undefined}
-                          onclick={() => void copyCell(conn.exePath)}
-                        >
-                          {conn.exePath || "-"}
-                        </td>
-                        <td class="px-2.5 py-1.5 text-center text-zinc-400">
-                          {formatEpochTime(conn.seenAt)}
-                        </td>
-                      </tr>
-                    {/each}
-                  </tbody>
-                </table>
-              </div>
-              <div
-                class="mt-2 flex items-center justify-between text-[11px] text-zinc-500"
-              >
-                <span>
-                  {t($lang, "monitor.connShowing", {
-                    shown: visibleConnections.length,
-                    total: filteredConnections.length,
-                  })}
-                </span>
-                {#if visibleConnections.length < filteredConnections.length}
-                  <button
-                    type="button"
-                    class="text-indigo-400 hover:text-indigo-300"
-                    onclick={() =>
-                      (connVisibleCount = Math.min(
-                        filteredConnections.length,
-                        connVisibleCount + CONN_PAGE_SIZE,
-                      ))}
-                  >
-                    {t($lang, "monitor.connLoadMore")}
-                  </button>
-                {/if}
-              </div>
-            {/if}
+            <MonitorConnectionsTab
+              bind:ipFilter={connIpFilter}
+              bind:portFilter={connPortFilter}
+              bind:dirFilter={connDirFilter}
+              loading={connectionsLoading}
+              error={connectionsError}
+              totalCount={connectionsList.length}
+              filteredCount={filteredConnections.length}
+              {visibleConnections}
+              {connDirBadge}
+              {formatEpochTime}
+              {copyCell}
+              onLoadMore={() =>
+                (connVisibleCount = Math.min(
+                  filteredConnections.length,
+                  connVisibleCount + CONN_PAGE_SIZE,
+                ))}
+            />
           {/if}
         </div>
       {/key}
@@ -2692,3 +2697,74 @@
   }}
   on:cancel={() => (confirmContainerAction = null)}
 />
+
+<ConfirmDialog
+  open={confirmBatchContainerAction !== null}
+  title={confirmBatchContainerAction
+    ? t($lang, "monitor.ctrConfirmTitle", {
+        action: t(
+          $lang,
+          confirmBatchContainerAction === "stop"
+            ? "monitor.ctrActStop"
+            : "monitor.ctrActRestart",
+        ),
+      })
+    : ""}
+  message={confirmBatchContainerAction
+    ? t($lang, "monitor.ctrConfirmMsg", {
+        action: t(
+          $lang,
+          confirmBatchContainerAction === "stop"
+            ? "monitor.ctrActStop"
+            : "monitor.ctrActRestart",
+        ),
+        name: t($lang, "monitor.ctrSelectedCount", {
+          n: selectedContainerIds.size,
+        }),
+      })
+    : ""}
+  danger={confirmBatchContainerAction === "stop"}
+  confirmText={confirmBatchContainerAction
+    ? t(
+        $lang,
+        confirmBatchContainerAction === "stop"
+          ? "monitor.ctrBatchStop"
+          : "monitor.ctrBatchRestart",
+      )
+    : undefined}
+  on:confirm={() => {
+    const act = confirmBatchContainerAction;
+    confirmBatchContainerAction = null;
+    if (act) void runBatchContainerAction(act);
+  }}
+  on:cancel={() => (confirmBatchContainerAction = null)}
+/>
+
+{#if logsContainerTarget}
+  {#await import("./monitor/ContainerLogsDialog.svelte") then { default: ContainerLogsDialog }}
+    <ContainerLogsDialog
+      open={true}
+      {sessionName}
+      {activeId}
+      runtime={logsContainerTarget.runtime}
+      containerId={logsContainerTarget.id}
+      containerName={logsContainerTarget.name}
+      onClose={() => (logsContainerTarget = null)}
+    />
+  {/await}
+{/if}
+
+{#if editContainerTarget}
+  {#await import("./monitor/ContainerEditDialog.svelte") then { default: ContainerEditDialog }}
+    <ContainerEditDialog
+      open={true}
+      {sessionName}
+      {activeId}
+      runtime={editContainerTarget.runtime}
+      containerId={editContainerTarget.id}
+      containerName={editContainerTarget.name}
+      onClose={() => (editContainerTarget = null)}
+      onRecreated={() => void loadContainers(true)}
+    />
+  {/await}
+{/if}

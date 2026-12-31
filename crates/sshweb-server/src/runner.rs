@@ -103,7 +103,12 @@ pub async fn shell_task(
     };
     let mut injecting = injector.is_some();
 
-    let mut buf = [0u8; 4096];
+    // 64 KiB coalescing buffer: after `term.read()` wakes, drain any
+    // immediately-buffered bytes via non-blocking `try_read_nonblocking()` up
+    // to 64 KiB so bulk output packs into far fewer locks and CBOR frames
+    // while interactive keystrokes still flush with zero added latency.
+    const MAX_COALESCE: usize = 64 * 1024;
+    let mut buf = vec![0u8; MAX_COALESCE];
     let mut finished = false;
 
     while !finished {
@@ -120,7 +125,7 @@ pub async fn shell_task(
             }
             result = term.read(&mut buf) => {
                 // The PTY returns EIO when the shell's session leader exits.
-                let n = match result {
+                let mut total = match result {
                     Err(err)
                         if err.raw_os_error() == Some(5)
                             || err.to_string().contains("Input/output error") =>
@@ -130,14 +135,32 @@ pub async fn shell_task(
                     }
                     result => result?,
                 };
-                if n == 0 {
+                if total == 0 {
                     finished = true;
                 } else {
-                    match transcode.decode(&buf[..n]) {
+                    while total < MAX_COALESCE {
+                        match term.try_read_nonblocking(&mut buf[total..]) {
+                            Ok(0) => {
+                                finished = true;
+                                break;
+                            }
+                            Ok(m) => total += m,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(err)
+                                if err.raw_os_error() == Some(5)
+                                    || err.to_string().contains("Input/output error") =>
+                            {
+                                finished = true;
+                                break;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                    match transcode.decode(&buf[..total]) {
                         // Transcoded: hand the UTF-8 text on.
                         Some(text) => session.add_data(id, vec![Bytes::from(text.into_bytes())])?,
                         // UTF-8 shell: pass the **original** bytes through.
-                        None => session.add_data(id, vec![Bytes::copy_from_slice(&buf[..n])])?,
+                        None => session.add_data(id, vec![Bytes::copy_from_slice(&buf[..total])])?,
                     }
                 }
             }

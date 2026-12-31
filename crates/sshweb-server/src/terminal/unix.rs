@@ -1,31 +1,36 @@
 use std::convert::Infallible;
 use std::env;
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use anyhow::Result;
 use close_fds::CloseFdsBuilder;
 use nix::errno::Errno;
+use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
 use nix::libc::{login_tty, TIOCSWINSZ};
 use nix::pty::{self, Winsize};
 use nix::sys::signal::{kill, Signal::SIGKILL};
-use nix::sys::wait::waitpid;
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{execvpe, fork, ForkResult, Pid};
 use pin_project::{pin_project, pinned_drop};
-use tokio::fs::File;
+use tokio::io::unix::AsyncFd;
 use tokio::io::{self, AsyncRead, AsyncWrite};
 use tracing::{instrument, trace};
 
 /// An object that stores the state for a terminal session.
+///
+/// Uses a single non-blocking `AsyncFd<OwnedFd>` backed by `epoll`/`kqueue`
+/// rather than `tokio::fs::File` (which dispatches blocking `read()`/`write()`
+/// syscalls onto Tokio's blocking thread pool and clones the master fd). That
+/// eliminates per-terminal blocking OS threads, halves `/dev/ptmx` fd usage
+/// (1 per PTY instead of 2), and ensures dropping a `Terminal` immediately
+/// deregisters and closes the master fd with zero leaked descriptors.
 #[pin_project(PinnedDrop)]
 pub struct Terminal {
     child: Pid,
-    #[pin]
-    master_read: File,
-    #[pin]
-    master_write: File,
+    master: AsyncFd<OwnedFd>,
 }
 
 impl Terminal {
@@ -49,23 +54,16 @@ impl Terminal {
             tracing::debug!(%name, %value, "forcing a UTF-8 locale for the local shell");
         }
 
-        // Clone the master fd BEFORE `fork` so a `try_clone` failure can never
-        // leak an already-forked child shell process (the child closes all fds
-        // >= 3 via `closefrom(3)` right after `login_tty`).
-        let master_read = File::from(std::fs::File::from(result.master));
-        let master_write = master_read.try_clone().await?;
+        configure_master_fd(&result.master)?;
+        let master = AsyncFd::new(result.master)?;
 
         // The slave file descriptor was created by openpty() and is forked
-        // here.
+        // here; `result.slave` drops immediately after `fork_child` returns.
         let child = Self::fork_child(shell, None, cwd, result.slave.as_raw_fd(), locale)?;
 
         trace!(%child, "creating new terminal");
 
-        Ok(Self {
-            child,
-            master_read,
-            master_write,
-        })
+        Ok(Self { child, master })
     }
 
     /// Create a new PTY running `/bin/sh -c <command>` (e.g. `docker exec
@@ -76,8 +74,8 @@ impl Terminal {
         locale: Option<(&'static str, &str)>,
     ) -> Result<Terminal> {
         let result = pty::openpty(None, None)?;
-        let master_read = File::from(std::fs::File::from(result.master));
-        let master_write = master_read.try_clone().await?;
+        configure_master_fd(&result.master)?;
+        let master = AsyncFd::new(result.master)?;
         let child = Self::fork_child(
             "/bin/sh",
             Some(command),
@@ -86,11 +84,7 @@ impl Terminal {
             locale,
         )?;
         trace!(%child, "creating new command terminal");
-        Ok(Self {
-            child,
-            master_read,
-            master_write,
-        })
+        Ok(Self { child, master })
     }
 
     /// The PID of the forked child process (the shell). Used to read the
@@ -195,7 +189,7 @@ impl Terminal {
         nix::ioctl_read_bad!(ioctl_get_winsize, TIOCGWINSZ, Winsize);
         let mut winsize = make_winsize(0, 0);
         // Safety: The master file descriptor was created by openpty().
-        unsafe { ioctl_get_winsize(self.master_read.as_raw_fd(), &mut winsize) }?;
+        unsafe { ioctl_get_winsize(self.master.as_raw_fd(), &mut winsize) }?;
         Ok((winsize.ws_row, winsize.ws_col))
     }
 
@@ -204,38 +198,104 @@ impl Terminal {
         nix::ioctl_write_ptr_bad!(ioctl_set_winsize, TIOCSWINSZ, Winsize);
         let winsize = make_winsize(rows, cols);
         // Safety: The master file descriptor was created by openpty().
-        unsafe { ioctl_set_winsize(self.master_read.as_raw_fd(), &winsize) }?;
+        unsafe { ioctl_set_winsize(self.master.as_raw_fd(), &winsize) }?;
         Ok(())
+    }
+
+    /// Perform a single non-blocking read on the `O_NONBLOCK` master fd.
+    /// Returns `Err(WouldBlock)` immediately when no more bytes are buffered
+    /// in the kernel PTY discipline, letting callers drain burst output into
+    /// one coalesced WebSocket/CBOR frame with zero added interactive latency.
+    pub fn try_read_nonblocking(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let fd = self.master.as_raw_fd();
+        // Safety: `fd` is owned by `self.master` and `buf` is a valid mutable
+        // byte slice.
+        let n = unsafe { nix::libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            Ok(n as usize)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 }
 
-// Redirect terminal reads to the read file object.
+/// Put the PTY master fd into non-blocking + close-on-exec mode so `AsyncFd`
+/// can drive it via `epoll`/`kqueue` without blocking worker threads or leaking
+/// it into unrelated child processes.
+fn configure_master_fd(fd: &OwnedFd) -> Result<()> {
+    let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL)?);
+    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    Ok(())
+}
+
 impl AsyncRead for Terminal {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.project().master_read.poll_read(cx, buf)
+        let this = self.project();
+        loop {
+            let mut guard = match this.master.poll_read_ready(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+            let unfilled = buf.initialize_unfilled();
+            let fd = this.master.as_raw_fd();
+            // Safety: `fd` is owned by `this.master` and `unfilled` is a valid
+            // mutable byte slice.
+            let n = unsafe { nix::libc::read(fd, unfilled.as_mut_ptr().cast(), unfilled.len()) };
+            if n >= 0 {
+                buf.advance(n as usize);
+                return Poll::Ready(Ok(()));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                guard.clear_ready();
+                continue;
+            }
+            return Poll::Ready(Err(err));
+        }
     }
 }
 
-// Redirect terminal writes to the write file object.
 impl AsyncWrite for Terminal {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.project().master_write.poll_write(cx, buf)
+        let this = self.project();
+        loop {
+            let mut guard = match this.master.poll_write_ready(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            };
+            let fd = this.master.as_raw_fd();
+            // Safety: `fd` is owned by `this.master` and `buf` is a valid byte
+            // slice.
+            let n = unsafe { nix::libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Poll::Ready(Ok(n as usize));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                guard.clear_ready();
+                continue;
+            }
+            return Poll::Ready(Err(err));
+        }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.project().master_write.poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.project().master_write.poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -251,10 +311,23 @@ impl PinnedDrop for Terminal {
         kill(Pid::from_raw(-child.as_raw()), SIGKILL).ok();
         kill(child, SIGKILL).ok();
 
-        // Reap the zombie process in a background thread.
-        std::thread::spawn(move || {
-            waitpid(child, None).ok();
-        });
+        // Try immediate non-blocking reap first; if the kernel hasn't finalized
+        // the exit yet, reap on Tokio's blocking pool (falling back to a short
+        // OS thread only if dropped outside a runtime).
+        if matches!(
+            waitpid(child, Some(WaitPidFlag::WNOHANG)),
+            Ok(WaitStatus::StillAlive)
+        ) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    waitpid(child, None).ok();
+                });
+            } else {
+                std::thread::spawn(move || {
+                    waitpid(child, None).ok();
+                });
+            }
+        }
     }
 }
 

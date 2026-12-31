@@ -1,120 +1,6 @@
 <script module lang="ts">
-  import {
-    EDITOR_DRAFT_PERSIST_MS,
-    EDITOR_DRAFT_TTL_MS,
-    EDITOR_DRAFTS_KEY,
-  } from "$lib/constants";
-  import type { Encoding as DraftEncoding } from "$lib/encoding";
-  import { storageGet, storageSet } from "$lib/storage";
-
-  /** One unsaved draft, exactly as stored in `EDITOR_DRAFTS_KEY`. */
-  type Draft = { text: string; encoding: DraftEncoding; savedAt: number };
-
-  /** The whole draft table, parsed **once per page** and then kept in memory.
-   *
-   *  Module scope, not a component field: several editors are open at once and
-   *  all share the single storage key, so a per-instance copy would let one
-   *  editor's write drop another's draft (and closing an editor must not drop
-   *  the table it borrowed).
-   *
-   *  Why not read/write through to `sessionStorage` on every call: the table may
-   *  hold several drafts of up to `EDITOR_DRAFT_MAX_BYTES` each, and the
-   *  save-on-edit path runs on a 400 ms debounce — that was `JSON.parse` +
-   *  `JSON.stringify` of a multi-megabyte string per keystroke burst. The parse
-   *  now happens once, the serialization is coalesced to one write per
-   *  `EDITOR_DRAFT_PERSIST_MS`, and unload handlers flush synchronously.
-   *
-   *  Storage format is unchanged (`EDITOR_DRAFTS_KEY` → `{ [key]: Draft }`), so
-   *  tables written by an older page load are read as-is. */
-  let draftCache: Record<string, Draft> | null = null;
-  /** The cache is newer than `sessionStorage` (a coalesced write is pending). */
-  let draftDirty = false;
-  let draftFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  let draftFlushedAt = 0;
-
-  /** Wipe the in-memory draft cache and remove persisted drafts from
-   *  sessionStorage (called on logout / auth revocation). */
-  export function clearEditorDraftCache(): void {
-    if (draftFlushTimer !== null) {
-      clearTimeout(draftFlushTimer);
-      draftFlushTimer = null;
-    }
-    draftCache = null;
-    draftDirty = false;
-    try {
-      sessionStorage.removeItem(EDITOR_DRAFTS_KEY);
-    } catch {
-      // ignore storage errors
-    }
-  }
-
-  /** Write the cache to sessionStorage now, cancelling a pending coalesced
-   *  write. No-op when nothing changed. */
-  function flushDrafts(): void {
-    if (draftFlushTimer !== null) {
-      clearTimeout(draftFlushTimer);
-      draftFlushTimer = null;
-    }
-    if (!draftDirty || draftCache === null) return;
-    storageSet(EDITOR_DRAFTS_KEY, draftCache);
-    draftDirty = false;
-    draftFlushedAt = Date.now();
-  }
-
-  /** Mark the cache dirty and guarantee it reaches sessionStorage within
-   *  `EDITOR_DRAFT_PERSIST_MS` (one timer, so N saves in a burst → 1 write). */
-  function scheduleDraftFlush(): void {
-    draftDirty = true;
-    if (draftFlushTimer !== null) return;
-    const wait = Math.max(
-      0,
-      EDITOR_DRAFT_PERSIST_MS - (Date.now() - draftFlushedAt),
-    );
-    draftFlushTimer = setTimeout(() => {
-      draftFlushTimer = null;
-      flushDrafts();
-    }, wait);
-  }
-
-  /** The shared draft table, read (and pruned of expired drafts) on first use. */
-  function readDrafts(): Record<string, Draft> {
-    if (draftCache !== null) return draftCache;
-    let dropped = false;
-    const now = Date.now();
-    draftCache = storageGet<Record<string, Draft>>(
-      EDITOR_DRAFTS_KEY,
-      {},
-      (raw) => {
-        const all = JSON.parse(raw) as Record<string, Draft>;
-        const fresh: Record<string, Draft> = {};
-        for (const [p, d] of Object.entries(all)) {
-          const stale =
-            d &&
-            typeof d.savedAt === "number" &&
-            now - d.savedAt > EDITOR_DRAFT_TTL_MS;
-          if (d && !stale) {
-            fresh[p] = d;
-          } else {
-            dropped = true;
-          }
-        }
-        return fresh;
-      },
-    );
-    // Expired drafts are dropped for good on first read (the pruned table is
-    // written back), at most once per page load.
-    if (dropped) {
-      draftDirty = true;
-      flushDrafts();
-    }
-    return draftCache;
-  }
-
-  /** Replace the shared table and schedule its coalesced write. */
-  function writeDrafts(drafts: Record<string, Draft>): void {
-    draftCache = drafts;
-    scheduleDraftFlush();
-  }
+  export { clearEditorDraftCache } from "$lib/editor/drafts";
+  import { flushDrafts, readDrafts, writeDrafts } from "$lib/editor/drafts";
 </script>
 
 <script lang="ts">
@@ -125,6 +11,8 @@
     CopyIcon,
     CornerUpLeftIcon,
     CornerUpRightIcon,
+    Maximize2Icon,
+    Minimize2Icon,
     MinusIcon,
     PauseIcon,
     PlayIcon,
@@ -219,6 +107,7 @@
   let winH = $state(Math.round(window.innerHeight * 0.8));
   let posX = $state(0);
   let posY = $state(0);
+  let maximized = $state(false);
   let draggingWin = $state(false);
   let resizingWin = $state(false);
   let dragStartMX = 0;
@@ -230,10 +119,16 @@
   let resizeStartW = 0;
   let resizeStartH = 0;
 
+  function toggleMaximize() {
+    maximized = !maximized;
+    onActivate();
+  }
+
   /** Window drag (title bar) and resize share one pointer-capture state
    *  machine (`createPointerDrag`), each with its own active gate. */
   const winDrag = createPointerDrag({
     start(event: PointerEvent) {
+      if (maximized) return false;
       if ((event.target as HTMLElement).closest("button, input, select")) {
         return false;
       }
@@ -257,6 +152,7 @@
 
   const resizeDrag = createPointerDrag({
     start(event: PointerEvent) {
+      if (maximized) return false;
       resizingWin = true;
       resizeStartMX = event.clientX;
       resizeStartMY = event.clientY;
@@ -907,24 +803,32 @@
   style:display={active ? undefined : "none"}
 >
   <div
-    class="pointer-events-auto relative flex flex-col overflow-hidden rounded-lg border bg-[#111] text-zinc-200 transition-[box-shadow,border-color] duration-150 {draggingWin ||
-    resizingWin
-      ? 'border-indigo-500/70 shadow-[0_24px_60px_rgba(0,0,0,0.75)] select-none'
-      : 'border-zinc-700 shadow-2xl'}"
-    style:width={`${winW}px`}
-    style:height={`${winH}px`}
-    style:transform={`translate(${posX}px, ${posY}px)`}
+    class="pointer-events-auto relative flex flex-col overflow-hidden border bg-[#111] text-zinc-200 transition-[box-shadow,border-color] duration-150 {maximized
+      ? 'rounded-none border-zinc-800 shadow-none'
+      : draggingWin || resizingWin
+        ? 'rounded-lg border-indigo-500/70 shadow-[0_24px_60px_rgba(0,0,0,0.75)] select-none'
+        : 'rounded-lg border-zinc-700 shadow-2xl'}"
+    style:width={maximized ? "100%" : `${winW}px`}
+    style:height={maximized ? "100%" : `${winH}px`}
+    style:transform={maximized ? "none" : `translate(${posX}px, ${posY}px)`}
   >
     <!-- Title bar (drag handle) -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="flex items-center gap-1.5 border-b border-zinc-800 bg-zinc-900 px-3 py-1.5 {draggingWin
-        ? 'cursor-grabbing'
-        : 'cursor-grab'}"
+      class="flex items-center gap-1.5 border-b border-zinc-800 bg-zinc-900 px-3 py-1.5 {maximized
+        ? 'cursor-default'
+        : draggingWin
+          ? 'cursor-grabbing'
+          : 'cursor-grab'}"
       onpointerdown={winDrag.onStart}
       onpointermove={winDrag.onMove}
       onpointerup={winDrag.onEnd}
       onpointercancel={winDrag.onEnd}
+      ondblclick={(e) => {
+        if (!(e.target as HTMLElement).closest("button, input, select")) {
+          toggleMaximize();
+        }
+      }}
     >
       <button
         class="icon-btn"
@@ -1157,7 +1061,9 @@
 
     <!-- Status bar -->
     <div
-      class="flex items-center gap-4 border-t border-zinc-800 bg-zinc-900 px-3 py-1 text-xs text-zinc-400"
+      class="flex items-center gap-3 border-t border-zinc-800 bg-zinc-900 py-1 pl-3 text-xs text-zinc-400 {maximized
+        ? 'pr-2'
+        : 'pr-4'}"
     >
       <span class="max-w-[520px] truncate">{filePath}</span>
       {#if tailMode}
@@ -1201,17 +1107,38 @@
       >
       <span class="uppercase">{encoding}</span>
       <span>{fileSizeText}</span>
+      <button
+        type="button"
+        class="relative z-10 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+        class:text-indigo-300={maximized}
+        onclick={toggleMaximize}
+        onpointerdown={(e) => e.stopPropagation()}
+        title={maximized
+          ? t($lang, "editor.restore")
+          : t($lang, "editor.maximize")}
+        aria-label={maximized
+          ? t($lang, "editor.restore")
+          : t($lang, "editor.maximize")}
+      >
+        {#if maximized}
+          <Minimize2Icon size="13" />
+        {:else}
+          <Maximize2Icon size="13" />
+        {/if}
+      </button>
     </div>
 
-    <!-- Resize handle -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      class="absolute bottom-0 right-0 h-5 w-5 cursor-nwse-resize"
-      onpointerdown={resizeDrag.onStart}
-      onpointermove={resizeDrag.onMove}
-      onpointerup={resizeDrag.onEnd}
-      onpointercancel={resizeDrag.onEnd}
-    ></div>
+    <!-- Resize handle (disabled while maximized) -->
+    {#if !maximized}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="absolute bottom-0 right-0 h-3.5 w-3.5 cursor-nwse-resize"
+        onpointerdown={resizeDrag.onStart}
+        onpointermove={resizeDrag.onMove}
+        onpointerup={resizeDrag.onEnd}
+        onpointercancel={resizeDrag.onEnd}
+      ></div>
+    {/if}
   </div>
 </div>
 

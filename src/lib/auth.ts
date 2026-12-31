@@ -11,7 +11,7 @@ import { hostKeyPrompt } from "./hostkey";
 import { loadKeys, resetKeys } from "./keys";
 import { resetProxies } from "./proxies";
 import { sessionCommands } from "./snippets";
-import { clearEditorDraftCache } from "./ui/Editor.svelte";
+import { clearEditorDraftCache } from "./editor/drafts";
 import { resetUploadState } from "./upload";
 
 /** Scrub all client-side credentials, drafts, and session metadata whenever the

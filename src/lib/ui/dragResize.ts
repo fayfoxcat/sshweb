@@ -1,7 +1,7 @@
 import { get, writable, type Writable } from "svelte/store";
 
 /** Sidebar width bounds (pixels) and default viewport percentage. */
-export const SIDEBAR_MIN_PX = 200;
+export const SIDEBAR_MIN_PX = 256;
 export const SIDEBAR_MAX_PX = 560;
 export const SIDEBAR_DEFAULT_PCT = 20; // ≈ 288px on a 1440px-wide window
 

@@ -19,6 +19,8 @@
     WsSftpSearchHit,
   } from "$lib/protocol";
   import { makeToast } from "$lib/toast";
+  import { navProgress } from "$lib/progress";
+  import { extractSftpArchive } from "$lib/ops";
   import { hostKeyPrompt, hostKeyPromptFromMessage } from "$lib/hostkey";
   import { lang, t } from "$lib/i18n";
   import type { Srocket } from "$lib/srocket";
@@ -53,13 +55,8 @@
   import UploadPanel from "./UploadPanel.svelte";
   import FileTooltip from "./FileTooltip.svelte";
   import FilePathBar from "./FilePathBar.svelte";
-  import FilePropsDialog, {
-    type FilePropsState,
-  } from "./FilePropsDialog.svelte";
-  import FileSearchDialog from "./FileSearchDialog.svelte";
-  import CastPlayerDialog, {
-    type CastFileInput,
-  } from "./CastPlayerDialog.svelte";
+  import type { FilePropsState } from "./FilePropsDialog.svelte";
+  import type { CastFileInput } from "./CastPlayerDialog.svelte";
   import Sidebar from "./Sidebar.svelte";
 
   const dispatch = createEventDispatcher<{
@@ -813,6 +810,8 @@
   function beginMoveCopy(total: number, kind: "move" | "copy") {
     moveCopyBatch = { kind, total };
     copyBytesByFrom = new Map();
+    pendingBatchProgress?.();
+    pendingBatchProgress = navProgress.start();
   }
 
   function setClipboard(mode: "copy" | "cut") {
@@ -984,6 +983,59 @@
       case "playCast":
         void openPlayCast();
         break;
+      case "extract":
+        void extractSelected();
+        break;
+    }
+  }
+
+  const EXTRACT_EXTS = [
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tbz2",
+    ".tar.xz",
+    ".txz",
+    ".tar",
+    ".zip",
+    ".gz",
+    ".7z",
+    ".rar",
+  ];
+
+  let canExtractSelected = $derived.by(() => {
+    if (selected.size !== 1) return false;
+    const name = [...selected][0];
+    const e = entries.find((x) => x.name === name);
+    if (!e || e.isDir) return false;
+    const lower = e.name.toLowerCase();
+    return EXTRACT_EXTS.some((ext) => lower.endsWith(ext));
+  });
+
+  async function extractSelected() {
+    if (viewShellId === null || !sessionName || selected.size !== 1) return;
+    const name = [...selected][0];
+    const e = entries.find((x) => x.name === name);
+    if (!e || e.isDir) return;
+    const done = navProgress.start();
+    try {
+      await extractSftpArchive({
+        session: sessionName,
+        sid: viewShellId,
+        path: join(path, e.name),
+      });
+      makeToast({
+        kind: "success",
+        message: t($lang, "file.extractDone", { name: e.name }),
+      });
+      refresh();
+    } catch (err) {
+      makeToast({
+        kind: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      done();
     }
   }
 
@@ -1296,9 +1348,14 @@
     deleteTarget = targets;
   }
 
+  let pendingDeleteProgress: (() => void) | null = null;
+  let pendingBatchProgress: (() => void) | null = null;
+
   function confirmDelete() {
     if (!deleteTarget || !srocket || viewShellId === null) return;
     const names = deleteTarget;
+    pendingDeleteProgress?.();
+    pendingDeleteProgress = navProgress.start();
     // **One** `sftpRemoveMany` for the whole selection, not one `sftpRemove`
     // per row: the server caps concurrent operations per session
     // (`MAX_CONCURRENT_OPS = 8`), so a selection of nine or more rows used to
@@ -1573,6 +1630,8 @@
     string[],
     number,
   ]) {
+    pendingBatchProgress?.();
+    pendingBatchProgress = null;
     moveCopyBatch = null;
     copyBytesByFrom = new Map();
     const detail = failures.join("; ");
@@ -1627,6 +1686,8 @@
     string[],
     number,
   ]) {
+    pendingDeleteProgress?.();
+    pendingDeleteProgress = null;
     const detail = failures.join("; ");
     const okCount = removed.length;
     if (failed === 0) {
@@ -2071,6 +2132,7 @@
       pasteTargetName={ctxEntry?.isDir ? ctxEntry.name : null}
       canTail={canTailSelected}
       canPlayCast={canPlayCastSelected}
+      canExtract={canExtractSelected}
       onClose={closeCtxMenu}
       onAction={handleCtxAction}
     />
@@ -2150,36 +2212,48 @@
   on:cancel={() => (overwriteDialog = null)}
 />
 
-<FilePropsDialog
-  state={propsDialog}
-  onClose={() => (propsDialog = null)}
-  onChmod={handleChmod}
-/>
+{#if propsDialog !== null}
+  {#await import("./FilePropsDialog.svelte") then { default: FilePropsDialog }}
+    <FilePropsDialog
+      state={propsDialog}
+      onClose={() => (propsDialog = null)}
+      onChmod={handleChmod}
+    />
+  {/await}
+{/if}
 
-<FileSearchDialog
-  open={grepDialog !== null}
-  rootPath={grepDialog?.rootPath ?? path}
-  loading={grepDialog?.loading ?? false}
-  hits={grepDialog?.hits ?? []}
-  truncated={grepDialog?.truncated ?? false}
-  onSearch={runGrep}
-  onOpenHit={(hitPath, line) => {
-    if (grepDialog) {
-      dispatch("openEditor", {
-        path: hitPath,
-        sid: grepDialog.sid,
-        line: line > 0 ? line : undefined,
-      });
-    }
-  }}
-  onClose={() => (grepDialog = null)}
-/>
+{#if grepDialog !== null}
+  {#await import("./FileSearchDialog.svelte") then { default: FileSearchDialog }}
+    <FileSearchDialog
+      open={true}
+      rootPath={grepDialog.rootPath ?? path}
+      loading={grepDialog.loading ?? false}
+      hits={grepDialog.hits ?? []}
+      truncated={grepDialog.truncated ?? false}
+      onSearch={runGrep}
+      onOpenHit={(hitPath, line) => {
+        if (grepDialog) {
+          dispatch("openEditor", {
+            path: hitPath,
+            sid: grepDialog.sid,
+            line: line > 0 ? line : undefined,
+          });
+        }
+      }}
+      onClose={() => (grepDialog = null)}
+    />
+  {/await}
+{/if}
 
-<CastPlayerDialog
-  open={castPlayerInput !== null}
-  initialCast={castPlayerInput}
-  onClose={() => (castPlayerInput = null)}
-/>
+{#if castPlayerInput !== null}
+  {#await import("./CastPlayerDialog.svelte") then { default: CastPlayerDialog }}
+    <CastPlayerDialog
+      open={true}
+      initialCast={castPlayerInput}
+      onClose={() => (castPlayerInput = null)}
+    />
+  {/await}
+{/if}
 
 <svelte:window onclick={closeCtxMenu} />
 
