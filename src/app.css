@@ -115,21 +115,31 @@
         border-color: rgba(99, 102, 241, 0.7) !important;
     }
 
-    /* Native `<select class="input-base">` dropdowns: hide the browser's own
-       arrow and draw a chevron at the same `right-2.5` position the custom
-       dropdown components (JumpAuthInput / MAC) use, so every dropdown's hint
-       icon lines up consistently. */
-    select.input-base {
+    /* Native `<select>` dropdowns across all dialogs and toolbars: hide the
+       browser's inconsistent native arrow and draw a crisp unified chevron so
+       every dropdown (including PortForwardDialog, BatchExecDialog, Editor,
+       Container dialogs, etc.) aligns cleanly without overlapping text. */
+    select {
         appearance: none;
         -webkit-appearance: none;
-        background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+        color-scheme: dark;
+        background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
         background-repeat: no-repeat;
-        background-position: right 10px center;
+        background-position: right 8px center;
         background-size: 14px;
-        /* `select.input-base` (0,1,1) outranks the global `.input-base`
-           `px-3` (0,1,0); keep `!important` as belt-and-braces so the text
-           never runs under the chevron. */
+        /* Keep `!important` so Tailwind `px-*` utilities never let option text
+           run underneath the chevron. */
+        padding-right: 1.85rem !important;
+    }
+
+    select.input-base {
+        background-position: right 10px center;
         padding-right: 2rem !important;
+    }
+
+    select option {
+        background-color: #18181b;
+        color: #e4e4e7;
     }
 
     /* Shared labeled field wrapper (a `<label>` stacking a caption above its

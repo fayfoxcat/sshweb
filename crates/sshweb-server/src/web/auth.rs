@@ -21,9 +21,6 @@ use crate::ServerState;
 pub(crate) struct AuthStatus {
     setup: bool,
     authenticated: bool,
-    /// The session logged in with the one-time setup key and must set an
-    /// access password before any other use.
-    pending_change: bool,
     /// Whether TOTP 2FA is currently known to be enabled (when the store is
     /// already unlocked in memory).
     totp_required: bool,
@@ -73,19 +70,14 @@ pub(crate) async fn get_auth_status(
     headers: HeaderMap,
 ) -> Json<AuthStatus> {
     let config = state.config();
-    let token = cookie_header(&headers)
-        .and_then(|h| crate::config::cookie_value(Some(h), crate::config::cookie_name()));
     Json(AuthStatus {
         setup: config.is_setup(),
         authenticated: config.is_authenticated(cookie_header(&headers)),
-        pending_change: token.map(|t| config.is_pending_change(t)).unwrap_or(false),
         totp_required: config.totp_enabled(),
     })
 }
 
-/// First-boot / normal login. When the store is not set up yet the only
-/// accepted credential is the one-time setup key printed at startup; the
-/// resulting session is forced to set an access password before any other use.
+/// Login with the configured access password (and optional 6-digit TOTP code).
 ///
 /// Per-source-IP attempts are rate limited (安全审查 M1). The budget is
 /// claimed **atomically, once per request** (`RateLimiter::try_acquire`): the
@@ -153,9 +145,9 @@ pub(crate) async fn post_auth_login(
     }
 }
 
-/// Change the page access password. A setup-key session (pending change) is
-/// allowed here to set its first password; a normal session must already be
-/// authenticated and supply the current password.
+/// Set the initial access password (on a fresh install without a password yet)
+/// or change the existing access password (requires an authenticated session
+/// and the current password).
 pub(crate) async fn post_auth_change_password(
     ConnectInfo(addr): ConnectInfo<PeerInfo>,
     State(state): State<Arc<ServerState>>,
@@ -163,6 +155,57 @@ pub(crate) async fn post_auth_change_password(
     Json(payload): Json<PasswordPayload>,
 ) -> Response {
     let ip = addr.0.ip();
+    let ip_str = ip.to_string();
+    let config = state.config();
+
+    if !config.is_setup() {
+        if !state.auth_limiter().try_acquire(ip) {
+            return error_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试");
+        }
+        let ua = headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let attempt = {
+            let config = Arc::clone(&config);
+            let ip_for_meta = ip_str.clone();
+            tokio::task::spawn_blocking(move || {
+                config.setup_initial_password(
+                    &payload.password,
+                    &payload.confirmation,
+                    ip_for_meta,
+                    ua,
+                )
+            })
+            .await
+        };
+        return match attempt {
+            Ok(Ok(token)) => {
+                state.auth_limiter().clear(ip);
+                state
+                    .audit()
+                    .record(&ip_str, "auth.setup", "web", "首次设置访问密码成功", true);
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(
+                        header::SET_COOKIE,
+                        auth_cookie(&token, config.secure_cookies()),
+                    )
+                    .body(Body::empty())
+                    .expect("valid auth response")
+            }
+            Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, err.to_string()),
+            Err(err) => {
+                tracing::error!(?err, "initial setup-password task failed");
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "设置密码失败，请稍后重试",
+                )
+            }
+        };
+    }
+
     // Authenticate **before** claiming an attempt slot: an expired cookie is
     // not a password guess and must not burn the legitimate user's budget.
     if let Some(resp) = require_auth_any(&state, &headers) {
@@ -171,7 +214,6 @@ pub(crate) async fn post_auth_change_password(
     if !state.auth_limiter().try_acquire(ip) {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试");
     }
-    let config = state.config();
     let cookie = cookie_header(&headers).map(str::to_owned);
     // Same reason as the login path: the new password's Argon2 derivation (and
     // the old one's verification) is synchronous CPU work.
@@ -190,13 +232,9 @@ pub(crate) async fn post_auth_change_password(
     match attempt {
         Ok(Ok(())) => {
             state.auth_limiter().clear(ip);
-            state.audit().record(
-                ip.to_string(),
-                "auth.password",
-                "web",
-                "修改访问密码成功",
-                true,
-            );
+            state
+                .audit()
+                .record(ip_str, "auth.password", "web", "修改访问密码成功", true);
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, err.to_string()),

@@ -287,6 +287,17 @@ export type ProcessDetail = {
   ports?: number[];
 };
 
+export type GpuDetail = {
+  name: string;
+  driver?: string;
+  utilization?: number;
+  tempC?: number;
+  memUsedMb?: number;
+  memTotalMb?: number;
+  freqMhz?: number;
+  maxFreqMhz?: number;
+};
+
 export type HostDetail = {
   target: string;
   name: string;
@@ -297,6 +308,7 @@ export type HostDetail = {
   cpuPhysCores?: number;
   cpuTopology?: string;
   cpuTemp?: number | null;
+  gpu?: GpuDetail | null;
   load: string;
   diskIoReadBps?: number;
   diskIoWriteBps?: number;

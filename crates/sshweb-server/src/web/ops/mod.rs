@@ -1104,6 +1104,26 @@ struct ProcessDetail {
     ports: Vec<u16>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GpuDetail {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    utilization: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temp_c: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mem_used_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mem_total_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freq_mhz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_freq_mhz: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostDetailResponse {
@@ -1119,6 +1139,8 @@ struct HostDetailResponse {
     cpu_topology: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cpu_temp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu: Option<GpuDetail>,
     load: String,
     #[serde(default)]
     disk_io_read_bps: u64,
@@ -1223,6 +1245,68 @@ echo '===CPUTEMP==='
     done
   fi
   [ -n "$found" ] && awk -v v="$found" 'BEGIN { if (v > 200) printf "%.1f\n", v/1000; else printf "%.1f\n", v }'
+) 2>/dev/null
+echo '===GPU==='
+(
+  NV=""
+  if command -v nvidia-smi >/dev/null 2>&1; then NV="nvidia-smi"
+  elif [ -x /usr/lib/wsl/lib/nvidia-smi ]; then NV="/usr/lib/wsl/lib/nvidia-smi"; fi
+  if [ -n "$NV" ]; then
+    $NV --query-gpu=name,driver_version,utilization.gpu,temperature.gpu,memory.used,memory.total,clocks.gr,clocks.max.gr --format=csv,noheader,nounits 2>/dev/null | head -n 1 | awk -F', *' '{
+      if ($1 != "") printf "NAME\t%s\n", $1
+      if ($2 != "") printf "DRIVER\tNVIDIA %s\n", $2
+      if ($3 ~ /^[0-9.]+$/) printf "UTIL\t%s\n", $3
+      if ($4 ~ /^[0-9.]+$/) printf "TEMP\t%s\n", $4
+      if ($5 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/) printf "MEM\t%s\t%s\n", $5, $6
+      if ($7 ~ /^[0-9]+$/) printf "FREQ\t%s\t%s\n", $7, ($8 ~ /^[0-9]+$/ ? $8 : 0)
+    }'
+  else
+    for c in /sys/class/drm/card[0-9]*; do
+      [ -d "$c/device" ] || continue
+      drv=$(basename "$(readlink -f "$c/device/driver")" 2>/dev/null)
+      [ -z "$drv" ] || [ "$drv" = "vgem" ] || [ "$drv" = "simpledrm" ] && continue
+      slot=$(basename "$(readlink -f "$c/device")" 2>/dev/null)
+      gname=""
+      if [ -n "$slot" ] && command -v lspci >/dev/null 2>&1; then
+        gname=$(lspci -s "$slot" 2>/dev/null | sed 's/^[^:]*: //')
+      fi
+      if [ -z "$gname" ]; then
+        vend=$(cat "$c/device/vendor" 2>/dev/null)
+        devid=$(cat "$c/device/device" 2>/dev/null)
+        gname="GPU ($drv $vend:$devid)"
+      fi
+      printf 'NAME\t%s\n' "$gname"
+      printf 'DRIVER\t%s\n' "$drv"
+      if [ -r "$c/device/gpu_busy_percent" ]; then
+        u=$(cat "$c/device/gpu_busy_percent" 2>/dev/null)
+        [ -n "$u" ] && printf 'UTIL\t%s\n' "$u"
+      fi
+      if [ -r "$c/device/mem_info_vram_used" ] && [ -r "$c/device/mem_info_vram_total" ]; then
+        mu=$(cat "$c/device/mem_info_vram_used" 2>/dev/null)
+        mt=$(cat "$c/device/mem_info_vram_total" 2>/dev/null)
+        awk -v u="$mu" -v t="$mt" 'BEGIN{if(t+0>0) printf "MEM\t%.0f\t%.0f\n", u/1048576, t/1048576}'
+      fi
+      af="" ; mf=""
+      if [ -r "$c/device/tile0/gt0/freq0/act_freq" ]; then
+        af=$(cat "$c/device/tile0/gt0/freq0/act_freq" 2>/dev/null)
+        mf=$(cat "$c/device/tile0/gt0/freq0/max_freq" 2>/dev/null)
+      elif [ -r "$c/gt_act_freq_mhz" ]; then
+        af=$(cat "$c/gt_act_freq_mhz" 2>/dev/null)
+        mf=$(cat "$c/gt_max_freq_mhz" 2>/dev/null)
+      elif [ -r "$c/gt/gt0/rps_act_freq_mhz" ]; then
+        af=$(cat "$c/gt/gt0/rps_act_freq_mhz" 2>/dev/null)
+        mf=$(cat "$c/gt/gt0/rps_max_freq_mhz" 2>/dev/null)
+      fi
+      [ -n "$af" ] && printf 'FREQ\t%s\t%s\n' "$af" "${mf:-0}"
+      for hm in "$c/device/hwmon"/hwmon*/temp1_input; do
+        [ -r "$hm" ] || continue
+        tv=$(cat "$hm" 2>/dev/null)
+        awk -v v="$tv" 'BEGIN{if(v+0>0 && v+0<150000) printf "TEMP\t%.1f\n", (v>200?v/1000:v)}'
+        break
+      done
+      break
+    done
+  fi
 ) 2>/dev/null
 echo '===UP==='; awk '{print int($1)}' /proc/uptime 2>/dev/null
 echo '===LOAD==='; awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null
@@ -3375,19 +3459,26 @@ for c in docker podman nerdctl; do
       printf '%s\n' "$CRT"
       echo '===PS==='
       [ -n "$out" ] && printf '%s\n' "$out"
-      Q=$("$c" ps -q 2>/dev/null)
+      Q=$(printf '%s\n' "$out" | awk -F '\t' 'tolower($4)=="running"{print $1}')
       if [ -n "$Q" ]; then
-        echo '===STATS==='
-        "$c" stats --no-stream --format '{{.ID}}{{"\t"}}{{.CPUPerc}}{{"\t"}}{{.MemUsage}}{{"\t"}}{{.MemPerc}}{{"\t"}}{{.NetIO}}{{"\t"}}{{.BlockIO}}{{"\t"}}{{.PIDs}}' 2>/dev/null
+        STF=$(mktemp 2>/dev/null || printf '/tmp/sshweb-cstats-%s' "$$")
+        if command -v timeout >/dev/null 2>&1; then
+          timeout 4 "$c" stats --no-stream --format '{{.ID}}{{"\t"}}{{.CPUPerc}}{{"\t"}}{{.MemUsage}}{{"\t"}}{{.MemPerc}}{{"\t"}}{{.NetIO}}{{"\t"}}{{.BlockIO}}{{"\t"}}{{.PIDs}}' 2>/dev/null >"$STF" &
+        else
+          "$c" stats --no-stream --format '{{.ID}}{{"\t"}}{{.CPUPerc}}{{"\t"}}{{.MemUsage}}{{"\t"}}{{.MemPerc}}{{"\t"}}{{.NetIO}}{{"\t"}}{{.BlockIO}}{{"\t"}}{{.PIDs}}' 2>/dev/null >"$STF" &
+        fi
+        STPID=$!
         echo '===INSPECT==='
-        "$c" inspect --format '{{.Id}}{{"\t"}}{{.State.Pid}}{{"\t"}}{{.HostConfig.NetworkMode}}{{"\t"}}{{if .NetworkSettings.IPAddress}}{{.NetworkSettings.IPAddress}}{{else}}{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}} {{end}}{{end}}{{end}}' $Q 2>/dev/null | while IFS="$(printf '\t')" read -r cid cpid netm cip; do
-          cip=$(printf '%s' "$cip" | awk '{print $1}')
+        "$c" inspect --format '{{.Id}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{if .NetworkSettings.IPAddress}}{{.NetworkSettings.IPAddress}}{{else}}{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}} {{end}}{{end}}{{end}}|{{range $k, $_ := .Config.ExposedPorts}}{{$k}},{{end}}' $Q 2>/dev/null | while IFS='|' read -r cid cpid netm cip exposed; do
+          cip="${cip%% *}"
           lports=""
           if [ "$netm" != "host" ] && [ -n "$cpid" ] && [ "$cpid" -gt 0 ] 2>/dev/null; then
             lports=$(awk 'FNR>1 && $4=="0A"{split($2,a,":"); print a[2]}' "/proc/$cpid/net/tcp" "/proc/$cpid/net/tcp6" 2>/dev/null | sort -u | tr '\n' ',')
           fi
-          printf '%s\t%s\t%s\t%s\t%s\n' "$cid" "$cpid" "$netm" "$cip" "$lports"
+          printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cid" "$cpid" "$netm" "$cip" "$lports" "$exposed"
         done
+        echo '===HOST_PORTS==='
+        awk 'FNR>1 && $4=="0A"{split($2,a,":"); print a[2]}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u
         echo '===HOST_LISTEN==='
         SS=$(command -v ss 2>/dev/null || true)
         if [ -n "$SS" ]; then
@@ -3395,18 +3486,33 @@ for c in docker podman nerdctl; do
           if [ "$(id -u 2>/dev/null)" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n "$SS" -V >/dev/null 2>&1; then
             SSCMD="sudo -n $SS"
           fi
-          $SSCMD -tlnpH 2>/dev/null | while IFS= read -r ln; do
-            case "$ln" in *pid=*) ;; *) continue;; esac
-            addr=$(printf '%s\n' "$ln" | awk '{print $4}')
-            port="${addr##*:}"
-            case "$port" in ''|*[!0-9]*) continue;; esac
-            pids=$(printf '%s\n' "$ln" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
-            for p in $pids; do
-              cg=$(tr '\n' ' ' < "/proc/$p/cgroup" 2>/dev/null || true)
-              printf '%s\t%s\t%s\n' "$p" "$port" "$cg"
-            done
-          done
+          $SSCMD -tlnpH 2>/dev/null | awk '
+$0 ~ /pid=/ {
+  addr = $4; sub(/.*:/, "", addr)
+  if (addr !~ /^[0-9]+$/) next
+  s = $0
+  while (match(s, /pid=[0-9]+/)) {
+    p = substr(s, RSTART + 4, RLENGTH - 4)
+    s = substr(s, RSTART + RLENGTH)
+    key = p ":" addr
+    if (!(key in seen)) {
+      seen[key] = 1
+      if (!(p in cg_cache)) {
+        cg = ""
+        f = "/proc/" p "/cgroup"
+        while ((getline line < f) > 0) cg = (cg == "" ? line : cg " " line)
+        close(f)
+        cg_cache[p] = cg
+      }
+      printf "%s\t%s\t%s\n", p, addr, cg_cache[p]
+    }
+  }
+}'
         fi
+        wait "$STPID" 2>/dev/null
+        echo '===STATS==='
+        cat "$STF" 2>/dev/null
+        rm -f "$STF"
       fi
       break
     elif [ -z "$ERR" ]; then
@@ -3446,7 +3552,7 @@ pub(crate) async fn get_host_containers(
     };
     let key = format!("host-containers:{scope}");
     match cache::ops_cache()
-        .get_or_fetch(&key, Duration::from_secs(2), || async {
+        .get_or_fetch(&key, Duration::from_secs(4), || async {
             #[cfg(target_os = "linux")]
             if scope == "local" && !local_has_container_runtime() {
                 let local_name = {
@@ -3607,13 +3713,15 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
     let mut containers: Vec<ContainerDetail> = Vec::new();
     let mut stats_map: std::collections::HashMap<String, (f64, String, f64, String, String, u64)> =
         std::collections::HashMap::new();
-    // short_id -> (full_id, pid, net_mode, ip, proc_net_ports)
+    // short_id -> (full_id, pid, net_mode, ip, proc_net_ports, exposed_ports)
     let mut inspect_map: std::collections::HashMap<
         String,
-        (String, u32, String, String, Vec<u16>),
+        (String, u32, String, String, Vec<u16>, Vec<u16>),
     > = std::collections::HashMap::new();
     // (pid, port, cgroup_text) from host-level `ss -tlnpH`
     let mut host_listeners: Vec<(u32, u16, String)> = Vec::new();
+    // World-readable host listening TCP ports from `/proc/net/tcp{,6}`
+    let mut host_open_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
 
     for raw_line in raw.lines() {
         let line = raw_line.trim_end_matches(['\r', '\n']);
@@ -3707,7 +3815,35 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
                     }
                     ports.sort_unstable();
                     ports.dedup();
-                    inspect_map.insert(short_id, (full_id, pid, net_mode, ip, ports));
+                    let mut exposed_ports = Vec::new();
+                    if let Some(exp_csv) = cols.get(5) {
+                        for tok in exp_csv.split(',') {
+                            let t = tok.trim();
+                            if t.is_empty() {
+                                continue;
+                            }
+                            let (port_str, proto) = t.split_once('/').unwrap_or((t, "tcp"));
+                            if !proto.eq_ignore_ascii_case("tcp") {
+                                continue;
+                            }
+                            if let Ok(p) = port_str.trim().parse::<u16>() {
+                                if p > 0 {
+                                    exposed_ports.push(p);
+                                }
+                            }
+                        }
+                    }
+                    exposed_ports.sort_unstable();
+                    exposed_ports.dedup();
+                    inspect_map
+                        .insert(short_id, (full_id, pid, net_mode, ip, ports, exposed_ports));
+                }
+            }
+            "HOST_PORTS" => {
+                if let Ok(p) = u16::from_str_radix(trimmed, 16) {
+                    if p > 0 {
+                        host_open_ports.insert(p);
+                    }
                 }
             }
             "HOST_LISTEN" => {
@@ -3735,7 +3871,9 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
             ctr.pids = *pids;
         }
         if !has_published_host_port(&ctr.ports) {
-            if let Some((full_id, cpid, net_mode, ip, proc_ports)) = inspect_map.get(&ctr.id) {
+            if let Some((full_id, cpid, net_mode, ip, proc_ports, exposed_ports)) =
+                inspect_map.get(&ctr.id)
+            {
                 if net_mode == "host" {
                     let mut matched = Vec::new();
                     for (lpid, lport, cg) in &host_listeners {
@@ -3748,9 +3886,30 @@ fn parse_host_containers(target: String, name: String, raw: &str) -> HostContain
                     }
                     matched.sort_unstable();
                     matched.dedup();
+                    if matched.is_empty() && !exposed_ports.is_empty() {
+                        let active: Vec<u16> = if host_open_ports.is_empty() {
+                            exposed_ports.clone()
+                        } else {
+                            let hit: Vec<u16> = exposed_ports
+                                .iter()
+                                .copied()
+                                .filter(|p| host_open_ports.contains(p))
+                                .collect();
+                            if hit.is_empty() {
+                                exposed_ports.clone()
+                            } else {
+                                hit
+                            }
+                        };
+                        matched = active;
+                    }
                     ctr.listen_ports = matched;
-                } else if !proc_ports.is_empty() {
-                    ctr.listen_ports = proc_ports.clone();
+                } else {
+                    if !proc_ports.is_empty() {
+                        ctr.listen_ports = proc_ports.clone();
+                    } else if !exposed_ports.is_empty() {
+                        ctr.listen_ports = exposed_ports.clone();
+                    }
                     if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
                         ctr.proxy_host = Some(ip.clone());
                     }
@@ -3839,6 +3998,7 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
     let mut cpu_phys_cores: u32 = 0;
     let mut cpu_topology = String::new();
     let mut cpu_temp: Option<f64> = None;
+    let mut gpu: Option<GpuDetail> = None;
     let mut uptime_secs: Option<u64> = None;
     let mut load = String::new();
     let mut disk_io_read_bps = 0u64;
@@ -3898,6 +4058,56 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
                 if let Ok(v) = raw_t.parse::<f64>() {
                     if (0.0..150.0).contains(&v) {
                         cpu_temp = Some((v * 10.0).round() / 10.0);
+                    }
+                }
+            }
+            "GPU" => {
+                let cols: Vec<&str> = trimmed.split('\t').collect();
+                if cols.len() >= 2 {
+                    let g = gpu.get_or_insert_with(GpuDetail::default);
+                    match cols[0] {
+                        "NAME" => g.name = cols[1].trim().to_string(),
+                        "DRIVER" => {
+                            let d = cols[1].trim();
+                            if !d.is_empty() {
+                                g.driver = Some(d.to_string());
+                            }
+                        }
+                        "UTIL" => {
+                            if let Ok(v) = cols[1].trim().parse::<f64>() {
+                                g.utilization = Some(v.clamp(0.0, 100.0));
+                            }
+                        }
+                        "TEMP" => {
+                            if let Ok(v) = cols[1].trim().parse::<f64>() {
+                                if (0.0..150.0).contains(&v) {
+                                    g.temp_c = Some((v * 10.0).round() / 10.0);
+                                }
+                            }
+                        }
+                        "MEM" if cols.len() >= 3 => {
+                            if let (Ok(u), Ok(t)) =
+                                (cols[1].trim().parse::<u64>(), cols[2].trim().parse::<u64>())
+                            {
+                                if t > 0 {
+                                    g.mem_used_mb = Some(u);
+                                    g.mem_total_mb = Some(t);
+                                }
+                            }
+                        }
+                        "FREQ" if cols.len() >= 2 => {
+                            if let Ok(a) = cols[1].trim().parse::<u32>() {
+                                if a > 0 {
+                                    g.freq_mhz = Some(a);
+                                }
+                            }
+                            if let Some(Ok(m)) = cols.get(2).map(|s| s.trim().parse::<u32>()) {
+                                if m > 0 {
+                                    g.max_freq_mhz = Some(m);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -4096,6 +4306,7 @@ fn parse_host_detail(target: String, name: String, raw: &str) -> HostDetailRespo
         },
         cpu_topology,
         cpu_temp,
+        gpu: gpu.filter(|g| !g.name.is_empty()),
         load,
         disk_io_read_bps,
         disk_io_write_bps,
@@ -4606,6 +4817,39 @@ cccc55556666dddddddd\t6543\tbridge\t172.17.0.6\t0050,
         let pub_c = res.containers.iter().find(|c| c.name == "pub-web").unwrap();
         assert!(pub_c.listen_ports.is_empty());
         assert_eq!(pub_c.proxy_host, None);
+
+        // Non-root fallback: `ss -tlnpH` has no PIDs and `/proc/<pid>/net/tcp`
+        // is unreadable, so host-mode falls back to ExposedPorts ∩ HOST_PORTS
+        // and bridge-mode falls back to ExposedPorts.
+        let fallback_sample = "\
+===RUNTIME===
+docker
+===PS===
+dddd11112222\thost-nonroot\tapp:latest\trunning\tUp 5m\t
+eeee33334444\tbridge-nonroot\tweb:latest\trunning\tUp 5m\t
+===INSPECT===
+dddd11112222ffffffff\t4321\thost\t\t\t8080/tcp,9090/tcp,53/udp,
+eeee33334444eeeeeeee\t5432\tbridge\t172.18.0.9\t\t3000/tcp,
+===HOST_PORTS===
+1F90
+0016
+===HOST_LISTEN===
+";
+        let fb = parse_host_containers("local".into(), "local".into(), fallback_sample);
+        let hnr = fb
+            .containers
+            .iter()
+            .find(|c| c.name == "host-nonroot")
+            .unwrap();
+        assert_eq!(hnr.listen_ports, vec![8080]);
+        assert_eq!(hnr.proxy_host, None);
+        let bnr = fb
+            .containers
+            .iter()
+            .find(|c| c.name == "bridge-nonroot")
+            .unwrap();
+        assert_eq!(bnr.listen_ports, vec![3000]);
+        assert_eq!(bnr.proxy_host.as_deref(), Some("172.18.0.9"));
 
         #[cfg(unix)]
         for (label, script) in [

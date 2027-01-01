@@ -318,17 +318,6 @@ async fn start(args: Args, launch: LaunchContext) -> Result<StartOutcome> {
 
     let server = Server::new(options)?;
 
-    // First-boot: print the one-time setup key so the operator can log in and
-    // set the access password. It goes to stdout (the log file under `-d`),
-    // never over the network.
-    if let Some(key) = server.setup_key() {
-        println!("====================================================");
-        println!("首次启动:请在浏览器打开本服务,使用下面的安装密钥登录,");
-        println!("登录后将强制设置访问密码。此密钥仅打印一次,请妥善保存。");
-        println!("安装密钥: {key}");
-        println!("====================================================");
-    }
-
     let serve_task = server.bind(&addr);
     tokio::pin!(serve_task);
 

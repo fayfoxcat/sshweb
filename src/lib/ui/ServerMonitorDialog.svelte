@@ -167,6 +167,13 @@
     }
   }
 
+  let gpuInfo = $derived(detail?.gpu ?? null);
+  let gpuPct = $derived(
+    stats?.gpu !== undefined && stats?.gpu !== null
+      ? stats.gpu
+      : (gpuInfo?.utilization ?? null),
+  );
+
   function toContainerTarget(c: ContainerDetail): WsContainerTarget | null {
     const runtime = containersData?.runtime;
     if (!runtime) return null;
@@ -275,6 +282,7 @@
     ports: number[];
     host?: string | null;
   } | null>(null);
+  let customPortInput = $state("");
 
   // ---- Disk SMART detail modal -------------------------------------------
   let diskDetailTarget = $state<DiskDetail | null>(null);
@@ -394,6 +402,12 @@
 
   function handleVisitContainer(c: ContainerDetail) {
     const { ports, host } = containerVisitTarget(c);
+    if (ports.length === 0) {
+      customPortInput = "";
+      portPicker = { name: c.name || c.id, ports: [], host };
+      return;
+    }
+    customPortInput = "";
     handleVisitPorts(c.name || c.id, ports, host);
   }
 
@@ -1144,29 +1158,75 @@
                 <div
                   class="rounded-md border border-zinc-800 bg-zinc-950/70 p-3"
                 >
-                  <div class="flex items-center justify-between">
+                  <div class="flex items-center justify-between gap-2">
                     <span class="font-medium text-zinc-300">GPU</span>
-                    <span class="font-mono text-zinc-100">
-                      {stats?.gpu !== undefined && stats?.gpu !== null
-                        ? `${stats.gpu.toFixed(1)}%`
-                        : "-"}
-                    </span>
+                    <div
+                      class="flex items-center gap-1.5 font-mono tabular-nums"
+                    >
+                      {#if gpuInfo?.tempC !== undefined}
+                        <span class="text-[11px] text-amber-400/90"
+                          >{gpuInfo.tempC.toFixed(1)}°C</span
+                        >
+                      {/if}
+                      <span class="text-zinc-100">
+                        {gpuPct !== null ? `${gpuPct.toFixed(1)}%` : "-"}
+                      </span>
+                    </div>
                   </div>
                   <div
                     class="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800"
                   >
                     <div
                       class="h-full transition-all duration-300 {barColor(
-                        stats?.gpu ?? 0,
+                        gpuPct ?? 0,
                       )}"
-                      style:width={`${Math.min(100, Math.max(0, stats?.gpu ?? 0))}%`}
+                      style:width={`${Math.min(100, Math.max(0, gpuPct ?? 0))}%`}
                     ></div>
                   </div>
-                  <p class="mt-2 truncate text-[11px] text-zinc-500">
-                    {stats?.gpu !== undefined && stats?.gpu !== null
-                      ? "dGPU / DRM"
-                      : "未检测到 GPU"}
-                  </p>
+                  {#if gpuInfo}
+                    <p
+                      class="mt-2 truncate text-[11px] font-medium text-zinc-300"
+                      title={gpuInfo.name}
+                    >
+                      {gpuInfo.name}
+                    </p>
+                    <p
+                      class="mt-0.5 truncate font-mono text-[10px] tabular-nums text-zinc-500"
+                      title={[
+                        gpuInfo.memTotalMb
+                          ? `显存 ${gpuInfo.memUsedMb ?? 0} / ${gpuInfo.memTotalMb} MB`
+                          : "",
+                        gpuInfo.freqMhz
+                          ? `频率 ${gpuInfo.freqMhz}${gpuInfo.maxFreqMhz ? ` / ${gpuInfo.maxFreqMhz}` : ""} MHz`
+                          : "",
+                        gpuInfo.driver ? `驱动 ${gpuInfo.driver}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    >
+                      {#if gpuInfo.memTotalMb}
+                        显存 {gpuInfo.memUsedMb !== undefined
+                          ? `${formatSize(gpuInfo.memUsedMb * 1048576)} / `
+                          : ""}{formatSize(gpuInfo.memTotalMb * 1048576)}
+                      {/if}
+                      {#if gpuInfo.freqMhz}
+                        {gpuInfo.memTotalMb
+                          ? " · "
+                          : ""}{gpuInfo.freqMhz}{gpuInfo.maxFreqMhz
+                          ? `/${gpuInfo.maxFreqMhz}`
+                          : ""} MHz
+                      {/if}
+                      {#if gpuInfo.driver}
+                        {gpuInfo.memTotalMb || gpuInfo.freqMhz
+                          ? " · "
+                          : ""}{gpuInfo.driver}
+                      {/if}
+                    </p>
+                  {:else}
+                    <p class="mt-2 truncate text-[11px] text-zinc-500">
+                      {gpuPct !== null ? "dGPU / DRM" : "未检测到 GPU"}
+                    </p>
+                  {/if}
                 </div>
 
                 <!-- Memory -->
@@ -1826,7 +1886,6 @@
                           {@const badge = containerStateBadge(c.state)}
                           {@const isRunning = c.state === "running"}
                           {@const busy = !!busyContainerIds[c.id]}
-                          {@const visitInfo = containerVisitTarget(c)}
                           {@const portsText = containerPortsDisplay(c)}
                           <tr
                             class="hover:bg-zinc-800/40"
@@ -2062,15 +2121,11 @@
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={!isRunning ||
-                                    busy ||
-                                    visitInfo.ports.length === 0}
+                                  disabled={!isRunning || busy}
                                   class="icon-btn !h-6 !w-6 text-indigo-400 hover:!bg-indigo-950/60 hover:text-indigo-300 disabled:opacity-30"
                                   title={!isRunning
                                     ? t($lang, "monitor.ctrNeedRunning")
-                                    : visitInfo.ports.length === 0
-                                      ? t($lang, "monitor.ctrNoPorts")
-                                      : t($lang, "monitor.ctrVisit")}
+                                    : t($lang, "monitor.ctrVisit")}
                                   onclick={() => handleVisitContainer(c)}
                                 >
                                   <ExternalLinkIcon size="12" />
@@ -2632,24 +2687,59 @@
         </button>
       </div>
       <p class="mb-3 truncate font-mono text-[11px] text-zinc-400">
-        {portPicker.name}
+        {portPicker.name}{portPicker.host
+          ? ` (${portPicker.host})`
+          : " (127.0.0.1)"}
       </p>
-      <div class="flex flex-wrap gap-2">
-        {#each portPicker.ports as port}
-          <button
-            type="button"
-            class="btn-secondary-sm font-mono"
-            onclick={() => {
-              const name = portPicker?.name ?? "";
-              const host = portPicker?.host ?? null;
-              portPicker = null;
-              void openProxyPort(name, port, host);
-            }}
-          >
-            :{port}
-          </button>
-        {/each}
-      </div>
+      {#if portPicker.ports.length > 0}
+        <div class="mb-3 flex flex-wrap gap-2">
+          {#each portPicker.ports as port}
+            <button
+              type="button"
+              class="btn-secondary-sm font-mono"
+              onclick={() => {
+                const name = portPicker?.name ?? "";
+                const host = portPicker?.host ?? null;
+                portPicker = null;
+                void openProxyPort(name, port, host);
+              }}
+            >
+              :{port}
+            </button>
+          {/each}
+        </div>
+      {/if}
+      <form
+        class="flex items-center gap-2"
+        onsubmit={(e) => {
+          e.preventDefault();
+          const p = Number.parseInt(customPortInput.trim(), 10);
+          if (!Number.isInteger(p) || p < 1 || p > 65535) {
+            makeToast({
+              kind: "error",
+              message: t($lang, "monitor.ctrInvalidPort"),
+            });
+            return;
+          }
+          const name = portPicker?.name ?? "";
+          const host = portPicker?.host ?? null;
+          portPicker = null;
+          customPortInput = "";
+          void openProxyPort(name, p, host);
+        }}
+      >
+        <input
+          type="number"
+          min="1"
+          max="65535"
+          placeholder={t($lang, "monitor.ctrCustomPortPlaceholder")}
+          class="input-base !h-7 flex-1 font-mono text-xs"
+          bind:value={customPortInput}
+        />
+        <button type="submit" class="btn-primary-sm !h-7 shrink-0">
+          {t($lang, "monitor.ctrVisit")}
+        </button>
+      </form>
     </div>
   {/if}
 </Dialog>

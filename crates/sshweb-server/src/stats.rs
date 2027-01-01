@@ -398,26 +398,35 @@ fn gpu_usage_cached() -> Option<f64> {
 #[cfg(target_os = "linux")]
 fn gpu_usage_blocking(nvidia_missing: &AtomicBool) -> Option<f64> {
     if !nvidia_missing.load(Ordering::Relaxed) {
-        match std::process::Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-        {
-            Ok(out) => {
-                if out.status.success() {
-                    if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                        if let Ok(v) = first.trim().parse::<f64>() {
-                            return Some(v.clamp(0.0, 100.0));
+        let mut found_bin = false;
+        for bin in ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"] {
+            match std::process::Command::new(bin)
+                .args([
+                    "--query-gpu=utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()
+            {
+                Ok(out) => {
+                    found_bin = true;
+                    if out.status.success() {
+                        if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                            if let Ok(v) = first.trim().parse::<f64>() {
+                                return Some(v.clamp(0.0, 100.0));
+                            }
                         }
                     }
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    found_bin = true;
+                    break;
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                nvidia_missing.store(true, Ordering::Relaxed);
-            }
-            Err(_) => {}
+        }
+        if !found_bin {
+            nvidia_missing.store(true, Ordering::Relaxed);
         }
     }
     let drm = std::fs::read_dir("/sys/class/drm").ok()?;
@@ -448,7 +457,99 @@ fn gpu_usage_blocking(nvidia_missing: &AtomicBool) -> Option<f64> {
             fallback = Some(val);
         }
     }
-    fallback
+    if let Some(v) = fallback {
+        return Some(v);
+    }
+    // Intel iGPU fallback: `xe` (`device/tile0/gt0/gtidle/idle_residency_ms`)
+    // and `i915` (`gt/gt0/rc6_residency_ms` / `power/rc6_residency_ms`).
+    if let Some(v) = intel_igpu_busy_percent() {
+        return Some(v);
+    }
+    // WSL2 non-NVIDIA GPU fallback (AMD / Intel on Windows host via `/dev/dxg`):
+    // query Windows host GPU 3D engine utilization via `powershell.exe` on this
+    // background thread (never blocks `/api/stats`).
+    wsl_host_gpu_busy_percent()
+}
+
+#[cfg(target_os = "linux")]
+fn wsl_host_gpu_busy_percent() -> Option<f64> {
+    if !std::path::Path::new("/dev/dxg").exists() {
+        return None;
+    }
+    let ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+    if !std::path::Path::new(ps).is_file() {
+        return None;
+    }
+    let out = std::process::Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference='SilentlyContinue';$cs=(Get-Counter '\\GPU \
+             Engine(*engtype_3D)\\Utilization \
+             Percentage').CounterSamples;if($cs){$s=($cs|Measure-Object CookedValue \
+             -Sum).Sum;[math]::Round([math]::Min(100,[math]::Max(0,[double]$s)),1)}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().parse::<f64>().ok())
+        .map(|v| v.clamp(0.0, 100.0))
+}
+
+/// Compute Intel iGPU utilization from cumulative idle residency counters
+/// (`xe` `idle_residency_ms` or `i915` `rc6_residency_ms`) using the delta
+/// since the previous sample: `busy% = clamp(100 - Δidle / Δwall * 100)`.
+#[cfg(target_os = "linux")]
+fn intel_igpu_busy_percent() -> Option<f64> {
+    static PREV: OnceLock<Mutex<Option<(Instant, u64)>>> = OnceLock::new();
+    let cur_idle = read_intel_idle_residency_ms()?;
+    let now = Instant::now();
+    let lock = PREV.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock();
+    let busy = match *guard {
+        Some((prev_at, prev_idle)) => {
+            let dt_ms = now.duration_since(prev_at).as_secs_f64() * 1000.0;
+            if dt_ms >= 50.0 {
+                let d_idle = cur_idle.saturating_sub(prev_idle) as f64;
+                (100.0 - (d_idle / dt_ms) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
+    };
+    *guard = Some((now, cur_idle));
+    Some((busy * 10.0).round() / 10.0)
+}
+
+#[cfg(target_os = "linux")]
+fn read_intel_idle_residency_ms() -> Option<u64> {
+    let drm = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in drm.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if !s.starts_with("card") || s.contains('-') {
+            continue;
+        }
+        let card = entry.path();
+        for rel in [
+            "device/tile0/gt0/gtidle/idle_residency_ms",
+            "gt/gt0/rc6_residency_ms",
+            "power/rc6_residency_ms",
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(card.join(rel)) {
+                if let Ok(ms) = raw.trim().parse::<u64>() {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -688,6 +789,8 @@ printf 'TS %s\n' "$t1"
 [ "$t1" = "$t0" ] && sleep 1
 done
 else
+_gpu_prev_idle=""
+_gpu_prev_t=""
 while :; do
 awk '
 FILENAME ~ /\/stat$/ && /^cpu / { tot=0; idle=0; for (i=2;i<=NF;i++){ tot+=$i; if (i==5||i==6) idle+=$i } printf "CS %.0f %.0f\n", tot-idle, tot }
@@ -712,7 +815,39 @@ else
     if [ "$v" != "0x8086" ]; then awk '{printf "GP %.1f\n", $1; exit}' "$g"; found=1; break; fi
     [ -z "$fb" ] && fb="$g"
   done
-  [ -z "$found" ] && [ -n "$fb" ] && awk '{printf "GP %.1f\n", $1; exit}' "$fb"
+  if [ -z "$found" ] && [ -n "$fb" ]; then
+    awk '{printf "GP %.1f\n", $1; exit}' "$fb"
+    found=1
+  fi
+  if [ -z "$found" ]; then
+    _gf=""
+    for _cand in \
+      /sys/class/drm/card[0-9]*/device/tile0/gt0/gtidle/idle_residency_ms \
+      /sys/class/drm/card[0-9]*/gt/gt0/rc6_residency_ms \
+      /sys/class/drm/card[0-9]*/power/rc6_residency_ms; do
+      if [ -r "$_cand" ]; then _gf="$_cand"; break; fi
+    done
+    if [ -n "$_gf" ]; then
+      _gi=$(cat "$_gf" 2>/dev/null)
+      _gt=$(awk '{printf "%.0f", $1*1000}' /proc/uptime 2>/dev/null)
+      if [ -n "$_gi" ] && [ -n "$_gt" ]; then
+        if [ -n "$_gpu_prev_idle" ] && [ -n "$_gpu_prev_t" ]; then
+          awk -v a="$_gpu_prev_idle" -v b="$_gi" -v t0="$_gpu_prev_t" -v t1="$_gt" 'BEGIN{
+            dt=t1-t0; di=b-a;
+            if (dt <= 0) { printf "GP 0.0\n"; exit }
+            if (di < 0) di=0;
+            u=100.0 - (di * 100.0 / dt);
+            if (u < 0) u=0; if (u > 100) u=100;
+            printf "GP %.1f\n", u;
+          }'
+        else
+          printf "GP 0.0\n"
+        fi
+        _gpu_prev_idle="$_gi"
+        _gpu_prev_t="$_gt"
+      fi
+    fi
+  fi
 fi
 printf 'TS %s\n' "$(date +%s 2>/dev/null)"
 sleep 1

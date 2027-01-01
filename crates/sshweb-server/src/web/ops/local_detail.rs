@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 
 use super::{
-    ConnectionEntry, DiskDetail, HostConnections, HostDetailResponse, MemoryDetail, NetIfaceDetail,
-    ProcessDetail,
+    ConnectionEntry, DiskDetail, GpuDetail, HostConnections, HostDetailResponse, MemoryDetail,
+    NetIfaceDetail, ProcessDetail,
 };
 
 #[cfg(target_os = "linux")]
@@ -59,6 +59,7 @@ pub(super) fn collect_local_host_detail(target: String, name: String) -> HostDet
         .unwrap_or(1);
     let (cpu_phys_cores, cpu_topology) = read_cpu_topology();
     let cpu_temp = read_cpu_temp();
+    let gpu = read_local_gpu_detail_cached();
     let memory = read_memory_detail();
     let (disk_io_read_bps, disk_io_write_bps) = read_disk_io_bps(&target);
     let disks = read_disks();
@@ -75,6 +76,7 @@ pub(super) fn collect_local_host_detail(target: String, name: String) -> HostDet
         cpu_phys_cores,
         cpu_topology,
         cpu_temp,
+        gpu,
         load,
         disk_io_read_bps,
         disk_io_write_bps,
@@ -187,6 +189,235 @@ fn read_cpu_temp() -> Option<f64> {
             }
         }
     }
+    None
+}
+
+/// Non-blocking cached local GPU detail reader (refreshes every 10 seconds in
+/// a background thread so local `host-detail` stays <10 ms). Supports NVIDIA
+/// (`nvidia-smi` / WSL), Linux DRM (`amdgpu` / Intel `xe` / `i915`), and WSL2
+/// non-NVIDIA host GPUs via `/dev/dxg` + `powershell.exe`.
+#[cfg(target_os = "linux")]
+fn read_local_gpu_detail_cached() -> Option<GpuDetail> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct GpuDetailCache {
+        value: Mutex<Option<GpuDetail>>,
+        last_probe: Mutex<Option<Instant>>,
+        in_flight: AtomicBool,
+    }
+    static CACHE: OnceLock<GpuDetailCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| GpuDetailCache {
+        value: Mutex::new(None),
+        last_probe: Mutex::new(None),
+        in_flight: AtomicBool::new(false),
+    });
+    let stale = cache
+        .last_probe
+        .lock()
+        .map(|ts| ts.elapsed() >= Duration::from_secs(10))
+        .unwrap_or(true);
+    if stale
+        && cache
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let probe = move || {
+            let val = probe_local_gpu_detail_blocking();
+            *cache.value.lock() = val;
+            *cache.last_probe.lock() = Some(Instant::now());
+            cache.in_flight.store(false, Ordering::Release);
+        };
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn_blocking(probe);
+        } else {
+            std::thread::spawn(probe);
+        }
+    }
+    cache.value.lock().clone()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_local_gpu_detail_blocking() -> Option<GpuDetail> {
+    // 1. NVIDIA (`nvidia-smi` or WSL `/usr/lib/wsl/lib/nvidia-smi`)
+    for bin in ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"] {
+        if let Ok(out) = std::process::Command::new(bin)
+            .args([
+                "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,memory.used,\
+                 memory.total,clocks.gr,clocks.max.gr",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                    let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                    if !cols.is_empty() && !cols[0].is_empty() {
+                        return Some(GpuDetail {
+                            name: cols[0].to_string(),
+                            driver: cols
+                                .get(1)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!("NVIDIA {s}")),
+                            utilization: cols.get(2).and_then(|s| s.parse().ok()),
+                            temp_c: cols.get(3).and_then(|s| s.parse().ok()),
+                            mem_used_mb: cols.get(4).and_then(|s| s.parse().ok()),
+                            mem_total_mb: cols.get(5).and_then(|s| s.parse().ok()),
+                            freq_mhz: cols.get(6).and_then(|s| s.parse().ok()),
+                            max_freq_mhz: cols.get(7).and_then(|s| s.parse().ok()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Native Linux DRM (`amdgpu`, Intel `xe` / `i915`, etc.)
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if !s.starts_with("card") || s.contains('-') {
+                continue;
+            }
+            let card = entry.path();
+            let dev = card.join("device");
+            let drv = fs::read_link(dev.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            if drv.is_empty() || drv == "vgem" || drv == "simpledrm" {
+                continue;
+            }
+            let slot = fs::canonicalize(&dev)
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let name = if !slot.is_empty() {
+                std::process::Command::new("lspci")
+                    .args(["-s", &slot])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_once(": "))
+                            .map(|(_, rest)| rest.trim().to_string())
+                    })
+                    .unwrap_or_else(|| format!("GPU ({drv})"))
+            } else {
+                format!("GPU ({drv})")
+            };
+            let utilization = fs::read_to_string(dev.join("gpu_busy_percent"))
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok());
+            let mem_used_mb = fs::read_to_string(dev.join("mem_info_vram_used"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|b| b / 1_048_576);
+            let mem_total_mb = fs::read_to_string(dev.join("mem_info_vram_total"))
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|b| b / 1_048_576);
+            let (freq_mhz, max_freq_mhz) = [
+                (
+                    dev.join("tile0/gt0/freq0/act_freq"),
+                    dev.join("tile0/gt0/freq0/max_freq"),
+                ),
+                (card.join("gt_act_freq_mhz"), card.join("gt_max_freq_mhz")),
+                (
+                    card.join("gt/gt0/rps_act_freq_mhz"),
+                    card.join("gt/gt0/rps_max_freq_mhz"),
+                ),
+            ]
+            .into_iter()
+            .find_map(|(a, m)| {
+                let av = fs::read_to_string(a).ok()?.trim().parse::<u32>().ok()?;
+                let mv = fs::read_to_string(m)
+                    .ok()
+                    .and_then(|x| x.trim().parse::<u32>().ok());
+                Some((Some(av), mv))
+            })
+            .unwrap_or((None, None));
+            let temp_c = fs::read_dir(dev.join("hwmon")).ok().and_then(|mut rd| {
+                rd.find_map(|e| {
+                    let raw = fs::read_to_string(e.ok()?.path().join("temp1_input")).ok()?;
+                    let v = raw.trim().parse::<f64>().ok()?;
+                    if v > 0.0 && v < 150_000.0 {
+                        Some(((if v > 200.0 { v / 1000.0 } else { v }) * 10.0).round() / 10.0)
+                    } else {
+                        None
+                    }
+                })
+            });
+            return Some(GpuDetail {
+                name,
+                driver: Some(drv),
+                utilization,
+                temp_c,
+                mem_used_mb,
+                mem_total_mb,
+                freq_mhz,
+                max_freq_mhz,
+            });
+        }
+    }
+
+    // 3. WSL2 non-NVIDIA host GPU via `/dev/dxg` + Windows PowerShell
+    if std::path::Path::new("/dev/dxg").exists() {
+        let ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+        if std::path::Path::new(ps).is_file() {
+            let script = r#"$ErrorActionPreference='SilentlyContinue'
+$g=Get-CimInstance Win32_VideoController|Where-Object{$_.Name -and $_.Name -notmatch 'Virtual|Remote|Basic|Oray|GameViewer|Parsec|Citrix|VMware'}|Sort-Object AdapterRAM -Descending|Select-Object -First 1
+if($g){
+  $tot=[int64]([math]::Round([double]$g.AdapterRAM/1048576))
+  $mu=0
+  $mc=(Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage').CounterSamples
+  if($mc){$mu=[int64]([math]::Round((($mc|Measure-Object CookedValue -Sum).Sum)/1048576))}
+  $u=''
+  $ec=(Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage').CounterSamples
+  if($ec){$u=[math]::Round([math]::Min(100,[math]::Max(0,[double](($ec|Measure-Object CookedValue -Sum).Sum))),1)}
+  "$($g.Name)`t$($g.DriverVersion)`t$u`t$mu`t$tot"
+}"#;
+            if let Ok(out) = std::process::Command::new(ps)
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .output()
+            {
+                if out.status.success() {
+                    if let Some(line) = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .find(|l| l.contains('\t'))
+                    {
+                        let cols: Vec<&str> = line.split('\t').collect();
+                        if !cols.is_empty() && !cols[0].trim().is_empty() {
+                            return Some(GpuDetail {
+                                name: cols[0].trim().to_string(),
+                                driver: cols
+                                    .get(1)
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!("WDDM {s}")),
+                                utilization: cols.get(2).and_then(|s| s.trim().parse().ok()),
+                                temp_c: None,
+                                mem_used_mb: cols
+                                    .get(3)
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                                    .filter(|&v| v > 0),
+                                mem_total_mb: cols
+                                    .get(4)
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                                    .filter(|&v| v > 0),
+                                freq_mhz: None,
+                                max_freq_mhz: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     None
 }
 

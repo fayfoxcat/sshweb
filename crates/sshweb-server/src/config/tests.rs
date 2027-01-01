@@ -196,9 +196,9 @@ fn change_password_reencrypts_and_keeps_current_session() {
 }
 
 #[test]
-fn setup_key_login_forces_password_change() {
+fn initial_password_setup_creates_session_and_rejects_second_setup() {
     let dir = std::env::temp_dir().join(format!(
-        "sshweb-setupkey-test-{}",
+        "sshweb-initial-setup-test-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -207,28 +207,31 @@ fn setup_key_login_forces_password_change() {
     let path = dir.join("config.enc");
     let store = ConfigStore::new(path.clone()).unwrap();
 
-    // Not set up: the setup key is the only credential.
-    let key = store.setup_key().expect("setup key on fresh store");
-    assert!(!key.is_empty());
-    assert!(store.is_setup() == false);
-    // Wrong key is rejected.
-    assert!(store.login("wrong-key").is_err());
-    // Correct key logs in and the session is forced to change the password.
-    let token = store.login(&key).unwrap();
-    assert!(store.is_pending_change(&token));
-    let cookie = format!("{COOKIE_NAME}={token}");
-    // A pending session cannot change the password as a normal session
-    // (old password is ignored) but CAN set the first password.
-    store
-        .change_password(Some(&cookie), "", "newpass123", "newpass123")
+    // Fresh store: not set up yet, login is rejected until password is set.
+    assert!(!store.is_setup());
+    assert!(store.login("anything").is_err());
+
+    // First-boot direct password setup creates an authenticated session.
+    let token = store
+        .setup_initial_password(
+            "newpass123",
+            "newpass123",
+            "127.0.0.1".into(),
+            "test-agent".into(),
+        )
         .unwrap();
-    // After the forced change the config is set up and the session is normal.
     assert!(store.is_setup());
-    assert!(!store.is_pending_change(&token));
-    // The setup key is consumed; the new password now authenticates.
-    assert!(store.login(&key).is_err());
+    let cookie = format!("{COOKIE_NAME}={token}");
+    assert!(store.is_authenticated(Some(&cookie)));
+
+    // Second initial setup is rejected.
+    assert!(store
+        .setup_initial_password("other1234", "other1234", String::new(), String::new())
+        .is_err());
+
+    // Subsequent login with the configured password succeeds.
     let token2 = store.login("newpass123").unwrap();
-    assert!(!store.is_pending_change(&token2));
+    assert!(store.is_authenticated(Some(&format!("{COOKIE_NAME}={token2}"))));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -632,14 +635,9 @@ fn save_settings_keeps_a_servers_probed_system_info() {
 }
 
 #[test]
-fn public_settings_never_exposes_private_keys_and_logout_clears_pending() {
+fn public_settings_never_exposes_private_keys() {
     let scratch = Scratch::new("public-settings");
     let store = ConfigStore::new(scratch.path()).unwrap();
-    let setup_key = store.setup_key().unwrap();
-    let setup_token = store.login(&setup_key).unwrap();
-    assert!(store.is_pending_change(&setup_token));
-    store.logout(Some(&format!("{COOKIE_NAME}={setup_token}")));
-    assert!(!store.is_pending_change(&setup_token));
 
     let token = store.setup("123456", "123456").unwrap();
     let cookie = format!("{COOKIE_NAME}={token}");

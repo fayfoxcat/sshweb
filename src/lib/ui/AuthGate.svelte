@@ -40,7 +40,7 @@
     }
   });
 
-  /** Login (normal or setup-key) — password/key + optional 6-digit TOTP. */
+  /** Normal login — password + optional 6-digit TOTP. */
   async function submitLogin() {
     if (!password) {
       error = t($lang, "auth.empty");
@@ -70,10 +70,14 @@
     }
   }
 
-  /** Forced first-password change after a setup-key login. */
-  async function submitForceChange() {
+  /** First-boot initial password setup (no setup key required). */
+  async function submitInitialSetup() {
     if (!password) {
       error = t($lang, "auth.empty");
+      return;
+    }
+    if (password.length < 6) {
+      error = t($lang, "auth.minLength");
       return;
     }
     if (password !== confirmation) {
@@ -95,7 +99,7 @@
   }
 </script>
 
-{#if ready && $authStatus.authenticated && !$authStatus.pendingChange}
+{#if ready && $authStatus.authenticated}
   {@render children?.()}
 {:else}
   <main
@@ -108,21 +112,29 @@
         <p class="text-center text-sm text-zinc-400">
           {t($lang, "auth.loading")}
         </p>
-      {:else if $authStatus.authenticated && $authStatus.pendingChange}
-        <!-- Forced first-password change after a setup-key login -->
+      {:else if !$authStatus.setup}
+        <!-- First boot: directly set the page access password -->
         <div class="mb-6 text-center">
-          <h1 class="text-xl font-medium">{t($lang, "auth.forceTitle")}</h1>
+          <h1 class="text-xl font-medium">{t($lang, "auth.setupTitle")}</h1>
           <p class="mt-2 text-sm text-zinc-400">
-            {t($lang, "auth.forceHint")}
+            {t($lang, "auth.setupHint")}
           </p>
         </div>
         <form
           class="flex flex-col gap-4"
           onsubmit={(event) => {
             event.preventDefault();
-            submitForceChange();
+            submitInitialSetup();
           }}
         >
+          <input
+            class="hidden"
+            type="text"
+            name="username"
+            autocomplete="username"
+            tabindex="-1"
+            aria-hidden="true"
+          />
           <label class="field">
             <span>{t($lang, "auth.password")}</span>
             <input
@@ -150,21 +162,17 @@
             </p>
           {/if}
           <button class="btn-primary" type="submit" disabled={busy}>
-            {busy ? t($lang, "auth.processing") : t($lang, "auth.forceBtn")}
+            {busy ? t($lang, "auth.processing") : t($lang, "auth.setupBtn")}
           </button>
         </form>
       {:else}
-        <!-- Login: setup key on a fresh install, access password otherwise -->
+        <!-- Normal login with the configured access password -->
         <div class="mb-6 text-center">
           <h1 class="text-xl font-medium">
-            {$authStatus.setup
-              ? t($lang, "auth.loginTitle")
-              : t($lang, "auth.setupKeyTitle")}
+            {t($lang, "auth.loginTitle")}
           </h1>
           <p class="mt-2 text-sm text-zinc-400">
-            {$authStatus.setup
-              ? t($lang, "auth.loginHint")
-              : t($lang, "auth.setupKeyHint")}
+            {t($lang, "auth.loginHint")}
           </p>
         </div>
         <form
@@ -185,15 +193,11 @@
             aria-hidden="true"
           />
           <label class="field">
-            <span
-              >{$authStatus.setup
-                ? t($lang, "auth.password")
-                : t($lang, "auth.setupKey")}</span
-            >
+            <span>{t($lang, "auth.password")}</span>
             <input
               class="input-auth"
               type="password"
-              autocomplete={$authStatus.setup ? "current-password" : "off"}
+              autocomplete="current-password"
               bind:value={password}
             />
           </label>
@@ -219,11 +223,7 @@
             </p>
           {/if}
           <button class="btn-primary" type="submit" disabled={busy}>
-            {busy
-              ? t($lang, "auth.processing")
-              : $authStatus.setup
-                ? t($lang, "auth.login")
-                : t($lang, "auth.setupKeyBtn")}
+            {busy ? t($lang, "auth.processing") : t($lang, "auth.login")}
           </button>
         </form>
       {/if}

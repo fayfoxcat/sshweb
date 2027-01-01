@@ -197,15 +197,22 @@ async fn proxy_container_impl(
     };
 
     // Build minimal HTTP/1.1 request: strip only `sshweb_auth` from Cookie so
-    // the proxied container's own login cookies still work, ask for identity
-    // encoding so HTML/JS/CSS can be rewritten cleanly, and align Origin /
-    // Referer with the upstream Host so framework CSRF checks pass.
+    // the proxied container's own login cookies still work, advertise `gzip`
+    // (never `br`/`zstd`) because some pre-compressed upstreams reject
+    // `Accept-Encoding: identity` with "gzip is not supported by this browser"
+    // while our response path already decodes gzip via `flate2::GzDecoder`,
+    // and align Origin / Referer with the upstream Host so CSRF checks pass.
+    let client_accepts_gzip = req_headers
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false);
     let upstream_host_port = format_host_port(&target.host, target.port);
     let mut raw_req = Vec::with_capacity(256 + body_bytes.len());
     raw_req.extend_from_slice(
         format!(
             "{method} {upstream_path} HTTP/1.1\r\nHost: {upstream_host_port}\r\nAccept-Encoding: \
-             identity\r\nConnection: close\r\n",
+             gzip\r\nConnection: close\r\n",
         )
         .as_bytes(),
     );
@@ -315,12 +322,19 @@ async fn proxy_container_impl(
                 | "content-length"
                 | "content-security-policy"
                 | "x-frame-options"
+                | "cross-origin-opener-policy"
+                | "cross-origin-embedder-policy"
+                | "cross-origin-resource-policy"
+                | "strict-transport-security"
                 | "link"
         ) {
             continue;
         }
         if key == "set-cookie" {
-            kept_headers.push(("set-cookie".to_string(), rewrite_set_cookie(val, &prefix)));
+            kept_headers.push((
+                "set-cookie".to_string(),
+                rewrite_set_cookie(val, &prefix, state.config().secure_cookies()),
+            ));
             continue;
         }
         if key == "location" {
@@ -351,7 +365,7 @@ async fn proxy_container_impl(
     };
     let should_rewrite = is_html || is_js || is_css;
     if is_gzip {
-        if should_rewrite {
+        if should_rewrite || !client_accepts_gzip {
             use std::io::Read;
             let mut decoded = Vec::new();
             if flate2::read::GzDecoder::new(&body[..])
@@ -435,16 +449,29 @@ fn decode_chunked(input: &[u8]) -> Vec<u8> {
 
 /// Scope upstream `Set-Cookie` headers to the proxy prefix so container
 /// auth cookies never collide with `sshweb_auth` or other proxied services.
-fn rewrite_set_cookie(val: &str, prefix: &str) -> String {
-    let mut parts: Vec<String> = val
-        .split(';')
-        .map(|s| s.trim())
-        .filter(|s| {
-            let lower = s.to_ascii_lowercase();
-            !lower.starts_with("domain=") && !lower.starts_with("path=")
-        })
-        .map(str::to_string)
-        .collect();
+/// Over plain HTTP (`!secure`), also strip `Secure` and downgrade
+/// `SameSite=None` to `SameSite=Lax` so browsers do not silently drop the
+/// upstream's session cookie (which causes auth redirect/refresh loops).
+fn rewrite_set_cookie(val: &str, prefix: &str, secure: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in val.split(';') {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("domain=") || lower.starts_with("path=") {
+            continue;
+        }
+        if !secure && lower == "secure" {
+            continue;
+        }
+        if !secure && lower == "samesite=none" {
+            parts.push("SameSite=Lax".to_string());
+            continue;
+        }
+        parts.push(s.to_string());
+    }
     parts.push(format!("Path={prefix}/"));
     parts.join("; ")
 }
@@ -492,6 +519,14 @@ fn rewrite_proxy_html(raw: &[u8], prefix: &str) -> Vec<u8> {
         .replace("\"/_next/", &format!("\"{base}/_next/"))
         .replace("'/_next/", &format!("'{base}/_next/"))
         .replace("\\\"/_next/", &format!("\\\"{base}/_next/"));
+    // Rewrite read-only `location.pathname` checks inside inline `<script>`
+    // blocks as well, so SPA bootstrappers do not see `/api/proxy/{token}/`
+    // and loop on `location.replace('/')`.
+    let out = if out.contains("location.pathname") {
+        rewrite_js_location_pathname(&out)
+    } else {
+        out
+    };
     let patch = format!(
         "<script>(function(){{var p={base:?};window.__sp=p;window.__spPath=function(){{var \
          l=location.pathname;if(l.indexOf(p)===0)return l.slice(p.length)||'/';return \
@@ -561,9 +596,12 @@ fn rewrite_js_location_pathname(src: &str) -> String {
     while let Some(rel) = src[pos..].find(NEEDLE) {
         let mut start = pos + rel;
         let end = start + NEEDLE.len();
-        let has_window_prefix = start >= 7 && &src[start - 7..start] == "window.";
-        if has_window_prefix {
+        if start >= 7 && &src[start - 7..start] == "window." {
             start -= 7;
+        } else if start >= 9 && &src[start - 9..start] == "document." {
+            start -= 9;
+        } else if start >= 5 && &src[start - 5..start] == "self." {
+            start -= 5;
         }
         let prev_ok = if start == 0 {
             true
@@ -882,5 +920,22 @@ mod tests {
         assert!(normalize_proxy_host(Some("evil.example.com")).is_err());
         assert_eq!(format_host_port("::1", 8080), "[::1]:8080");
         assert_eq!(format_host_port("172.17.0.5", 80), "172.17.0.5:80");
+
+        assert_eq!(
+            rewrite_set_cookie(
+                "sid=abc; Path=/; Domain=example.com; HttpOnly; Secure; SameSite=None",
+                "/api/proxy/tok",
+                false
+            ),
+            "sid=abc; HttpOnly; SameSite=Lax; Path=/api/proxy/tok/"
+        );
+        assert_eq!(
+            rewrite_set_cookie("sid=abc; Secure; SameSite=None", "/api/proxy/tok", true),
+            "sid=abc; Secure; SameSite=None; Path=/api/proxy/tok/"
+        );
+        let inline_html = b"<head></head><script>if(document.location.pathname!=='/'){}</script>";
+        let rw_inline =
+            String::from_utf8(rewrite_proxy_html(inline_html, "/api/proxy/tok/")).unwrap();
+        assert!(rw_inline.contains("(window.__spPath?window.__spPath():location.pathname)!=='/'"));
     }
 }

@@ -27,15 +27,10 @@ const en = {
   "auth.empty": "Please enter the access password.",
   "auth.mismatch": "Passwords do not match.",
   "auth.errConnect": "Cannot reach the server",
-  "auth.setupKeyTitle": "First login with the setup key",
-  "auth.setupKeyHint":
-    "The one-time setup key was printed in the server log at first startup.",
-  "auth.setupKey": "Setup key",
-  "auth.setupKeyBtn": "Sign in",
-  "auth.forceTitle": "First login: set your access password",
-  "auth.forceHint":
-    "Signed in with the setup key. Set a new page access password to continue.",
-  "auth.forceBtn": "Set and continue",
+  "auth.setupTitle": "First setup: set access password",
+  "auth.setupHint":
+    "Create a page access password to protect your host configuration.",
+  "auth.setupBtn": "Set password & continue",
   "auth.totpCode": "2FA Code (TOTP)",
   "auth.totpRequired": "Enter your 6-digit TOTP authenticator code.",
 
@@ -744,7 +739,9 @@ const en = {
   "monitor.ctrBatchClear": "Clear",
   "monitor.ctrBatchDone": "Batch action done: {ok}/{total} succeeded",
   "monitor.ctrNoPorts": "No listening port detected",
-  "monitor.ctrPickPort": "Choose a port to open",
+  "monitor.ctrPickPort": "Choose or enter a port to open",
+  "monitor.ctrCustomPortPlaceholder": "Enter port (1-65535)",
+  "monitor.ctrInvalidPort": "Please enter a valid port (1–65535).",
   "monitor.colPorts": "Ports",
   "monitor.colActions": "Actions",
   "monitor.procShowing":

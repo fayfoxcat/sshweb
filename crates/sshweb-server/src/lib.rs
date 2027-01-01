@@ -90,17 +90,9 @@ impl Server {
         })
     }
 
-    /// Returns the server's internal state (crate-private; the binary only
-    /// needs the small public accessors such as [`Self::setup_key`]).
+    /// Returns the server's internal state (crate-private).
     pub(crate) fn state(&self) -> Arc<ServerState> {
         Arc::clone(&self.state)
-    }
-
-    /// The one-time install key, printed by the CLI on first boot so the
-    /// operator can log in and set the access password. `None` once the store
-    /// is configured or the key has been consumed.
-    pub fn setup_key(&self) -> Option<String> {
-        self.state.config().setup_key()
     }
 
     /// Run the application server, listening on a connection stream. The

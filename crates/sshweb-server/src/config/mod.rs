@@ -5,7 +5,7 @@ mod crypto;
 mod tests;
 mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,11 +62,6 @@ pub struct ConfigStore {
     encrypted: Arc<Mutex<Option<EncryptedFile>>>,
     unlocked: RwLock<Option<Unlocked>>,
     sessions: Mutex<HashMap<String, SessionRecord>>,
-    /// Sessions that logged in with the one-time setup key and MUST change the
-    /// access password before any other use (首次启动安装密钥,见 H1).
-    pending_change: Mutex<HashSet<String>>,
-    /// One-time setup key printed at first startup; consumed on first login.
-    setup_key: Mutex<Option<String>>,
     /// Whether to mark the auth cookie `Secure` (set when serving over TLS).
     secure_cookies: AtomicBool,
     /// Monotonic ticket source for the ordered persistence queue: mutations
@@ -96,8 +91,6 @@ impl ConfigStore {
             encrypted: Arc::new(Mutex::new(encrypted)),
             unlocked: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
-            pending_change: Mutex::new(HashSet::new()),
-            setup_key: Mutex::new(None),
             secure_cookies: AtomicBool::new(false),
             persist_ticket: Arc::new(AtomicU64::new(0)),
             persisted_upto: Arc::new(AtomicU64::new(0)),
@@ -115,21 +108,6 @@ impl ConfigStore {
     /// enabled).
     pub fn set_secure_cookies(&self, secure: bool) {
         self.secure_cookies.store(secure, Ordering::Relaxed);
-    }
-
-    /// The one-time setup key for a not-yet-configured store, generating it on
-    /// first access. Returns `None` once a password has been set. The server
-    /// prints this at startup so the operator can perform the first login; it
-    /// is never exposed over the network.
-    pub fn setup_key(&self) -> Option<String> {
-        if self.is_setup() {
-            return None;
-        }
-        let mut guard = self.setup_key.lock();
-        if guard.is_none() {
-            *guard = Some(BASE64_STANDARD.encode(random_array::<32>()));
-        }
-        guard.clone()
     }
 
     /// Return the default persistent configuration path. **程序运行目录**(当前
@@ -165,7 +143,6 @@ impl ConfigStore {
         };
         if Instant::now().saturating_duration_since(rec.created) >= SESSION_TTL {
             sessions.remove(token);
-            self.pending_change.lock().remove(token);
             return false;
         }
         true
@@ -180,24 +157,19 @@ impl ConfigStore {
             .is_some_and(|u| u.settings.totp_secret.is_some())
     }
 
-    /// Whether the given session logged in with the setup key and still must
-    /// set an access password before any other use.
-    pub fn is_pending_change(&self, token: &str) -> bool {
-        self.pending_change.lock().contains(token)
-    }
-
-    /// Whether the request's cookie names a session that is still pending a
-    /// forced password change.
-    pub fn is_pending_change_session(&self, cookie_header: Option<&str>) -> bool {
-        let Some(token) = cookie_value(cookie_header, COOKIE_NAME) else {
-            return false;
-        };
-        self.is_pending_change(token)
-    }
-
-    /// Configure the first access password and create an authenticated session.
-    #[cfg(test)]
-    pub fn setup(&self, password: &str, confirmation: &str) -> Result<String> {
+    /// Configure the first access password on a fresh install and immediately
+    /// create an authenticated session. Fails if a password has already been
+    /// configured.
+    ///
+    /// **Blocking** (Argon2 + disk write); callers on the async runtime must
+    /// invoke this inside `spawn_blocking`.
+    pub fn setup_initial_password(
+        &self,
+        password: &str,
+        confirmation: &str,
+        ip: String,
+        user_agent: String,
+    ) -> Result<String> {
         if self.is_setup() {
             bail!("访问密码已经设置");
         }
@@ -209,9 +181,20 @@ impl ConfigStore {
             key,
             salt,
         };
+        let mut guard = self.unlocked.write();
+        if self.is_setup() {
+            bail!("访问密码已经设置");
+        }
         self.persist_and_commit(&unlocked)?;
-        *self.unlocked.write() = Some(unlocked);
-        Ok(self.create_session())
+        *guard = Some(unlocked);
+        drop(guard);
+        Ok(self.create_session_with_meta(ip, user_agent))
+    }
+
+    /// Configure the first access password and create an authenticated session.
+    #[cfg(test)]
+    pub fn setup(&self, password: &str, confirmation: &str) -> Result<String> {
+        self.setup_initial_password(password, confirmation, String::new(), String::new())
     }
 
     /// Authenticate with the configured access password (and optional TOTP
@@ -231,22 +214,7 @@ impl ConfigStore {
         user_agent: String,
     ) -> Result<String> {
         if !self.is_setup() {
-            // First-boot: the only credential is the one-time setup key printed
-            // at startup. Hold the lock across verification + consumption so
-            // two concurrent logins cannot both redeem the same key.
-            {
-                let mut guard = self.setup_key.lock();
-                let key = guard
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("安装密钥已失效，请重启服务查看新密钥"))?;
-                if !constant_time_eq(password.as_bytes(), key.as_bytes()) {
-                    bail!("安装密钥错误");
-                }
-                *guard = None;
-            }
-            let token = self.create_session_with_meta(ip, user_agent);
-            self.pending_change.lock().insert(token.clone());
-            return Ok(token);
+            bail!("尚未设置访问密码，请先在页面设置");
         }
         let (salt, key, settings) = self.decrypt_with_key(password)?;
         if let Some(secret) = settings.totp_secret.as_deref() {
@@ -310,13 +278,7 @@ impl ConfigStore {
         let current_token = cookie_value(cookie_header, COOKIE_NAME).unwrap_or("");
         let now = Instant::now();
         let mut sessions = self.sessions.lock();
-        sessions.retain(|t, rec| {
-            let alive = now.saturating_duration_since(rec.created) < SESSION_TTL;
-            if !alive {
-                self.pending_change.lock().remove(t);
-            }
-            alive
-        });
+        sessions.retain(|_, rec| now.saturating_duration_since(rec.created) < SESSION_TTL);
         let mut list: Vec<AuthSessionInfo> = sessions
             .iter()
             .map(|(token, rec)| AuthSessionInfo {
@@ -343,7 +305,6 @@ impl ConfigStore {
             return Ok(false);
         };
         sessions.remove(&token);
-        self.pending_change.lock().remove(&token);
         let empty = sessions.is_empty();
         drop(sessions);
         if empty {
@@ -465,11 +426,6 @@ impl ConfigStore {
         if !self.is_session_valid(token) {
             bail!("需要登录");
         }
-        // A setup-key session has no config yet: the only action allowed is
-        // setting the first access password (强制首次修改).
-        if self.is_pending_change(token) {
-            return self.complete_setup_session(token, new_password, confirmation);
-        }
         // Snapshot the salt and key, then verify the old password **outside**
         // the lock: Argon2 is tens to hundreds of milliseconds of CPU and must
         // not stall every config reader in the process.
@@ -508,35 +464,6 @@ impl ConfigStore {
         // Keep the current session, drop every other one.
         let token = token.to_string();
         self.sessions.lock().retain(|t, _| *t == token);
-        self.pending_change.lock().retain(|t| *t == token);
-        Ok(())
-    }
-
-    /// Complete the forced first-login password change: create the encrypted
-    /// config with `password`, convert the setup-key session into a normal one,
-    /// and (like a regular password change) drop every other session.
-    ///
-    /// **Blocking** (Argon2 + a disk write); see [`Self::change_password`].
-    fn complete_setup_session(
-        &self,
-        token: &str,
-        password: &str,
-        confirmation: &str,
-    ) -> Result<()> {
-        validate_password(password, confirmation)?;
-        let salt = random_array::<SALT_BYTES>();
-        let key = derive_key(password, &salt)?;
-        let unlocked = Unlocked {
-            settings: ServerSettings::default(),
-            key,
-            salt,
-        };
-        // There is no state to merge with yet: the store has never been
-        // written, so the file is created first and the memory commit follows.
-        self.persist_and_commit(&unlocked)?;
-        *self.unlocked.write() = Some(unlocked);
-        self.pending_change.lock().remove(token);
-        self.sessions.lock().retain(|t, _| t == token);
         Ok(())
     }
 
@@ -544,7 +471,6 @@ impl ConfigStore {
     pub fn logout(&self, cookie_header: Option<&str>) {
         if let Some(token) = cookie_value(cookie_header, COOKIE_NAME) {
             self.sessions.lock().remove(token);
-            self.pending_change.lock().remove(token);
         }
         if self.sessions.lock().is_empty() {
             *self.unlocked.write() = None;
@@ -1046,11 +972,6 @@ impl ConfigStore {
         Ok(value)
     }
 
-    #[cfg(test)]
-    fn create_session(&self) -> String {
-        self.create_session_with_meta(String::new(), String::new())
-    }
-
     fn create_session_with_meta(&self, ip: String, user_agent: String) -> String {
         let bytes = random_array::<32>();
         let token = BASE64_STANDARD.encode(bytes);
@@ -1068,13 +989,7 @@ impl ConfigStore {
             user_agent: ua,
         };
         let mut sessions = self.sessions.lock();
-        sessions.retain(|t, r| {
-            let alive = now.saturating_duration_since(r.created) < SESSION_TTL;
-            if !alive {
-                self.pending_change.lock().remove(t);
-            }
-            alive
-        });
+        sessions.retain(|_, r| now.saturating_duration_since(r.created) < SESSION_TTL);
         while sessions.len() >= MAX_AUTH_SESSIONS {
             let Some(oldest) = sessions
                 .iter()
@@ -1084,7 +999,6 @@ impl ConfigStore {
                 break;
             };
             sessions.remove(&oldest);
-            self.pending_change.lock().remove(&oldest);
         }
         sessions.insert(token.clone(), rec);
         token

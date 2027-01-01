@@ -455,18 +455,12 @@ pub(crate) fn require_auth_any(state: &ServerState, headers: &HeaderMap) -> Opti
 fn require_auth_inner(
     state: &ServerState,
     headers: &HeaderMap,
-    reject_pending: bool,
+    _reject_pending: bool,
 ) -> Option<Response> {
     let config = state.config();
     let cookie = auth::cookie_header(headers);
     if !config.is_authenticated(cookie) {
         return Some(unauthorized());
-    }
-    if reject_pending && config.is_pending_change_session(cookie) {
-        return Some(error_response(
-            StatusCode::FORBIDDEN,
-            "首次登录需先设置访问密码",
-        ));
     }
     None
 }
@@ -677,13 +671,11 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(ServerState::new(options).unwrap());
-        let setup_key = state.config().setup_key().unwrap();
-        let token = state.config().login(&setup_key).unwrap();
-        let cookie_header = format!("sshweb_auth={token}");
-        state
+        let token = state
             .config()
-            .change_password(Some(&cookie_header), &setup_key, "newpass123", "newpass123")
+            .setup_initial_password("newpass123", "newpass123", String::new(), String::new())
             .unwrap();
+        let cookie_header = format!("sshweb_auth={token}");
         let router = app().with_state(state);
 
         // > 2 MiB body (axum's default limit) must still reach the handler and

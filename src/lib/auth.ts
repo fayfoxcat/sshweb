@@ -36,9 +36,6 @@ function clearClientSecrets(): void {
 type AuthStatus = {
   setup: boolean;
   authenticated: boolean;
-  /** Session logged in with the one-time setup key; a password must be set
-   *  before anything else (首次启动强制改密). */
-  pendingChange: boolean;
   /** True when the server knows TOTP 2FA is active for login. */
   totpRequired: boolean;
   loading: boolean;
@@ -48,7 +45,6 @@ type AuthStatus = {
 export const authStatus = writable<AuthStatus>({
   setup: false,
   authenticated: false,
-  pendingChange: false,
   totpRequired: false,
   loading: true,
   error: null,
@@ -77,19 +73,17 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
   const result = await request<{
     setup: boolean;
     authenticated: boolean;
-    pendingChange?: boolean;
     totpRequired?: boolean;
   }>("/api/auth/status");
   const next: AuthStatus = {
     setup: result.setup,
     authenticated: result.authenticated,
-    pendingChange: result.pendingChange ?? false,
     totpRequired: result.totpRequired ?? false,
     loading: false,
     error: null,
   };
   authStatus.set(next);
-  if (next.authenticated && !next.pendingChange) {
+  if (next.authenticated) {
     await loadServers();
     await loadKeys();
   } else if (wasAuthenticated && !next.authenticated) {
@@ -98,9 +92,8 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
   return next;
 }
 
-/** Log in with the page access password — or, on a fresh install, with the
- *  one-time setup key (the server then forces a password change). Accepts an
- *  optional 6-digit TOTP code when 2FA is enabled. */
+/** Log in with the page access password. Accepts an optional 6-digit TOTP code
+ *  when 2FA is enabled. */
 export async function login(
   password: string,
   totpCode?: string,
@@ -108,14 +101,11 @@ export async function login(
   const extra: Record<string, string> = {};
   if (totpCode?.trim()) extra.totpCode = totpCode.trim();
   await postPassword("/api/auth/login", password, undefined, extra);
-  // Sets the store **and** loads servers/keys when the new session needs no
-  // forced password change (see `fetchAuthStatus`).
   await fetchAuthStatus();
 }
 
-/** Change the page access password. For a setup-key session this sets the
- *  first password and converts the session to a normal one; for a normal
- *  session the current session stays valid and other sessions are revoked. */
+/** Set the initial page access password (on first boot) or change the existing
+ *  access password (revoking all other sessions). */
 export async function changeAccessPassword(
   oldPassword: string,
   newPassword: string,
@@ -136,7 +126,6 @@ export async function logout(): Promise<void> {
     authStatus.update((status) => ({
       ...status,
       authenticated: false,
-      pendingChange: false,
       loading: false,
     }));
   }
